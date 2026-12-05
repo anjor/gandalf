@@ -231,6 +231,17 @@ class TestSubmitCLI:
         submit.main()
         assert seen["kwargs"]["max_segments"] == 20
 
+    def test_script_command_app(self, submit, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(submit, "spawn_script", lambda *a, **k: seen.update(kwargs=k))
+        argv = ["modal_submit.py", "script", "--project-dir", ".", "--include", "s", "--script", "s/d.py"]
+        monkeypatch.setattr(sys, "argv", argv)
+        submit.main()
+        assert seen["kwargs"]["app"] is None
+        monkeypatch.setattr(sys, "argv", argv + ["--app", "gandalf-krmhd-b200x4"])
+        submit.main()
+        assert seen["kwargs"]["app"] == "gandalf-krmhd-b200x4"
+
 
 def _seg(k, call_id, outcome, **extra):
     return {"segment": k, "call_id": call_id, "outcome": outcome, **extra}

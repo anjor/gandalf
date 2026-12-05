@@ -214,3 +214,17 @@ perpendicular Poisson bracket {f,g} = ẑ·(∇⊥f × ∇⊥g). However, we use
 2. **Parallel structure**: Track energy distribution in k∥ space
 3. **Initial conditions**: Allow z-dependent structures (wave packets, etc.)
 4. **Landau physics**: Need k∥ distribution for proper kinetic damping
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for anjor/gandalf, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, under their default names: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created only when needed. See `docs/agents/domain.md`.

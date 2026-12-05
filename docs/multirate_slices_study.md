@@ -9,6 +9,7 @@ Issue #191, item 1. `lawson_rk4` advances every phase-velocity slice of the Herm
 - Second order without dissipation, with the same errors as `lawson_rk4` at the same macro step, to three digits. With P1's dissipation both are first order, because the damping is applied after the step. The cost of the speed-up is the larger z± step: at each scheme's own Courant step the multirate error is 10 to 55 times larger without dissipation and 3 to 8 times with it.
 - Time averages move with the z± step. ⟨W⟩ agrees with `lawson_rk4` within the seed scatter at M = 16 and sits 4 to 7% higher at M = 64. ⟨E_A⟩ moves by up to 16%, as much as `lawson_rk4` moves between its Courant step and P1's step.
 - Cost at M = 64: 2.0 to 2.2 times less wall time per τ_A than `lawson_rk4` on the CPU, under either rule, from 1.8 to 2.0 times fewer slice updates. The bound from the slice speeds is 2.2. At M = 16: 1.1 to 1.7 times. The gain grows with M.
+- On a B200 at krmhd-research study 05's physics (β_i = 0.3, 256³, P1's exact rule) the gain is 1.21 times at M = 64 and 1.01 at M = 32 (Issue #218). At β_i = 0.3 the slices are slower than at β_i = 1, so the Elsasser limit, which sets the macro step, leaves fewer slice updates to save. `lawson_rk4_multirate` does not run on a mesh.
 
 ## The scheme
 
@@ -47,7 +48,7 @@ z± still take the macro step H with midpoint RK2, whose |R(iy)|² = 1 + y⁴/4 
 
 ## Setup
 
-The physics is P1's `forced_beta1` at P1's test parameters, as in `docs/precision_float32_study.md`: Λ = √5, β_i = 1, zero closure, hyper-resistivity η = 200 (r = 2), hyper-collisions ν = 30 (n = 6), and white-noise forcing of Φ and g_0 on k⊥L/2π ∈ [1, 2], |n_z| = 1, at ε_A = ε_g = 0.3. Everything runs in float64 on the CPU, through `DeviceLoop`. GPU is not measured.
+The physics is P1's `forced_beta1` at P1's test parameters, as in `docs/precision_float32_study.md`: Λ = √5, β_i = 1, zero closure, hyper-resistivity η = 200 (r = 2), hyper-collisions ν = 30 (n = 6), and white-noise forcing of Φ and g_0 on k⊥L/2π ∈ [1, 2], |n_z| = 1, at ε_A = ε_g = 0.3. Everything runs in float64 on the CPU, through `DeviceLoop`. "On a GPU at study 05's physics" below has its own setup.
 
 Four states:
 
@@ -153,7 +154,7 @@ Wall time per τ_A on the CPU, forced, from each state, `DeviceLoop`, 5 alternat
 | 64³, M = 64 | Courant | 1.5e-4 | 1.2e-3 | 7050 [7032, 7065] | 3166 [3116, 3241] | 2.23 | 1.91 |
 | 64³, M = 64 | exact | 6.7e-4 | 3.1e-3 | 1554 [1553, 1558] | 776 [772, 779] | 2.00 | 1.76 |
 
-GPU is not measured. The machine was shared; every timed run held a lock that other heavy jobs also took.
+The machine was shared. Every timed run held a lock that other heavy jobs also took.
 
 What limits the speed-up:
 
@@ -161,6 +162,20 @@ What limits the speed-up:
 - Whole substeps. n_j is an integer, so each slice steps a little below its limit, and slices slower than z± still take one substep of H. With at most 4 substeps at M = 16 this costs a factor 1.3, with 8 at M = 64 a factor 1.15. Under the exact rule H/dt is 1.6 to 4.7, against 3.2 to 7.9 under the Courant rule, so n_j is smaller and the rounding costs more.
 - A slice update costs about the same in both schemes, 1.7 to 2.0 ms at 32³ and 14 to 16 ms at 64³: three FFTs per stage. At 64³, M = 64 the multirate update, one slice at a time, is 12% cheaper than one slice of `lawson_rk4`'s batch of 65. The z± part, 9 to 13% of a `lawson_rk4` step at M = 16 and 3% at M = 64, runs once per macro step. Both make the wall speed-up exceed the update ratio at M = 64.
 - The speed-up grows with M. The issue's production runs at M = 768 have λ_max = 38.7 against 10.6 at M = 64, so H/dt and n_max grow about 3.7 times and the rounding loss shrinks; the bound stays near 2.3. That is extrapolated, not measured.
+
+### On a GPU at study 05's physics
+
+Issue #218 measured the gain for the run it would serve: krmhd-research study 05 at β_i = 0.3 (`--physics study05`: Λ = 7/3 + √(136/9) ≈ 6.22, η = 300 with r = 2, ν = 30·√0.15 ≈ 11.6 with n = 6, ε_A = ε_g = 0.3), from the end state of its 256³ run at t = 60 (`gandalf-results:p1-n256/beta0p3/P1_forced-beta0p3-n256_20261031_115113/restart.npz`, M = 64), cut to M = 32 by `spinup --t 0`. One B200 (`gandalf-krmhd-b200x1`, JAX 0.9.1), complex128, P1's exact rule, windows of 0.03 τ_A, 3 alternating repetitions, on 2026-12-05. The results are in `gandalf-results:multirate_218`.
+
+| state | rule | `lawson_rk4` dt | multirate H | `lawson_rk4` s/τ_A | multirate s/τ_A | wall speed-up | slice updates, `lawson_rk4` / multirate |
+|---|---|---|---|---|---|---|---|
+| 256³, M = 32 | exact | 2.9e-4 | 4.9e-4 | 548 [547, 548] | 540 [540, 540] | 1.01 | 1.20 |
+| 256³, M = 64 | exact | 2.0e-4 | 4.9e-4 | 1474 [1473, 1474] | 1217 [1217, 1217] | 1.21 | 1.41 |
+
+- The slice updates bound the gain. The Elsasser limit sets H = 4.9e-4 at both M, so H/dt is 1.7 at M = 32 and 2.4 at M = 64, against 3.7 to 4.6 at M = 64 under the same rule at β_i = 1. The multirate step makes 1.20 and 1.41 times fewer slice updates, against 1.8 to 2.0 at β_i = 1. The likely cause is that the slice speeds scale with √β_i, so at β_i = 0.3 fewer slices are much faster than z± (inferred, not isolated: Λ also differs).
+- The GPU turns 84 to 86% of the update ratio into wall time. The z± part costs 5.7% of a `lawson_rk4` step at M = 32 and 3.0% at M = 64 (`elsasser` in the JSON).
+- The `lawson_rk4` step agrees with `scripts/multidevice_benchmark.py` on the same GPU: 160 ms at M = 32 and 301 ms at M = 64, against 160 and 305 ms.
+- At 512³ the multirate step would need M = 64 on one GPU, where `lawson_rk4` does not fit (`docs/multi_gpu_slices.md`; the multirate step's memory is not measured), and at M = 32 it saves nothing. For study 05, sharded `lawson_rk4` is the faster route.
 
 ## Recommendation
 
@@ -170,6 +185,7 @@ Use `lawson_rk4_multirate` as an opt-in for production-like runs at M ≥ 64 wit
 - Keep `substep_cfl` at 0.3, or at most 0.95, where the Courant rule still bounds every substep inside the RK4 limit. Or pass `exact_substep_cfl(state, 0.8)` and recompute it every 0.25 τ_A, as P1 recomputes its dt.
 - Check the time averages you need against a run at a smaller macro step, as for any change of dt: the z± step moves them at the 10% level in these 32³ windows.
 - Keep `lawson_rk4` for η = 0, for budget-closure studies that need the z± error of the small step, and at M ≤ 16, where the gain under P1's rule is 1.1 to 1.4 times.
+- Measure the gain at your β_i before you choose the multirate step. At β_i = 0.3 it is 1.0 to 1.2 times on a GPU at M = 32 to 64. On several GPUs, use sharded `lawson_rk4`, because the multirate step does not take a mesh.
 
 ## Reproduce
 
@@ -208,3 +224,15 @@ $S report --out DIR                                                             
 ```
 
 The other runs of the stability table follow the same pattern. Single runs take from 15 s (ideal, 32³) to 15 min (`lawson_rk4`, 32³, M = 64, 10 τ_A, exact rule).
+
+The GPU table ran on the deployed app `gandalf-krmhd-b200x1` (one B200, see `docs/multi_gpu_slices.md` for deploying a named app), 10 minutes of one B200 in all:
+
+```bash
+R=/results/p1-n256/beta0p3/P1_forced-beta0p3-n256_20261031_115113/restart.npz
+G="python scripts/modal_submit.py script --app gandalf-krmhd-b200x1 --project-dir . \
+    --include scripts/multirate_study.py --script scripts/multirate_study.py \
+    --env JAX_PLATFORMS=cuda,XLA_PYTHON_CLIENT_MEM_FRACTION=0.95"
+$G --output-subdir multirate_218/m64 --args "cost --out {output_dir} --state $R --physics study05 --rule exact --window 0.03 --reps 3 --tag study05_n256_m64"
+$G --output-subdir multirate_218/m32 --args "spinup --out {output_dir} --start $R --N 256 --M 32 --t 0 --name s05_n256_m32.npz --physics study05"
+$G --output-subdir multirate_218/m32 --args "cost --out {output_dir} --state s05_n256_m32.npz --physics study05 --rule exact --window 0.03 --reps 3 --tag study05_n256_m32"
+```
