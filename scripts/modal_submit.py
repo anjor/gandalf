@@ -556,9 +556,12 @@ def spawn_script(
     commit_interval: float = 600.0,
     max_project_mb: float = 200.0,
     max_segments: int = 1,
+    app: Optional[str] = None,
 ) -> str:
     """Pack the project files and spawn an external driver script on the deployed app.
 
+    `app` names the deployment (default APP_NAME); a deployment made with
+    `modal deploy --name <app> modal_app.py` can run on other GPUs (docs/multi_gpu_slices.md).
     The call runs on the deployed app (`modal deploy modal_app.py`), independently of
     this process, so it survives the local machine sleeping or disconnecting. With
     max_segments > 1, a script that exits with status 3 (paused) is continued on Modal
@@ -576,15 +579,16 @@ def spawn_script(
     data = pack_project(project_dir, paths, max_bytes=int(max_project_mb * 1024 * 1024))
     subdir = sanitize_output_subdir(output_subdir or f"script_{time.strftime('%Y%m%d_%H%M%S')}")
     name = script_function_name(use_gpu)
+    app = app or APP_NAME
     try:
-        fn = modal.Function.from_name(APP_NAME, name)
+        fn = modal.Function.from_name(app, name)
         chain = {"max_segments": max_segments} if max_segments > 1 else {}
         call = fn.spawn(data, script, shlex.split(args), subdir, commit_interval, parse_env_pairs(env), **chain)
     except modal.exception.NotFoundError:
-        print(f"Error: {APP_NAME}.{name} is not deployed; run `modal deploy modal_app.py` first")
+        print(f"Error: {app}.{name} is not deployed; run `modal deploy modal_app.py` first")
         sys.exit(1)
     volume = os.environ.get("MODAL_VOLUME_NAME", "gandalf-results")
-    print(f"Spawned {script} on {APP_NAME}.{name} ({len(data) / 1024:.0f} KiB packed)")
+    print(f"Spawned {script} on {app}.{name} ({len(data) / 1024:.0f} KiB packed)")
     print(f"Call ID: {call.object_id}")
     print(f"Output:  {volume}:{subdir}")
     if max_segments > 1:
@@ -722,6 +726,8 @@ Examples:
     script_parser.add_argument('--max-project-mb', type=float, default=200.0, help='Size limit of the package')
     script_parser.add_argument('--max-segments', type=int, default=1,
                                help='Continue a paused script (exit status 3) on Modal, up to this many calls')
+    script_parser.add_argument('--app', help='Deployed app name (default gandalf-krmhd; '
+                                              'modal deploy --name <app> modal_app.py)')
 
     # Call command: status of a spawned call
     call_parser = subparsers.add_parser('call', help='Status or result of a spawned call')
@@ -801,7 +807,7 @@ Examples:
         spawn_script(args.project_dir, args.include, args.script, args=args.args,
                      output_subdir=args.output_subdir, use_gpu=not args.cpu, env=args.env,
                      commit_interval=args.commit_interval, max_project_mb=args.max_project_mb,
-                     max_segments=args.max_segments)
+                     max_segments=args.max_segments, app=args.app)
 
     elif args.command == 'call':
         call_status(args.call_id, wait=args.wait, interval=args.interval)
