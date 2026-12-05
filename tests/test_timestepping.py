@@ -2732,3 +2732,55 @@ def test_in_place_step_keeps_dtypes(scheme, mixed, hermite_in_place):
             a, b = getattr(new, name), getattr(ref, name)
             assert a.dtype == b.dtype, (name, a.dtype, b.dtype)
             assert float(jnp.max(jnp.abs(a - b))) <= 1e-5 * float(jnp.max(jnp.abs(b)))
+
+
+@pytest.mark.parametrize("scheme", ["lawson_rk4", "lawson_rk4_multirate", "imex_rk222", "imex_ars343"])
+@pytest.mark.parametrize("hermite_in_place", [False], indirect=True)
+def test_all_at_once_step_splits_large_inverse_ffts(scheme, hermite_in_place, monkeypatch, tmp_path):
+    """Issue #219: on a GPU, a batched inverse FFT with 2³¹ or more real output
+    entries returns wrong values. With spectral.IRFFTN_MAX_ENTRIES lowered below four
+    of the six slices, no inverse FFT that an all-at-once step compiles outputs more
+    than that, and the step gives the same fields. Multirate batches hermite_chunk
+    slices, so it takes all six."""
+    import re
+
+    from krmhd import spectral
+    from krmhd.physics import enforce_hermitian_state
+
+    grid = SpectralGrid3D.create(Nx=12, Ny=10, Nz=8)
+    shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1)
+    rng = np.random.default_rng(1)
+    mask = np.asarray(grid.dealias_mask)
+
+    def draw(*s):
+        a = rng.standard_normal(s) + 1j * rng.standard_normal(s)
+        return jnp.asarray(a * mask.reshape(shape + (1,) * (len(s) - 3)))
+
+    state = enforce_hermitian_state(KRMHDState(
+        z_plus=draw(*shape), z_minus=draw(*shape), g=draw(*shape, 6), M=5, beta_i=0.7,
+        v_th=1.0, nu=0.7, Lambda=5.0**0.5, time=0.0, grid=grid,
+    ))
+
+    def step():
+        return gandalf_step(state, dt=2e-3, eta=0.4, v_A=1.0, nu=0.7, hyper_r=2,
+                            hyper_n=3, scheme=scheme,
+                            hermite_chunk=6 if scheme == "lawson_rk4_multirate" else None)
+
+    ref = step()
+    limit = 4 * grid.Nz * grid.Ny * grid.Nx - 1
+    monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", limit, raising=False)
+    jax.clear_caches()
+    jax.config.update("jax_dump_ir_to", str(tmp_path))
+    try:
+        new = step()
+    finally:
+        jax.config.update("jax_dump_ir_to", "")
+
+    irfft_output = re.compile(r"stablehlo\.fft.*IRFFT.*->\s*tensor<([0-9x]+)xf")
+    sizes = [int(np.prod([int(n) for n in m.group(1).split("x")]))
+             for f in tmp_path.glob("*.mlir") for m in irfft_output.finditer(f.read_text())]
+    assert sizes, "no inverse FFT found in the dumped step"
+    assert max(sizes) <= limit, sorted(set(sizes))
+    for name in ("z_plus", "z_minus", "g"):
+        a, b = getattr(new, name), getattr(ref, name)
+        assert float(jnp.max(jnp.abs(a - b))) <= 1e-13 * float(jnp.max(jnp.abs(b))), name
