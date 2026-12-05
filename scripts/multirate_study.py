@@ -11,6 +11,8 @@ reports the numbers.
 Physics: P1's forced_beta1 at P1's test parameters, as in precision_study.py.
 Λ = √5, β_i = 1, zero closure, η = 200 (r = 2), ν = 30 (n = 6), white-noise
 forcing of Φ and g_0 on k⊥L/2π ∈ [1, 2], |n_z| = 1, at ε_A = ε_g = 0.3, unit box.
+--physics study05 takes krmhd-research study 05's Λ = 7/3 + √(136/9) ≈ 6.22,
+β_i = 0.3, η = 300 and ν = 30·√0.15 ≈ 11.6 instead (Issue #218).
 Two step rules, each applied to both schemes:
 
   courant  CflDt(0.3, every=10): the Courant estimate with the Hermite term for
@@ -67,8 +69,15 @@ from krmhd.timestepping import (  # noqa: E402
     slice_advection_radius,
 )
 
-LAMBDA, BETA = math.sqrt(5.0), 1.0
-ETA, HYPER_R, NU, HYPER_N = 200.0, 2, 30.0, 6
+# Λ, β_i, η and ν of each --physics preset: P1's forced_beta1 (the default), and
+# krmhd-research study 05 at β_i = 0.3, the physics of its 256³ and 512³ runs
+PHYSICS = {
+    "p1": dict(LAMBDA=math.sqrt(5.0), BETA=1.0, ETA=200.0, NU=30.0),
+    "study05": dict(LAMBDA=-1 + 10 / 3 + math.sqrt(4 + 100 / 9), BETA=0.3, ETA=300.0,
+                    NU=30 * math.sqrt(0.5) * math.sqrt(0.3)),
+}
+LAMBDA, BETA, ETA, NU = (PHYSICS["p1"][k] for k in ("LAMBDA", "BETA", "ETA", "NU"))  # main() applies --physics
+HYPER_R, HYPER_N = 2, 6
 EPS_A = EPS_G = 0.3
 DT_REF = 2e-3  # the forcing injects at ε for any dt (WhiteNoiseBand.dt_ref)
 BAND = dict(n_min=1, n_max=2, band="perp_lowkz", max_nz=1, include_nz0=False)
@@ -192,7 +201,7 @@ def save_json(path: Path, data) -> None:
 
 
 def pad(state: KRMHDState, N: int, M: int) -> KRMHDState:
-    """Zero-pad z± and g to an N³ grid and M + 1 moments (spectral interpolation)."""
+    """Zero-pad z± to an N³ grid and g to N³ and M + 1 moments, dropping moments above M."""
     zp, zm, g = host(state)
     n0 = zp.shape[1]
     scale = (N / n0) ** 3  # GANDALF's forward FFT is unnormalised
@@ -205,7 +214,7 @@ def pad(state: KRMHDState, N: int, M: int) -> KRMHDState:
                 out[zd, yd, :h] = a[zs, ys, :h]
         return out * scale
 
-    g = up(g)
+    g = up(g)[..., :M + 1]
     g = np.concatenate([g, np.zeros(g.shape[:3] + (M + 1 - g.shape[-1],))], axis=-1)
     return enforce_hermitian_state(make_state(up(zp), up(zm), g, state.time))
 
@@ -516,7 +525,7 @@ def cmd_cost(a) -> None:
         runs["elsasser"].append(dict(wall=wall, t=dt_sim, steps=steps))
     per_tau = {k: [r["wall"] / r["t"] for r in v] for k, v in runs.items()}
     result = dict(
-        state=a.state, rule=a.rule, N=state0.grid.Nx, M=M, H=H, dt_sr=dt_sr, n_sr=n_sr,
+        state=a.state, physics=a.physics, rule=a.rule, N=state0.grid.Nx, M=M, H=H, dt_sr=dt_sr, n_sr=n_sr,
         n_mr=n_mr, runs=runs,
         updates_mr=updates_mr,
         per_tau={k: dict(median=float(np.median(v)), min=float(np.min(v)), max=float(np.max(v)))
@@ -617,7 +626,9 @@ def main() -> None:
     ap.add_argument("--window", type=float, default=0.05, help="cost: simulated time per rep")
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--physics", default="p1", choices=sorted(PHYSICS), help="Λ, β_i, η and ν")
     a = ap.parse_args()
+    globals().update(PHYSICS[a.physics])
     Path(a.out).mkdir(parents=True, exist_ok=True)
     dict(spinup=cmd_spinup, frozen=cmd_frozen, radii=cmd_radii, run=cmd_run,
          accuracy=cmd_accuracy, cost=cmd_cost, report=cmd_report)[a.command](a)
