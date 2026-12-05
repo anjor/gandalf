@@ -15,6 +15,7 @@ This module provides 2D and 3D spectral operations using FFT methods:
 All performance-critical functions are JIT-compiled with JAX.
 """
 
+import math
 from functools import partial
 from typing import Optional
 import jax
@@ -707,6 +708,33 @@ def rfftn_inverse(field_fourier: Array, Nz: int, Ny: int, Nx: int) -> Array:
         The underlying jnp.fft.irfftn is already highly optimized.
     """
     return jnp.fft.irfftn(field_fourier, s=(Nz, Ny, Nx), axes=(0, 1, 2))
+
+
+# On a GPU, XLA's batched inverse FFT returns wrong but finite values once its
+# real output has 2³¹ entries or more (JAX 0.9.1 on a B200; Issue #219). The
+# forward transform stays right, measured to 33 slices of 512³.
+IRFFTN_MAX_ENTRIES = 2**31 - 1
+
+
+def irfftn_batched(field_fourier: Array, Nz: int, Ny: int, Nx: int) -> Array:
+    """
+    Inverse rfft over the last three axes of [..., Nz, Ny, Nx//2+1], with any
+    leading batch axes. Past IRFFTN_MAX_ENTRIES real entries it transforms the
+    batch in groups of at most half of it, written one after another into the
+    output.
+    """
+    batch = field_fourier.shape[:-3]
+    count = math.prod(batch)
+    fits = max(1, IRFFTN_MAX_ENTRIES // (Nz * Ny * Nx))
+    if count <= fits:
+        return jnp.fft.irfftn(field_fourier, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
+    fields = field_fourier.reshape((count,) + field_fourier.shape[-3:])
+    size = min(fits, -(-count // 2))
+    real = jnp.zeros((count, Nz, Ny, Nx), jnp.finfo(field_fourier.dtype).dtype)
+    for start in range(0, count, size):
+        group = jnp.fft.irfftn(fields[start:start + size], s=(Nz, Ny, Nx), axes=(-3, -2, -1))
+        real = real.at[start:start + size].set(group)
+    return real.reshape(batch + (Nz, Ny, Nx))
 
 
 # =============================================================================

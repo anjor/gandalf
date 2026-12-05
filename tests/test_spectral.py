@@ -868,6 +868,24 @@ class TestFFTOperations3D:
         # Inverse should be purely real
         assert jnp.allclose(field_back.imag, 0.0, atol=1e-12)
 
+    @pytest.mark.parametrize("batch, limit_fields", [((12,), 11), ((3, 4), 5), ((7,), 1)])
+    def test_irfftn_batched_splits_past_the_limit(self, batch, limit_fields, monkeypatch, irfft_sizes):
+        """Issue #219: a batch past IRFFTN_MAX_ENTRIES makes no larger inverse FFT and
+        gives the values of one call."""
+        from krmhd import spectral
+
+        Nz, Ny, Nx = 8, 10, 12
+        shape = batch + (Nz, Ny, Nx // 2 + 1)
+        rng = np.random.default_rng(0)
+        f = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
+        one_call = jnp.fft.irfftn(f, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
+        limit = limit_fields * Nz * Ny * Nx
+        monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", limit)
+        split = jax.jit(spectral.irfftn_batched, static_argnums=(1, 2, 3))
+        real, sizes = irfft_sizes(lambda: split(f, Nz, Ny, Nx))
+        assert max(sizes) <= limit, sorted(set(sizes))
+        np.testing.assert_array_equal(real, one_call)
+
 
 class TestDerivatives3D:
     """Test suite for 3D spectral derivative operators."""

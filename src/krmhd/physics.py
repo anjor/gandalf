@@ -35,6 +35,7 @@ from krmhd.spectral import (
     rfftn_inverse,
     dealias,
     enforce_hermitian,
+    irfftn_batched,
     _rfft_paired_planes,
 )
 from krmhd.hermite import advance_in_place, compute_streaming_matrix
@@ -1019,7 +1020,7 @@ def g_rhs(
 
     def to_real(field_fourier: Array) -> Array:
         """Inverse rfft over the last three axes (any leading batch axis)."""
-        return jnp.fft.irfftn(field_fourier, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
+        return irfftn_batched(field_fourier, Nz, Ny, Nx)
 
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
