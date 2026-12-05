@@ -730,6 +730,9 @@ when a laptop sleeps, Modal cancels the call even with `modal run --detach`.
   (`MODAL_SCRIPT_GPU`, default A100), timeout (`MODAL_TIMEOUT_SCRIPT`, default 24 h, Modal's
   maximum), CPU count and memory are read from the environment when the app is deployed or
   built, and `JAX_VERSION` pins JAX in both images.
+- `--app` spawns on a named deployment (`modal deploy --name <app> modal_app.py`) instead of
+  `gandalf-krmhd`. A run on several GPUs uses one: see "Running on several GPUs on Modal" in
+  `docs/multi_gpu_slices.md`.
 
 ### Runs longer than 24 hours
 
