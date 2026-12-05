@@ -128,6 +128,9 @@ def make_state(zp, zm, g, t: float = 0.0) -> KRMHDState:
 
 def load(path: Path) -> KRMHDState:
     d = np.load(path)
+    if "Lambda" in d and (float(d["Lambda"]), float(d["beta_i"])) != (LAMBDA, BETA):
+        raise ValueError(f"{path} has Λ = {float(d['Lambda']):.4g}, β_i = {float(d['beta_i']):.3g}: "
+                         "pass the --physics it was made with")
     return make_state(d["zp"], d["zm"], d["g"], float(d["t"]))
 
 
@@ -235,7 +238,7 @@ def cmd_spinup(a) -> None:
         print(f"t = {loop.state.time:6.3f}  E_A = {E:.4f}  W = {Wg:.4f}  dt = {float(loop.dt):.2e}"
               f"  wall {time.time() - wall0:.0f} s", flush=True)
     zp, zm, g = host(loop.state)
-    np.savez(out / a.name, zp=zp, zm=zm, g=g, t=loop.state.time)
+    np.savez(out / a.name, zp=zp, zm=zm, g=g, t=loop.state.time, Lambda=LAMBDA, beta_i=BETA)
     print(f"saved {out / a.name}", flush=True)
 
 

@@ -1,6 +1,6 @@
 # Lawson-RK4 on several GPUs: sharding the Hermite slices
 
-Issue #191, item 2. In the eigenbasis of the streaming matrix the M + 1 Hermite slices are independent between collision updates (#184), so `lawson_rk4` can advance them on different GPUs. This cuts wall time, not cost: the 64³, M = 768 run took 56 h on one B200. On four B200s the step is 4.1 times faster at M = 768 than on one, and 2.8 to 3.1 times faster at 256³ and at 512³, M = 32 (measured, see below). At 512³, M = 32 fits one B200 and M = 64 needs two (Issue #218).
+Issue #191, item 2. In the eigenbasis of the streaming matrix the M + 1 Hermite slices are independent between collision updates (#184), so `lawson_rk4` can advance them on different GPUs. This cuts wall time, not cost: the 64³, M = 768 run took 56 h on one B200. On four B200s the step is 4.1 times faster at M = 768 than on one, and 2.7 to 3.1 times faster at 256³ and at 512³, M = 32 (measured, see below). At 512³, M = 32 fits one B200 and M = 64 needs two (Issue #218).
 
 ## Usage
 
@@ -114,10 +114,10 @@ The overhead check uses 32³, M = 64 on 4 virtual CPU devices that share the mac
 | | 2 | in place | 135.1 GiB | 1471 (1470–1473) | 1 | 105.4 ms |
 | | 4 | in place | 70.6 GiB | 819 (819–819) | 1.80 against 2 GPUs | 55.8 ms |
 
-- Every sharded run is bitwise equal to the run with the fewest GPUs at its grid and M, in g and z⁺ (16 k_z planes, moments 0, 1, M/2 and M): 2 and 4 GPUs against 1 at 256³ and at 512³, M = 32, and 4 against 2 at 512³, M = 64.
+- Every sharded run is bitwise equal to the run with the fewest GPUs at its grid and M, in g and z⁺ at moments 0, 1, M/2 and M: 2 and 4 GPUs against 1 at 256³ and at 512³, M = 32, and 4 against 2 at 512³, M = 64. The comparison sampled 16 k_z planes. g is nonzero on 11 of them and z⁺ only on k_z = 0. The benchmark now samples 15 planes inside the dealiased range, n_z = 0 and ±1 among them.
 - 512³, M = 32 fits one B200, in place, at 115.1 GiB. That is inside JAX's default pool of 75% (134 GiB) as well.
-- 512³, M = 64 does not fit one B200. At the 3.5 shares of one GPU in place, it would need about 229 GiB (inferred). On two GPUs it takes 135.1 GiB, which needs `XLA_PYTHON_CLIENT_MEM_FRACTION` above 0.76. On four it takes 70.6 GiB.
-- The speed-up is below D for three reasons, which together give the measured times to within 1 to 4%. The z± part runs on every GPU, about 3/(M + 4) of a step: 8% at M = 32 and 4% at M = 64. Zero slices pad M + 1 to a multiple of D: 33 slices become 34 or 36. The all-to-all pair takes 4 to 8% of the step. For example, at 256³, M = 64 on four GPUs, 304.6 ms × (0.044 + 0.956 × 68/65/4) + 7.7 ms = 97.3 ms, against 98.4 measured.
+- 512³, M = 64 does not fit one B200. At the 3.48 shares of one GPU in place, it would need about 227 GiB (inferred). On two GPUs it takes 135.1 GiB, which needs `XLA_PYTHON_CLIENT_MEM_FRACTION` of at least 0.76. On four it takes 70.6 GiB.
+- The speed-up is below D for three reasons. The z± part runs on every GPU: 5.7% of a one-GPU step at 256³, M = 32 and 3.0% at M = 64, measured on the same B200 (`docs/multirate_slices_study.md`). Zero slices pad M + 1 to a multiple of D: 33 slices become 34 or 36. The all-to-all pair takes 6 to 8% of the step. A model with these three terms, T₁·(f + (1 − f)·padded slices/(M + 1)/D) plus the all-to-all pair, gives the 512³, M = 32 times to within 2%. At 256³ the measured steps are 3 to 7% slower than the model, and the three terms do not explain that.
 - Each GPU sends 2(D−1)/D of its padded share of g in the all-to-all pair: 27.5 GB at 512³, M = 64 on four GPUs, in 55.8 ms, about 490 GB/s per GPU.
 - Steps per τ_A turn these into the cost of a run. At the 9,800 steps per τ_A of krmhd-research study 05 at 512³ (from #218, not measured here), 60 τ_A is 590,000 steps: 5.6 days on four B200s at M = 64 (537 GPU-hours), 3.2 days on four at M = 32 (311 GPU-hours), and 9.5 days on one at M = 32 (229 GPU-hours). The benchmark's physics (β_i = 1) differs from the study's (β_i = 0.3). The step time depends on the grid, M, the path and the device count, not on these parameters.
 - Forcing the all-at-once path at 512³, M = 32 on two GPUs and M = 64 on four (`--path batched`) fitted at 158 GiB per GPU but gave g wrong by factors of 4e165 and 9e165 (#219). The benchmark marks such rows "differs from reference". At M = 64 on two GPUs all at once runs out of memory.
@@ -156,12 +156,14 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 mesh = Mesh(np.array(jax.devices()), ("slices",)) if jax.device_count() > 1 else None
-if mesh is not None:  # place a restart file's g split along k_z, so no device holds all of it
-    g = jax.device_put(g_host, NamedSharding(mesh, PartitionSpec("slices")))
+if mesh is not None:
+    split = NamedSharding(mesh, PartitionSpec("slices"))
+    state = state.model_copy(update={"g": jax.device_put(state.g, split)})
 state = gandalf_step(state, dt, eta, v_A, scheme="lawson_rk4", mesh=mesh)
 ```
 
-The same driver then runs unchanged on one GPU or several. Nz must be divisible by the device count.
+- The same driver then runs unchanged on one GPU or several. Nz must be divisible by the device count.
+- The step also takes a g that is whole on one device and returns it split, but that device then holds the whole of g through the first step. At 512³, M = 64 on two GPUs, 65 GiB of whole g next to the step's 135 GiB would not fit (inferred). Build the state from host arrays, such as a restart file's, and split g before the first step as above.
 
 ## Rerunning the measurements
 

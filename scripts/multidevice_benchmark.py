@@ -18,14 +18,16 @@ share of g), "in_place" one slice at a time, "batched" all at once.
 
 Reported per (N, M, devices, path):
 - the median ms per step and its range over the rounds, and the speed-up
-  against the reference: the run with the fewest devices at that N and M;
+  against the reference: the run with the fewest devices at that N, M, dtype,
+  --steps and --rounds;
 - the peak device memory, the largest over the devices
   (memory_stats()["peak_bytes_in_use"]), in GiB and in shares of g (|g|/D),
   and the pool it had to fit (XLA_PYTHON_CLIENT_MEM_FRACTION sets it);
 - the time of the step's two all-to-alls alone (a shard_map of the same
   block shape);
-- the largest relative difference of g and z⁺ from the reference, over 16 k_z
-  planes and moments 0, 1, M/2 and M. It should be round-off. A run that
+- the largest relative difference of g and z⁺ from the reference, over 15 k_z
+  planes inside the dealiased range (n_z = 0 and ±1 among them) and moments 0, 1,
+  M/2 and M. It should be round-off. A run that
   differs by more than 1e4 eps of its dtype gets the status "differs from
   reference": it is wrong, and its time meaningless;
 - with --checkpoint, the time to copy the state to the host (np.asarray) and
@@ -90,7 +92,7 @@ FORCING = Forcing(alfven=WhiteNoiseBand(amplitude=0.05, **BAND),
                   hermite=WhiteNoiseBand(amplitude=0.05, **BAND), moments=(0,))
 # hermite.HERMITE_IN_PLACE_ENTRIES for each path
 PATHS = {"auto": None, "in_place": 0, "batched": 2**62}
-SAMPLED_PLANES = 16
+SAMPLED_PLANES = 15
 ROUND_OFF_EPS = 1e4
 GIB = 2.0**30
 
@@ -154,7 +156,9 @@ def peak_bytes(devices) -> Optional[List[int]]:
 
 
 def sampled(n: int, M: int):
-    return np.arange(0, n, max(1, n // SAMPLED_PLANES)), np.array(sorted({0, 1, M // 2, M}))
+    kept = (n - 1) // 3
+    n_z = np.unique(np.r_[1, -1, np.linspace(-kept, kept, SAMPLED_PLANES - 2).round().astype(int)])
+    return n_z % n, np.array(sorted({0, 1, M // 2, M}))
 
 
 def run_one(args) -> int:
@@ -167,6 +171,8 @@ def run_one(args) -> int:
                rounds=args.rounds, jax=jax.__version__, status="started")
     row_file.write_text(json.dumps(row))
     try:
+        if jax.device_count() < D:
+            raise ValueError(f"{D} devices asked for, {jax.device_count()} present")
         hermite.HERMITE_IN_PLACE_ENTRIES = PATHS[path]
         devices = jax.devices()[:D]
         grid = SpectralGrid3D.create(Nx=n, Ny=n, Nz=n, Lx=1.0, Ly=1.0, Lz=1.0)
@@ -236,18 +242,18 @@ def rel_diff(a, b) -> float:
 def compared_rows(out: Path) -> List[Dict]:
     rows = [json.loads(p.read_text()) for p in sorted((out / "rows").glob("*.json"))]
     rows.sort(key=lambda r: (r["n"], r["M"], r["devices"], r["path"] != "auto", r["path"]))
+    same = lambda r: (r["n"], r["M"], r["dtype"], r["steps"], r["rounds"])  # noqa: E731
     sample = lambda r: out / "samples" / f"{run_name(r['n'], r['M'], r['devices'], r['path'])}.npz"  # noqa: E731
     for r in rows:
-        ok = [q for q in rows if (q["n"], q["M"]) == (r["n"], r["M"]) and q["status"] == "ok"
-              and sample(q).exists()]
-        if r["status"] != "ok" or not ok or not sample(r).exists():
+        if r["status"] != "ok" or not sample(r).exists():
             continue
-        ref = ok[0]
+        ref = next(q for q in rows if q["status"] == "ok" and same(q) == same(r) and sample(q).exists())
         r["reference"] = run_name(ref["n"], ref["M"], ref["devices"], ref["path"])
         r["speedup_vs_reference"] = ref["ms_per_step_median"] / r["ms_per_step_median"]
         a, b = np.load(sample(r)), np.load(sample(ref))
         r["g_rel_diff"], r["zp_rel_diff"] = rel_diff(a["g"], b["g"]), rel_diff(a["zp"], b["zp"])
-        if not max(r["g_rel_diff"], r["zp_rel_diff"]) <= ROUND_OFF_EPS * np.finfo(r["dtype"]).eps:
+        tol = ROUND_OFF_EPS * np.finfo(r["dtype"]).eps
+        if not (r["finite"] and r["g_rel_diff"] <= tol and r["zp_rel_diff"] <= tol):
             r["status"] = "differs from reference"
     return rows
 
@@ -300,11 +306,14 @@ def main() -> None:
     flags += ["--float32"] * args.float32 + ["--checkpoint"] * args.checkpoint
     for M in args.M:
         for D in sorted(args.devices):
-            print(f"\n=== {run_name(args.n, M, D, args.path)}", flush=True)
+            name = run_name(args.n, M, D, args.path)
+            print(f"\n=== {name}", flush=True)
+            row_file = args.out / "rows" / f"{name}.json"
+            row_file.unlink(missing_ok=True)
             subprocess.run([sys.executable, "-u", __file__, "--one", "--n", str(args.n), "--M", str(M),
                             "--devices", str(D), *flags])
-            row_file = args.out / "rows" / f"{run_name(args.n, M, D, args.path)}.json"
-            row = json.loads(row_file.read_text())
+            row = (json.loads(row_file.read_text()) if row_file.exists()
+                   else dict(n=args.n, M=M, devices=D, path=args.path, status="started"))
             if row["status"] == "started":
                 row["status"] = "died"
                 row_file.write_text(json.dumps(row))

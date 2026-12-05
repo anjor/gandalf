@@ -175,7 +175,7 @@ Issue #218 measured the gain for the run it would serve: krmhd-research study 05
 - The slice updates bound the gain. The Elsasser limit sets H = 4.9e-4 at both M, so H/dt is 1.7 at M = 32 and 2.4 at M = 64, against 3.7 to 4.6 at M = 64 under the same rule at β_i = 1. The multirate step makes 1.20 and 1.41 times fewer slice updates, against 1.8 to 2.0 at β_i = 1. The likely cause is that the slice speeds scale with √β_i, so at β_i = 0.3 fewer slices are much faster than z± (inferred, not isolated: Λ also differs).
 - The GPU turns 84 to 86% of the update ratio into wall time. The z± part costs 5.7% of a `lawson_rk4` step at M = 32 and 3.0% at M = 64 (`elsasser` in the JSON).
 - The `lawson_rk4` step agrees with `scripts/multidevice_benchmark.py` on the same GPU: 160 ms at M = 32 and 301 ms at M = 64, against 160 and 305 ms.
-- At 512³ the multirate step would need M = 64 on one GPU, which does not fit (`docs/multi_gpu_slices.md`), and at M = 32 it saves nothing. For study 05, sharded `lawson_rk4` is the faster route.
+- At 512³ the multirate step would need M = 64 on one GPU, where `lawson_rk4` does not fit (`docs/multi_gpu_slices.md`; the multirate step's memory is not measured), and at M = 32 it saves nothing. For study 05, sharded `lawson_rk4` is the faster route.
 
 ## Recommendation
 
@@ -225,7 +225,7 @@ $S report --out DIR                                                             
 
 The other runs of the stability table follow the same pattern. Single runs take from 15 s (ideal, 32³) to 15 min (`lawson_rk4`, 32³, M = 64, 10 τ_A, exact rule).
 
-The GPU table ran on the deployed app `gandalf-krmhd-b200x1` (one B200, see `docs/multi_gpu_slices.md` for deploying a named app), 1 to 3 minutes per call:
+The GPU table ran on the deployed app `gandalf-krmhd-b200x1` (one B200, see `docs/multi_gpu_slices.md` for deploying a named app), 10 minutes of one B200 in all:
 
 ```bash
 R=/results/p1-n256/beta0p3/P1_forced-beta0p3-n256_20261031_115113/restart.npz
