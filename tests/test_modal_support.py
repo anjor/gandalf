@@ -237,7 +237,7 @@ class TestSubmitCLI:
         argv = ["modal_submit.py", "script", "--project-dir", ".", "--include", "s", "--script", "s/d.py"]
         monkeypatch.setattr(sys, "argv", argv)
         submit.main()
-        assert seen["kwargs"]["app"] is None  # spawn_script then uses APP_NAME
+        assert seen["kwargs"]["app"] is None
         monkeypatch.setattr(sys, "argv", argv + ["--app", "gandalf-krmhd-b200x4"])
         submit.main()
         assert seen["kwargs"]["app"] == "gandalf-krmhd-b200x4"

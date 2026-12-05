@@ -69,14 +69,12 @@ from krmhd.timestepping import (  # noqa: E402
     slice_advection_radius,
 )
 
-# Λ, β_i, η and ν of each --physics preset: P1's forced_beta1 (the default), and
-# krmhd-research study 05 at β_i = 0.3, the physics of its 256³ and 512³ runs
 PHYSICS = {
     "p1": dict(LAMBDA=math.sqrt(5.0), BETA=1.0, ETA=200.0, NU=30.0),
     "study05": dict(LAMBDA=-1 + 10 / 3 + math.sqrt(4 + 100 / 9), BETA=0.3, ETA=300.0,
                     NU=30 * math.sqrt(0.5) * math.sqrt(0.3)),
 }
-LAMBDA, BETA, ETA, NU = (PHYSICS["p1"][k] for k in ("LAMBDA", "BETA", "ETA", "NU"))  # main() applies --physics
+LAMBDA, BETA, ETA, NU = (PHYSICS["p1"][k] for k in ("LAMBDA", "BETA", "ETA", "NU"))
 HYPER_R, HYPER_N = 2, 6
 EPS_A = EPS_G = 0.3
 DT_REF = 2e-3  # the forcing injects at ε for any dt (WhiteNoiseBand.dt_ref)
@@ -201,7 +199,6 @@ def save_json(path: Path, data) -> None:
 
 
 def pad(state: KRMHDState, N: int, M: int) -> KRMHDState:
-    """Zero-pad z± to an N³ grid and g to N³ and M + 1 moments, dropping moments above M."""
     zp, zm, g = host(state)
     n0 = zp.shape[1]
     scale = (N / n0) ** 3  # GANDALF's forward FFT is unnormalised
@@ -628,7 +625,8 @@ def main() -> None:
     ap.add_argument("--tag", default="")
     ap.add_argument("--physics", default="p1", choices=sorted(PHYSICS), help="Λ, β_i, η and ν")
     a = ap.parse_args()
-    globals().update(PHYSICS[a.physics])
+    global LAMBDA, BETA, ETA, NU
+    LAMBDA, BETA, ETA, NU = (PHYSICS[a.physics][k] for k in ("LAMBDA", "BETA", "ETA", "NU"))
     Path(a.out).mkdir(parents=True, exist_ok=True)
     dict(spinup=cmd_spinup, frozen=cmd_frozen, radii=cmd_radii, run=cmd_run,
          accuracy=cmd_accuracy, cost=cmd_cost, report=cmd_report)[a.command](a)

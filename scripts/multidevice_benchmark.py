@@ -91,7 +91,7 @@ FORCING = Forcing(alfven=WhiteNoiseBand(amplitude=0.05, **BAND),
 # hermite.HERMITE_IN_PLACE_ENTRIES for each path
 PATHS = {"auto": None, "in_place": 0, "batched": 2**62}
 SAMPLED_PLANES = 16
-ROUND_OFF = 1e4  # largest relative difference from the reference, in units of the dtype's eps
+ROUND_OFF_EPS = 1e4
 GIB = 2.0**30
 
 
@@ -104,7 +104,6 @@ def mesh_of(n_devices: int) -> Optional[Mesh]:
 
 
 def initial_state(grid: SpectralGrid3D, M: int, mesh: Optional[Mesh], dtype) -> KRMHDState:
-    """A k⁻⁵ᐟ³ z± spectrum and an in-band white-noise g drawn on the devices, split along k_z."""
     z = initialize_random_spectrum(grid, M=1, alpha=5 / 3, amplitude=0.5, k_min=1.0, k_max=8.0,
                                    beta_i=BETA, nu=NU, Lambda=LAMBDA, seed=1)
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
@@ -159,7 +158,6 @@ def sampled(n: int, M: int):
 
 
 def run_one(args) -> int:
-    """One (N, M, devices, path) in this process; writes its row and samples into --out."""
     n, M, D, path = args.n, args.M[0], args.devices[0], args.path
     dtype = np.complex64 if args.float32 else np.complex128
     name = run_name(n, M, D, path)
@@ -191,7 +189,7 @@ def run_one(args) -> int:
                    init_peak_bytes=peak_bytes(devices))
 
         t0 = time.perf_counter()
-        loop.advance(args.steps)  # compiles
+        loop.advance(args.steps)
         jax.block_until_ready(loop.state.g)
         row["first_call_s"] = time.perf_counter() - t0
         times = []
@@ -236,7 +234,6 @@ def rel_diff(a, b) -> float:
 
 
 def compared_rows(out: Path) -> List[Dict]:
-    """Every row in out, each with its speed-up against and difference from its reference."""
     rows = [json.loads(p.read_text()) for p in sorted((out / "rows").glob("*.json"))]
     rows.sort(key=lambda r: (r["n"], r["M"], r["devices"], r["path"] != "auto", r["path"]))
     sample = lambda r: out / "samples" / f"{run_name(r['n'], r['M'], r['devices'], r['path'])}.npz"  # noqa: E731
@@ -250,7 +247,7 @@ def compared_rows(out: Path) -> List[Dict]:
         r["speedup_vs_reference"] = ref["ms_per_step_median"] / r["ms_per_step_median"]
         a, b = np.load(sample(r)), np.load(sample(ref))
         r["g_rel_diff"], r["zp_rel_diff"] = rel_diff(a["g"], b["g"]), rel_diff(a["zp"], b["zp"])
-        if not max(r["g_rel_diff"], r["zp_rel_diff"]) <= ROUND_OFF * np.finfo(r["dtype"]).eps:
+        if not max(r["g_rel_diff"], r["zp_rel_diff"]) <= ROUND_OFF_EPS * np.finfo(r["dtype"]).eps:
             r["status"] = "differs from reference"
     return rows
 
@@ -261,7 +258,7 @@ def table(rows: List[Dict]) -> str:
              "z⁺ rel diff | status |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
-        if "ms_per_step_median" not in r or r["ms_per_step_median"] is None:
+        if "ms_per_step_median" not in r:
             lines.append(f"| {r['n']} | {r['M']} | {r['devices']} | {r['path']} | | | | | | | | | {r['status']} |")
             continue
         peak = "-"
@@ -308,7 +305,7 @@ def main() -> None:
                             "--devices", str(D), *flags])
             row_file = args.out / "rows" / f"{run_name(args.n, M, D, args.path)}.json"
             row = json.loads(row_file.read_text())
-            if row["status"] == "started":  # the process died without writing its outcome
+            if row["status"] == "started":
                 row["status"] = "died"
                 row_file.write_text(json.dumps(row))
 
