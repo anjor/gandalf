@@ -2416,13 +2416,16 @@ def hermite_flux(state: KRMHDState) -> Array:
     psi = (state.z_plus - state.z_minus) / 2.0
     k_parallel = grid.kz[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
     grad_z = 1j * k_parallel * g_m_plus_1
-    bracket_psi = jax.vmap(
-        lambda h: poisson_bracket_3d(
-            psi, h, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx, grid.dealias_mask
+    bracket_psi = jnp.moveaxis(
+        jax.lax.map(
+            lambda h: poisson_bracket_3d(
+                psi, h, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx, grid.dealias_mask
+            ),
+            jnp.moveaxis(g_m_plus_1, -1, 0),
         ),
-        in_axes=-1,
-        out_axes=-1,
-    )(g_m_plus_1)
+        0,
+        -1,
+    )
     grad_par = grad_z + bracket_psi
 
     # Link coefficient √βᵢ·pₘ·√((m+1)/2), with p₀ = 1 - 1/Λ, pₘ = 1 (m ≥ 1)
