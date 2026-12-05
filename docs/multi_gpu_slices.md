@@ -60,8 +60,8 @@ Between steps each device holds its share of g. The peak memory of a step per de
 
 - All at once, one GPU holds about 8 shares and a mesh 9.3 to 11.4. The exchanges add 1 to 3 shares: the copy padded to D·n_own slices, the all-to-all's input chunks and its output.
 - In place, one GPU holds 3.5 shares and a mesh 4.1 to 4.3. Going from one GPU to two cuts the memory per GPU by 1.6 times (115.1 against 70.8 GiB at 512³, M = 32), and going from two to four cuts it by 1.9 times (135.1 against 70.6 GiB at M = 64).
-- `hermite.advance_in_place` runs a GPU's share in place when 14 shares exceed the pool. That is above the measured 8 to 11.4, so the rule keeps some runs in place that would fit all at once: 512³, M = 32 on two GPUs and M = 64 on four, at 158 GiB of a 169 GiB pool. Do not force them all at once: past 2³¹ real entries in one batched inverse FFT the step is wrong on a GPU (#219), and both of these are past it.
-- At 512³ the in-place step costs no more per slice than the all-at-once step: 48 ms per slice per step at M = 64 on four GPUs in place (17 slices each) against 53 ms at M = 32 all at once (9 slices each). At 64³ in place was 2.6 to 2.9 times slower, because one 64³ slice does not fill a B200 and one 512³ slice does. The per-slice times are the only evidence. No configuration at 512³ ran both paths correctly.
+- `hermite.advance_in_place` runs a GPU's share in place when 14 shares exceed the pool. That is above the measured 8 to 11.4, so the rule keeps some runs in place that would fit all at once: 512³, M = 32 on two GPUs and M = 64 on four, at 158 GiB of a 169 GiB pool. Before the fix for #219, forcing them all at once gave wrong g.
+- At 512³ the in-place step costs no more per slice than the all-at-once step: 48 ms per slice per step at M = 64 on four GPUs in place (17 slices each) against 53 ms at M = 32 all at once (9 slices each). At 64³ in place was 2.6 to 2.9 times slower, because one 64³ slice does not fill a B200 and one 512³ slice does. The whole step agrees at M = 64 on four GPUs, where both paths ran correctly after #219: 821 ms per step in place against 834 ms all at once.
 
 ## CPU validation
 
@@ -120,7 +120,8 @@ The overhead check uses 32³, M = 64 on 4 virtual CPU devices that share the mac
 - The speed-up is below D for three reasons. The z± part runs on every GPU: 5.7% of a one-GPU step at 256³, M = 32 and 3.0% at M = 64, measured on the same B200 (`docs/multirate_slices_study.md`). Zero slices pad M + 1 to a multiple of D: 33 slices become 34 or 36. The all-to-all pair takes 6 to 8% of the step. A model with these three terms, T₁·(f + (1 − f)·padded slices/(M + 1)/D) plus the all-to-all pair, gives the 512³, M = 32 times to within 2%. At 256³ the measured steps are 3 to 7% slower than the model, and the three terms do not explain that.
 - Each GPU sends 2(D−1)/D of its padded share of g in the all-to-all pair: 27.5 GB at 512³, M = 64 on four GPUs, in 55.8 ms, about 490 GB/s per GPU.
 - Steps per τ_A turn these into the cost of a run. At the 9,800 steps per τ_A of krmhd-research study 05 at 512³ (from #218, not measured here), 60 τ_A is 590,000 steps: 5.6 days on four B200s at M = 64 (537 GPU-hours), 3.2 days on four at M = 32 (311 GPU-hours), and 9.5 days on one at M = 32 (229 GPU-hours). The benchmark's physics (β_i = 1) differs from the study's (β_i = 0.3). The step time depends on the grid, M, the path and the device count, not on these parameters.
-- Forcing the all-at-once path at 512³, M = 32 on two GPUs and M = 64 on four (`--path batched`) fitted at 158 GiB per GPU but gave g wrong by factors of 4e165 and 9e165 (#219). The benchmark marks such rows "differs from reference". At M = 64 on two GPUs all at once runs out of memory.
+- Forcing the all-at-once path at 512³, M = 32 on two GPUs and M = 64 on four (`--path batched`) fitted at 158 GiB per GPU but gave g wrong by factors of 4e165 and 9e165. A batched inverse FFT with 2³¹ or more real output entries is wrong on a GPU (#219). The benchmark marks such rows "differs from reference". At M = 64 on two GPUs all at once runs out of memory.
+- With the fix for #219, the forced all-at-once step at 512³, M = 64 on four GPUs matches the in-place step to 3.1e-18 in g, at 158.7 GiB per GPU and 834 ms per step (`gandalf-results:issue219_multigpu`, from a checkout's `src` packed into the run with `PYTHONPATH=/root/project/src`).
 
 ## Running on several GPUs on Modal
 
@@ -167,7 +168,7 @@ state = gandalf_step(state, dt, eta, v_A, scheme="lawson_rk4", mesh=mesh)
 
 ## Rerunning the measurements
 
-The 256³ and 512³ tables come from four calls on `gandalf-krmhd-b200x4`, all into one folder, so the benchmark builds one table. The last call forces the all-at-once path and shows #219 until it is fixed:
+The 256³ and 512³ tables come from four calls on `gandalf-krmhd-b200x4`, all into one folder, so the benchmark builds one table. The last call forces the all-at-once path. On a deployment without the fix for #219 (v0.9.1 and earlier) it shows that bug:
 
 ```bash
 B="python scripts/modal_submit.py script --app gandalf-krmhd-b200x4 --project-dir . \
