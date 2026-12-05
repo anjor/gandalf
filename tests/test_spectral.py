@@ -869,10 +869,10 @@ class TestFFTOperations3D:
         assert jnp.allclose(field_back.imag, 0.0, atol=1e-12)
 
     @pytest.mark.parametrize("batch", [(12,), (3, 4)])
-    def test_irfftn_batched_splits_without_copying_the_output(self, batch, monkeypatch):
-        """Issue #219: a batch of 12 fields past IRFFTN_MAX_ENTRIES (11 fields) gives
-        the values of one call, and the split adds under half its output to the
-        compiled temporaries."""
+    def test_irfftn_batched_splits_without_copying_the_output(self, batch, monkeypatch, irfft_sizes):
+        """Issue #219: a batch of 12 fields past IRFFTN_MAX_ENTRIES (11 fields) makes
+        no larger inverse FFT, gives the values of one call, and the split adds under
+        half its output to the compiled temporaries."""
         from krmhd import spectral
 
         Nz, Ny, Nx = 8, 10, 12
@@ -880,10 +880,12 @@ class TestFFTOperations3D:
         rng = np.random.default_rng(0)
         f = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
         one_call = jnp.fft.irfftn(f, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
-        monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", 11 * Nz * Ny * Nx)
-        jax.clear_caches()
+        limit = 11 * Nz * Ny * Nx
+        monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", limit)
         split = jax.jit(spectral.irfftn_batched, static_argnums=(1, 2, 3))
-        np.testing.assert_array_equal(split(f, Nz, Ny, Nx), one_call)
+        real, sizes = irfft_sizes(lambda: split(f, Nz, Ny, Nx))
+        assert max(sizes) <= limit, sorted(set(sizes))
+        np.testing.assert_array_equal(real, one_call)
         temp = split.lower(f, Nz, Ny, Nx).compile().memory_analysis().temp_size_in_bytes
         assert temp < 0.5 * one_call.nbytes, temp / one_call.nbytes
 

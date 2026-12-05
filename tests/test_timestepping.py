@@ -2736,11 +2736,9 @@ def test_in_place_step_keeps_dtypes(scheme, mixed, hermite_in_place):
 
 @pytest.mark.parametrize("scheme", ["lawson_rk4", "lawson_rk4_multirate", "imex_rk222", "imex_ars343"])
 @pytest.mark.parametrize("hermite_in_place", [False], indirect=True)
-def test_all_at_once_step_splits_large_inverse_ffts(scheme, hermite_in_place, monkeypatch, tmp_path):
+def test_all_at_once_step_splits_large_inverse_ffts(scheme, hermite_in_place, monkeypatch, irfft_sizes):
     """Issue #219: on a GPU, a batched inverse FFT with 2³¹ or more real output
     entries returns wrong values."""
-    import re
-
     from krmhd import spectral
     from krmhd.physics import enforce_hermitian_state
 
@@ -2767,17 +2765,7 @@ def test_all_at_once_step_splits_large_inverse_ffts(scheme, hermite_in_place, mo
     ref = step()
     three_slices = 3 * grid.Nz * grid.Ny * grid.Nx
     monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", three_slices)
-    jax.clear_caches()
-    jax.config.update("jax_dump_ir_to", str(tmp_path))
-    try:
-        new = step()
-    finally:
-        jax.config.update("jax_dump_ir_to", "")
-
-    irfft_output = re.compile(r"stablehlo\.fft.*IRFFT.*->\s*tensor<([0-9x]+)xf")
-    sizes = [int(np.prod([int(n) for n in m.group(1).split("x")]))
-             for f in tmp_path.glob("*.mlir") for m in irfft_output.finditer(f.read_text())]
-    assert sizes, "no inverse FFT found in the dumped step"
+    new, sizes = irfft_sizes(step)
     assert max(sizes) <= three_slices, sorted(set(sizes))
     for name in ("z_plus", "z_minus", "g"):
         a, b = getattr(new, name), getattr(ref, name)

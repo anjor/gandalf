@@ -1353,6 +1353,21 @@ class TestHermiteFlux:
         expected_shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, state.M)
         assert flux.shape == expected_shape, f"Flux shape {flux.shape} != {expected_shape}"
 
+    def test_hermite_flux_splits_large_inverse_ffts(self, monkeypatch, irfft_sizes):
+        """Issue #219: with spectral.IRFFTN_MAX_ENTRIES lowered to one field, the flux
+        makes no larger inverse FFT and keeps its values."""
+        from krmhd import spectral
+        from krmhd.diagnostics import hermite_flux
+
+        grid = SpectralGrid3D.create(Nx=12, Ny=10, Nz=8)
+        state = initialize_random_spectrum(grid, M=5, alpha=5/3, amplitude=0.1, seed=42)
+        ref = hermite_flux(state)
+        one_field = grid.Nz * grid.Ny * grid.Nx
+        monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", one_field)
+        flux, sizes = irfft_sizes(lambda: hermite_flux(state))
+        assert max(sizes) <= one_field, sorted(set(sizes))
+        assert float(jnp.max(jnp.abs(flux - ref))) <= 1e-6 * float(jnp.max(jnp.abs(ref)))
+
     def test_hermite_flux_reality(self):
         """Test that flux is real-valued (imaginary part of product)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
