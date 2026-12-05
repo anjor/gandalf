@@ -719,14 +719,21 @@ IRFFTN_MAX_ENTRIES = 2**31 - 1
 def irfftn_batched(field_fourier: Array, Nz: int, Ny: int, Nx: int) -> Array:
     """
     Inverse rfft over the last three axes of [..., Nz, Ny, Nx//2+1], with any
-    leading batch axes. Past IRFFTN_MAX_ENTRIES real entries it transforms one
-    3D field at a time.
+    leading batch axes. Past IRFFTN_MAX_ENTRIES real entries it transforms the
+    batch in groups of at most half of it, written one after another into the
+    output.
     """
     batch = field_fourier.shape[:-3]
-    if math.prod(batch) * Nz * Ny * Nx <= IRFFTN_MAX_ENTRIES:
+    count = math.prod(batch)
+    fits = max(1, IRFFTN_MAX_ENTRIES // (Nz * Ny * Nx))
+    if count <= fits:
         return jnp.fft.irfftn(field_fourier, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
-    fields = field_fourier.reshape((-1,) + field_fourier.shape[-3:])
-    real = jax.lax.map(lambda field: jnp.fft.irfftn(field, s=(Nz, Ny, Nx)), fields)
+    fields = field_fourier.reshape((count,) + field_fourier.shape[-3:])
+    size = min(fits, -(-count // 2))
+    real = jnp.zeros((count, Nz, Ny, Nx), jnp.finfo(field_fourier.dtype).dtype)
+    for start in range(0, count, size):
+        group = jnp.fft.irfftn(fields[start:start + size], s=(Nz, Ny, Nx), axes=(-3, -2, -1))
+        real = real.at[start:start + size].set(group)
     return real.reshape(batch + (Nz, Ny, Nx))
 
 
