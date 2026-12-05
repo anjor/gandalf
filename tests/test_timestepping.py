@@ -2694,6 +2694,49 @@ def test_imex222_step_memory():
     assert peak < 4.0 * g_bytes, f"peak = {peak / g_bytes:.2f} × g"
 
 
+@pytest.mark.parametrize("scheme", ["lawson_rk4", "imex_rk222"])
+@pytest.mark.parametrize("hermite_in_place", [False], indirect=True)
+def test_split_inverse_ffts_keep_the_step_peak(scheme, hermite_in_place, monkeypatch):
+    """Issue #219: past spectral.IRFFTN_MAX_ENTRIES the all-at-once step's compiled
+    peak (arguments + outputs + temporaries, CPU memory analysis) does not grow. At
+    512³ that step nearly fills a B200. Looping over the fields with lax.map raised
+    the lawson_rk4 peak from 8.4 to 12.7 copies of g, and a 512³, M = 64 step on
+    four B200s ran out of memory."""
+    import math
+
+    from krmhd import spectral
+    from krmhd.timestepping import KRMHDFields, _gandalf_step_imex222_jit, _gandalf_step_lawson_rk4_jit
+
+    N, M = 32, 16
+    real = jnp.zeros(()).dtype
+    cplx = (jnp.zeros(()) * 1j).dtype
+    S = jax.ShapeDtypeStruct
+    fields = KRMHDFields(
+        z_plus=S((N, N, N // 2 + 1), cplx), z_minus=S((N, N, N // 2 + 1), cplx),
+        g=S((N, N, N // 2 + 1, M + 1), cplx), time=S((), real),
+    )
+    args = (fields, 1e-3, S((N // 2 + 1,), real), S((N,), real), S((N,), real),
+            S((N, N, N // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, 1.0, math.sqrt(5.0), M, N, N, N, 2, 6)
+    if scheme == "lawson_rk4":
+        step, kw = _gandalf_step_lawson_rk4_jit, dict(
+            streaming_eigenvalues=S((M + 1,), real), streaming_P_T=S((M + 1, M + 1), real),
+            streaming_P_inv_T=S((M + 1, M + 1), real))
+    else:
+        step, kw = _gandalf_step_imex222_jit, {}
+
+    def peak() -> int:
+        jax.clear_caches()
+        stats = step.lower(*args, eta_z=0.0, hyper_rz=1, closure="zero", **kw).compile().memory_analysis()
+        return (stats.argument_size_in_bytes + stats.output_size_in_bytes
+                + stats.temp_size_in_bytes - stats.alias_size_in_bytes)
+
+    whole = peak()
+    monkeypatch.setattr(spectral, "IRFFTN_MAX_ENTRIES", M * N**3)
+    split = peak()
+    g_bytes = N * N * (N // 2 + 1) * (M + 1) * cplx.itemsize
+    assert split <= whole + 0.1 * g_bytes, f"{whole / g_bytes:.2f} → {split / g_bytes:.2f} × g"
+
+
 @pytest.mark.parametrize("scheme", ["lawson_rk4", "imex_rk222", "imex_ars343"])
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("hermite_in_place", [False], indirect=True)
