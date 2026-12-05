@@ -25,8 +25,9 @@ Reported per (N, M, devices, path):
 - the time of the step's two all-to-alls alone (a shard_map of the same
   block shape);
 - the largest relative difference of g and z⁺ from the reference, over 16 k_z
-  planes and moments 0, 1, M/2 and M. It should be round-off. NaN or a large
-  value means the run is wrong and its time meaningless;
+  planes and moments 0, 1, M/2 and M. It should be round-off. A run that
+  differs by more than 1e4 eps of its dtype gets the status "differs from
+  reference": it is wrong, and its time meaningless;
 - with --checkpoint, the time to copy the state to the host (np.asarray) and
   to write it with np.savez into --out, as a driver's restart file does.
 
@@ -90,6 +91,7 @@ FORCING = Forcing(alfven=WhiteNoiseBand(amplitude=0.05, **BAND),
 # hermite.HERMITE_IN_PLACE_ENTRIES for each path
 PATHS = {"auto": None, "in_place": 0, "batched": 2**62}
 SAMPLED_PLANES = 16
+ROUND_OFF = 1e4  # largest relative difference from the reference, in units of the dtype's eps
 GIB = 2.0**30
 
 
@@ -248,6 +250,8 @@ def compared_rows(out: Path) -> List[Dict]:
         r["speedup_vs_reference"] = ref["ms_per_step_median"] / r["ms_per_step_median"]
         a, b = np.load(sample(r)), np.load(sample(ref))
         r["g_rel_diff"], r["zp_rel_diff"] = rel_diff(a["g"], b["g"]), rel_diff(a["zp"], b["zp"])
+        if not max(r["g_rel_diff"], r["zp_rel_diff"]) <= ROUND_OFF * np.finfo(r["dtype"]).eps:
+            r["status"] = "differs from reference"
     return rows
 
 
@@ -257,7 +261,7 @@ def table(rows: List[Dict]) -> str:
              "z⁺ rel diff | status |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
-        if r["status"] != "ok":
+        if "ms_per_step_median" not in r or r["ms_per_step_median"] is None:
             lines.append(f"| {r['n']} | {r['M']} | {r['devices']} | {r['path']} | | | | | | | | | {r['status']} |")
             continue
         peak = "-"
@@ -271,7 +275,7 @@ def table(rows: List[Dict]) -> str:
         lines.append(
             f"| {r['n']} | {r['M']} | {r['devices']} | {r['path']} | {r['device_path']} | {peak} | {pool} | "
             f"{r['ms_per_step_median']:.1f} ({r['ms_min']:.1f}-{r['ms_max']:.1f}) | {speed} | {comm} | "
-            f"{diff('g_rel_diff')} | {diff('zp_rel_diff')} | ok |")
+            f"{diff('g_rel_diff')} | {diff('zp_rel_diff')} | {r['status']} |")
     return "\n".join(lines)
 
 
