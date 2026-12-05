@@ -15,7 +15,7 @@ def test_import_krmhd():
     import krmhd
     
     assert hasattr(krmhd, "__version__")
-    assert krmhd.__version__ == "0.9.1"
+    assert krmhd.__version__ == "0.9.2"
 
 
 def test_import_core_dependencies():
