@@ -70,7 +70,9 @@ from krmhd.hermite import (
     imex_solve,
     validate_closure,
 )
-from krmhd.spectral import SpectralGrid3D, derivative_x, derivative_y, rfftn_inverse
+from krmhd.spectral import (
+    SpectralGrid3D, derivative_x, derivative_y, irfftn_batched, rfftn_inverse,
+)
 
 
 # =============================================================================
@@ -446,12 +448,8 @@ def _slice_advection_rhs(
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
 
-    def to_real(field_fourier: Array) -> Array:
-        """Inverse rfft over the last three axes (any leading batch axis)."""
-        return jnp.fft.irfftn(field_fourier, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
-
-    dh_dx = to_real(1j * kx_3d * h)
-    dh_dy = to_real(1j * ky_3d * h)
+    dh_dx = irfftn_batched(1j * kx_3d * h, Nz, Ny, Nx)
+    dh_dy = irfftn_batched(1j * ky_3d * h, Nz, Ny, Nx)
 
     # {Φ + c_j Ψ, h_j} = ∂x(Φ + c_j Ψ)·∂y h_j - ∂y(Φ + c_j Ψ)·∂x h_j
     c = slice_speeds[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
