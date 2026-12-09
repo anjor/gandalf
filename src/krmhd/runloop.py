@@ -395,14 +395,13 @@ def _advance_impl(
 
 # The carry (argument 0) is donated: XLA writes the new fields into its buffers.
 #
-# XLA's while-loop invariant code motion hoists each copy of a repeated
-# loop-invariant subexpression (the 1j·kx, 1j·ky derivative factors of the
-# separately inlined z_plus_rhs and z_minus_rhs, for example) into its own loop
-# operand before CSE merges the copies. CSE then cannot merge the FFTs that
-# consume them: at 16³, M = 2 the Lawson-RK4 loop body ran 72 inverse FFTs to
-# the standalone step's 36. With the pass off, the body compiles to the
-# standalone step's FFT count and recomputes the small invariants each step,
-# as gandalf_step does.
+# XLA's while-loop invariant code motion is off. It hoists the step's
+# invariants (wavenumber products, damping and phase factors) into loop
+# operands that stay live across the loop: at 64³ that raised the compiled
+# peak by 6.3 MiB (17% at M = 0) for no measurable speed. Off, the body
+# recomputes them each step, as gandalf_step does. (It once also hid repeated
+# derivative factors from CSE and doubled the loop's FFTs; each gradient is
+# now computed once, so the FFT counts no longer depend on it.)
 _JIT = dict(static_argnames=("plan",), donate_argnums=(0,))
 try:
     _advance = jax.jit(
