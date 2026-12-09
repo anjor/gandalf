@@ -217,7 +217,7 @@ def diagnostics(fields: KRMHDFields, grid: SpectralGrid3D, c: Consts, cfg: Cfg, 
     dt_cfl = cfl_timestep_estimate(zp, zm, grid, cfg.M, cfg.beta_i, cfg.Lambda, 1.0, 0.3, "zero")
     E_nperp = jnp.zeros(bins[0]).at[c.n_perp.ravel()].add(e.ravel())
     E_nz = jnp.zeros(bins[1]).at[c.n_z.ravel()].add(e.ravel())
-    W_m = jnp.sum(c.wg[..., None] * jnp.abs(fields.g) ** 2, axis=(0, 1, 2))
+    W_m = jnp.sum(c.wg * jnp.abs(fields.g) ** 2, axis=(1, 2, 3))
     finite = jnp.stack([jnp.isfinite(zp).all() & jnp.isfinite(zm).all(), jnp.isfinite(fields.g).all()])
     scal = jnp.stack([
         jnp.sum(e), jnp.sum(2.0 * c.ew * jnp.abs(phi) ** 2), jnp.sum(2.0 * c.ew * jnp.abs(A) ** 2),
@@ -239,7 +239,7 @@ def save_checkpoint(path: Path, fields: KRMHDFields, key, step: int, t: float, d
     tmp = path.with_suffix(".tmp.npz")
     np.savez(
         tmp, z_plus=np.asarray(fields.z_plus), z_minus=np.asarray(fields.z_minus),
-        g=np.asarray(fields.g), key=np.asarray(key), step=step, t=t, dt=dt,
+        g=np.moveaxis(np.asarray(fields.g), 0, -1), key=np.asarray(key), step=step, t=t, dt=dt,
     )
     tmp.replace(path)
 
@@ -272,7 +272,7 @@ def main() -> int:
     if ckpts:
         d = np.load(ckpts[-1])
         fields = KRMHDFields(z_plus=jnp.asarray(d["z_plus"]), z_minus=jnp.asarray(d["z_minus"]),
-                             g=jnp.asarray(d["g"]), time=jnp.asarray(float(d["t"])))
+                             g=jnp.moveaxis(d["g"], -1, 0), time=jnp.asarray(float(d["t"])))
         key = jnp.asarray(d["key"])
         step = int(d["step"])
         assert abs(float(d["dt"]) - dt) < 1e-12 * dt
@@ -296,7 +296,7 @@ def main() -> int:
         E_min = min([float(r["E"]) for r in rows if float(r["t"]) >= 20.0] or [math.inf])
     else:
         fields = KRMHDFields(z_plus=jnp.asarray(state.z_plus), z_minus=jnp.asarray(state.z_minus),
-                             g=jnp.asarray(state.g), time=jnp.asarray(float(state.time)))
+                             g=jnp.moveaxis(state.g, -1, 0), time=jnp.asarray(float(state.time)))
         key = jax.random.PRNGKey(42)
         step = 0
         spec = {}

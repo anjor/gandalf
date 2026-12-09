@@ -149,23 +149,22 @@ def alfven_energy(zp, zm, C):
 
 
 def free_energy_m(g, C):
-    """W_m = p_m <g_m²>, [M+1]."""
-    return C["P"] * jnp.sum(C["W"][..., None] * jnp.abs(g) ** 2, axis=(0, 1, 2)) / N6
+    """W_m = p_m <g_m²>, [M+1], for moment-major g."""
+    return C["P"] * jnp.sum(C["W"] * jnp.abs(g) ** 2, axis=(1, 2, 3)) / N6
 
 
 def hermite_flux(zp, zm, g, C):
     """Π_{m+1/2} = 2√β_i p_m T_{m,m+1} <g_m ∇∥g_{m+1}>, ∇∥ = ∂z + {Ψ, ·}, [M] (P1's Pi_fa)."""
     psi = 0.5 * (zp - zm)
-    gm = jnp.moveaxis(g, -1, 0)  # [M+1, Nz, Ny, Nkx]
     ikx = 1j * C["KX"][None, None, :]
     iky = 1j * C["KY"][:, None]
 
     def real(f):
         return jnp.fft.irfftn(f, s=(N, N, N), axes=(-3, -2, -1))
 
-    bracket = real(ikx * psi) * real(iky * gm) - real(iky * psi) * real(ikx * gm)
-    gpar = 1j * C["KZ"][:, None, None] * gm + jnp.fft.rfftn(bracket, axes=(-3, -2, -1)) * C["MASK"]
-    corr = jnp.sum(C["W"] * jnp.real(jnp.conj(gm[:-1]) * gpar[1:]), axis=(-3, -2, -1)) / N6
+    bracket = real(ikx * psi) * real(iky * g) - real(iky * psi) * real(ikx * g)
+    gpar = 1j * C["KZ"][:, None, None] * g + jnp.fft.rfftn(bracket, axes=(-3, -2, -1)) * C["MASK"]
+    corr = jnp.sum(C["W"] * jnp.real(jnp.conj(g[:-1]) * gpar[1:]), axis=(-3, -2, -1)) / N6
     return C["COEF"] * corr
 
 
@@ -178,17 +177,17 @@ def budget_terms(before, after, inc, dt, C, flux: bool):
     """
     zp_f = before.z_plus + inc.alfven
     zm_f = before.z_minus + inc.alfven
-    g_f = before.g.at[..., 0].add(inc.hermite)
+    g_f = before.g.at[0].add(inc.hermite)
     E_b, E_f, E_a = (alfven_energy(a, b, C) for a, b in
                      ((before.z_plus, before.z_minus), (zp_f, zm_f), (after.z_plus, after.z_minus)))
     W_b, W_f, W_a = (free_energy_m(g, C) for g in (before.g, g_f, after.g))
     fa = jnp.expm1(2.0 * ETA * C["RK"] * dt)  # D_η⁻² - 1
     fn = jnp.expm1(2.0 * C["CR"] * dt)  # D_ν⁻² - 1
     eA = 0.25 * C["W"] * C["KP2"] * (jnp.abs(after.z_plus) ** 2 + jnp.abs(after.z_minus) ** 2) / N6
-    g2k = C["W"][..., None] * jnp.abs(after.g) ** 2 / N6
+    g2k = C["W"] * jnp.abs(after.g) ** 2 / N6
     loss_A = jnp.sum(fa * eA)
-    loss_eta = C["P"] * jnp.sum(fa[..., None] * g2k, axis=(0, 1, 2)) * (1.0 + fn)
-    loss_nu = C["P"] * fn * jnp.sum(g2k, axis=(0, 1, 2))
+    loss_eta = C["P"] * jnp.sum(fa * g2k, axis=(1, 2, 3)) * (1.0 + fn)
+    loss_nu = C["P"] * fn * jnp.sum(g2k, axis=(1, 2, 3))
     terms = dict(
         E=E_a, inj_A=E_f - E_b, loss_A=loss_A, err_A=E_a + loss_A - E_f, inj_g=W_f[0] - W_b[0],
         Wm=W_a, loss_eta=loss_eta, loss_nu=loss_nu, dW_ideal=W_a + loss_eta + loss_nu - W_f,
@@ -231,7 +230,7 @@ def make_accounting(float32_state: bool, twin_every: int = TWIN_EVERY) -> Accoun
             return jnp.sqrt(jnp.sum(weight * jnp.abs(x - y) ** 2) / jnp.sum(weight * jnp.abs(y) ** 2))
 
         wz = C64["W"] * C64["KP2"]
-        wg = C64["W"][..., None] * C64["P"]
+        wg = C64["P"][:, None, None, None] * C64["W"]
         return jnp.concatenate([
             jnp.atleast_1d(alfven_energy(a.z_plus, a.z_minus, C64)
                            - alfven_energy(exact.z_plus, exact.z_minus, C64)),
@@ -253,7 +252,7 @@ def make_accounting(float32_state: bool, twin_every: int = TWIN_EVERY) -> Accoun
             acc["r32"] = acc["r32"].at[i].set(_pack(
                 budget_terms(before, after, inc, dt, C32, flux=False), ROW32, jnp.float32))
             forced = KRMHDFields(before.z_plus + inc.alfven, before.z_minus + inc.alfven,
-                                 before.g.at[..., 0].add(inc.hermite), before.time)
+                                 before.g.at[0].add(inc.hermite), before.time)
             row = jax.lax.cond(i % twin_every == 0, lambda: twin(forced, after, dt),
                                lambda: jnp.full(_size(TWIN), jnp.nan, jnp.float64))
             acc["twin"] = acc["twin"].at[i].set(row)
@@ -308,7 +307,7 @@ def spinup(out: Path, t_end: float) -> None:
         st = loop.state
         zp, zm, g = host_fields(st)
         E = float(alfven_energy(zp, zm, _consts(jnp.float64)))
-        Wt = float(np.sum(free_energy_m(g, _consts(jnp.float64))))
+        Wt = float(np.sum(free_energy_m(np.moveaxis(g, -1, 0), _consts(jnp.float64))))
         if not np.isfinite(E + Wt):
             raise RuntimeError(f"non-finite energy at t = {st.time}")
         history.append((st.time, E, Wt, float(loop.dt)))
@@ -373,7 +372,7 @@ def window(out: Path, t_window: float) -> None:
                   f"{r['div_z'][-1]:.1e}/{rec['f64-rounded']['div_z'][-1]:.1e}  s/chunk {walls}", flush=True)
     C64 = _consts(jnp.float64)
     arrays = dict(t=np.array(times), dt=dt, t_spinup=float(sp["history"][-1, 0]),
-                  W0=np.asarray(free_energy_m(g0, C64)), E0=float(alfven_energy(zp0, zm0, C64)))
+                  W0=np.asarray(free_energy_m(np.moveaxis(g0, -1, 0), C64)), E0=float(alfven_energy(zp0, zm0, C64)))
     for name, r in rec.items():
         for k, v in r.items():
             if v:
@@ -428,7 +427,7 @@ def check(out: Path, t_end: float, dt_factor: float, cfl: Optional[float]) -> No
         config = RunConfig(step=STEP, dt=policy, forcing=forcing(dt0),
                            accounting=make_accounting(dtype == jnp.complex64))
         state = make_state(sp["zp"], sp["zm"], sp["g"], dtype)
-        W0[name] = np.asarray(free_energy_m(state.g.astype(jnp.complex128), C64))
+        W0[name] = np.asarray(free_energy_m(jnp.moveaxis(state.g, -1, 0).astype(jnp.complex128), C64))
         loops[name] = DeviceLoop(state, config, key=jax.random.PRNGKey(0))
     rows: Dict[str, list] = {"f64": [], "f32": [], "twin": []}
     while loops["f64"].state.time < t_end:
