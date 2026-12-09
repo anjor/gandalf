@@ -3,8 +3,9 @@
     save_checkpoint(state, "ckpt.h5", metadata={"run_id": "turb_001"}, scheme="imex_rk222")
     state, grid, meta = load_checkpoint("ckpt.h5", expected_scheme="imex_rk222")
 
-Checkpoint layout (complex arrays split into float32 real/imag datasets, gzip
-level COMPRESSION_LEVEL):
+Checkpoint layout (complex arrays split into chunked float32 real/imag
+datasets; the chunks outside the dealiased modes are left unallocated and read
+as 0, see _write_fourier):
     /state/{z_plus,z_minus,g}_{real,imag}
     /state attributes: M, beta_i, v_th, nu, Lambda, time
     /grid attributes: Nx, Ny, Nz, Lx, Ly, Lz (wavenumbers are rebuilt on load)
@@ -29,6 +30,7 @@ import warnings
 
 import h5py
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 from krmhd.physics import KRMHDState, enforce_hermitian_state
@@ -46,6 +48,41 @@ COMPRESSION_LEVEL = 4
 # per-entry round-off ~1e-7, i.e. a power share ~1e-14, while ghosts written
 # before the forcing fix (#156) are O(1e-2) or larger.
 HERMITIAN_GHOST_TOLERANCE = 1e-10
+
+
+def _runs(keep: np.ndarray) -> list[slice]:
+    """The runs of True in a 1D boolean array, as slices."""
+    edges = np.diff(np.concatenate([[0], keep.astype(np.int8), [0]]))
+    return [slice(a, b) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))]
+
+
+@jax.jit
+def _nonzero_outside(field: jnp.ndarray, keep: jnp.ndarray) -> jnp.ndarray:
+    """Whether field [Nz, Ny, Nx//2+1, ...] has an entry outside keep (one fused reduction)."""
+    keep = keep.reshape(keep.shape + (1,) * (field.ndim - 3))
+    return jnp.any(jnp.where(keep, 0, field) != 0)
+
+
+def _write_fourier(group: h5py.Group, name: str, field: jnp.ndarray, keep: np.ndarray) -> None:
+    """Write field [Nz, Ny, Nx//2+1, ...] as float32 datasets {name}_real and {name}_imag.
+
+    When field is zero outside the dealiased modes keep [Nz, Ny, Nx//2+1], as a
+    dealiased state is, only the kept blocks are copied from the device and
+    written. The chunks outside them stay unallocated and read back as 0, so
+    the file has the same datasets for any HDF5 reader.
+    """
+    keep_z, keep_y, keep_x = keep.any(axis=(1, 2)), keep.any(axis=(0, 2)), keep.any(axis=(0, 1))
+    chunks = (1, min(8, field.shape[1]), _runs(keep_x)[0].stop) + field.shape[3:]
+    real, imag = (group.create_dataset(f'{name}_{part}', shape=field.shape, dtype=np.float32, chunks=chunks)
+                  for part in ('real', 'imag'))
+    if bool(_nonzero_outside(field, keep)):
+        blocks = [(slice(None),) * 3]
+    else:
+        blocks = [(z, y, x) for z in _runs(keep_z) for y in _runs(keep_y) for x in _runs(keep_x)]
+    for block in blocks:
+        values = np.asarray(field if block[0] == slice(None) else field[block])
+        real[block] = values.real
+        imag[block] = values.imag
 
 
 def save_checkpoint(
@@ -81,56 +118,18 @@ def save_checkpoint(
 
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
-    z_plus = np.array(state.z_plus)
-    z_minus = np.array(state.z_minus)
-    g = np.array(state.g)
-
-    if not (z_plus.dtype == np.complex64 or z_plus.dtype == np.complex128):
+    z_plus = jnp.asarray(state.z_plus)
+    if not jnp.iscomplexobj(z_plus):
         raise ValueError(f"Expected complex array for z_plus, got {z_plus.dtype}")
+    keep = np.asarray(state.grid.dealias_mask)
 
     with h5py.File(filename, 'w') as f:
         state_group = f.create_group('state')
         grid_group = f.create_group('grid')
         meta_group = f.create_group('metadata')
 
-        state_group.create_dataset(
-            'z_plus_real',
-            data=z_plus.real.astype(np.float32),
-            compression='gzip',
-            compression_opts=COMPRESSION_LEVEL
-        )
-        state_group.create_dataset(
-            'z_plus_imag',
-            data=z_plus.imag.astype(np.float32),
-            compression='gzip',
-            compression_opts=COMPRESSION_LEVEL
-        )
-
-        state_group.create_dataset(
-            'z_minus_real',
-            data=z_minus.real.astype(np.float32),
-            compression='gzip',
-            compression_opts=COMPRESSION_LEVEL
-        )
-        state_group.create_dataset(
-            'z_minus_imag',
-            data=z_minus.imag.astype(np.float32),
-            compression='gzip',
-            compression_opts=COMPRESSION_LEVEL
-        )
-
-        state_group.create_dataset(
-            'g_real',
-            data=g.real.astype(np.float32),
-            compression='gzip',
-            compression_opts=COMPRESSION_LEVEL
-        )
-        state_group.create_dataset(
-            'g_imag',
-            data=g.imag.astype(np.float32),
-            compression='gzip',
-            compression_opts=COMPRESSION_LEVEL
-        )
+        for name, field in (('z_plus', z_plus), ('z_minus', state.z_minus), ('g', state.g)):
+            _write_fourier(state_group, name, jnp.asarray(field), keep)
 
         state_group.attrs['M'] = state.M
         state_group.attrs['beta_i'] = state.beta_i

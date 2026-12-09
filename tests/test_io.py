@@ -226,17 +226,33 @@ def test_checkpoint_complex_dtype(state, tmpdir):
     assert jnp.iscomplexobj(loaded_state.g)
 
 
-def test_checkpoint_compression(state, tmpdir):
-    """Test that checkpoint files use compression."""
-    filename = tmpdir / "test_checkpoint_compression.h5"
-
-    save_checkpoint(state, str(filename))
-
-    # Check that compression is enabled
+def _stored(filename, name):
     with h5py.File(filename, 'r') as f:
-        z_plus_real = f['state']['z_plus_real']
-        assert z_plus_real.compression == 'gzip'
-        assert z_plus_real.compression_opts == 4
+        real, imag = f['state'][f'{name}_real'], f['state'][f'{name}_imag']
+        chunks = real.id.get_num_chunks()
+        total = int(np.prod([-(-n // c) for n, c in zip(real.shape, real.chunks)]))
+        return real[:] + 1j * imag[:], chunks, total
+
+
+def test_checkpoint_writes_only_dealiased_chunks(state, tmpdir):
+    """A dealiased field leaves the chunks outside the 2/3 modes unallocated and reads back exactly."""
+    filename = tmpdir / "kept.h5"
+    save_checkpoint(state, str(filename))
+    for name in ('z_plus', 'z_minus', 'g'):
+        values, chunks, total = _stored(filename, name)
+        assert chunks < total / 2
+        np.testing.assert_array_equal(values, np.asarray(getattr(state, name)).astype(np.complex64))
+
+
+def test_checkpoint_keeps_entries_outside_dealiased_modes(state, tmpdir):
+    """A field with power outside the 2/3 modes is written whole."""
+    nyquist_y = state.grid.Ny // 2
+    g = state.g.at[1, nyquist_y, 3, 2].set(0.5 - 0.25j)
+    state = state.model_copy(update={'g': g})
+    filename = tmpdir / "whole.h5"
+    save_checkpoint(state, str(filename))
+    values, _, _ = _stored(filename, 'g')
+    np.testing.assert_array_equal(values, np.asarray(g).astype(np.complex64))
 
 
 def test_checkpoint_grid_reconstruction(state, tmpdir):
