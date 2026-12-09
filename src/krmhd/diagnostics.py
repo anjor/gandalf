@@ -1,63 +1,17 @@
-"""
-Diagnostic functions for KRMHD simulations.
+"""Diagnostics for KRMHD runs.
 
-This module provides tools for analyzing and visualizing KRMHD turbulence:
-- Energy spectra: E(k), E(k⊥), E(k∥)
-- Energy history tracking: E(t) for all components
-- State visualization: 2D slices of fields
+Energy spectra, turbulence health metrics, field-line following, Hermite free energy
+and flux, energy history and plots.
 
-All spectrum calculations use Parseval's theorem and properly account for:
-- rfft storage (only positive kx frequencies)
-- Reality condition for real fields
-- Shell averaging for isotropic spectra
+Spectral energies are perpendicular gradient energies, ½k⊥²(|φ̂|² + |Â∥|²) with
+φ = (z⁺ + z⁻)/2 and A∥ = (z⁺ - z⁻)/2, summed with rfft weights (kx = 0 and the
+kx Nyquist plane once, other kx twice) and divided by N⊥ = Nx·Ny, the
+normalization of physics.energy. The binned spectra (energy_spectrum_1d,
+energy_spectrum_perpendicular*) are densities: every mode falls in a bin, so
+Σ E·Δk equals the physics.energy total up to rounding for any n_bins.
+energy_spectrum_parallel is per kz mode: Σ E = E_total.
 
-Example usage:
-    >>> from krmhd import initialize_random_spectrum, gandalf_step, EnergyHistory
-    >>> from krmhd.diagnostics import energy_spectrum_1d, plot_state
-    >>>
-    >>> # Initialize and evolve
-    >>> state = initialize_random_spectrum(grid, M=20, alpha=5/3)
-    >>> history = EnergyHistory()
-    >>> for i in range(100):
-    ...     history.append(state)
-    ...     state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
-    >>>
-    >>> # Analyze results
-    >>> k, E_k = energy_spectrum_1d(state)
-    >>> plot_energy_history(history)
-    >>> plot_state(state)
-
-Physics context:
-    Energy spectra characterize turbulent cascades:
-    - k^(-5/3): Kolmogorov spectrum (isotropic 3D turbulence)
-    - k^(-3/2): Kraichnan spectrum (2D turbulence)
-    - k⊥ cascade dominates in RMHD due to strong guide field
-    - k∥ structure from Alfvén wave propagation
-
-Note on Parseval's Theorem Accuracy:
-    All spectrum functions satisfy Parseval's theorem: ∫ E(k)dk ≈ E_total
-
-    Typical accuracy: ~10% relative error for default binning (32 bins).
-
-    This error comes from BINNING DISCRETIZATION, not implementation bugs:
-    1. Discrete shell averaging introduces artifacts when assigning modes to bins
-    2. Coarse k-space sampling (32 bins for 64³ grid) causes integration error
-    3. Edge effects at high-k near the Nyquist frequency
-
-    The underlying physics and DFT normalization are correct. Using finer binning
-    (n_bins=64 or 128) reduces error to ~1-2%, at the cost of increased computation.
-
-    To verify energy conservation for any spectrum type:
-        k, E_k = energy_spectrum_1d(state)
-        dk = k[1] - k[0]
-        E_from_spectrum = jnp.sum(E_k) * dk
-        E_total = state.grid.energy(state)
-        rel_error = abs(E_from_spectrum - E_total) / E_total
-        # Expect rel_error < 0.1 for 32 bins, < 0.02 for 64 bins
-
-References:
-    - Boldyrev (2006) PRL 96:115002 - RMHD turbulence theory
-    - Schekochihin et al. (2009) ApJS 182:310 - Kinetic cascades
+References: Boldyrev (2006) PRL 96:115002; Schekochihin et al. (2009) ApJS 182:310.
 """
 
 from typing import Optional, Tuple, Dict, List
@@ -82,87 +36,29 @@ from krmhd.spectral import (
 )
 
 
-# =============================================================================
-# Constants for Field Line Following
-# =============================================================================
-
-# Minimum magnetic field magnitude for direction calculation
-# Below this, default to z-direction (mean field B₀)
+# |B| below which field-line following takes b̂ = ẑ.
 B_MAGNITUDE_MIN = 1e-8
 
-# Safety factor for maximum integration steps
-# Multiplicative margin: allows field lines up to N× longer than straight path
-# When Bz locally small (due to δB∥ fluctuations), field lines become nearly horizontal
-# (b̂_z ≈ 0), causing slow z-progress. Arc length can be >> Lz in such regions.
-# This is a numerical concern, independent of overall ε ~ δB⊥/B₀ amplitude.
+# Field-line step cap, as a multiple of Lz/dz. It must be multiplicative: where
+# b̂_z is small the arc length to cross the box is much longer than Lz.
 FIELD_LINE_SAFETY_FACTOR = 10
 
 
-# =============================================================================
-# Energy Spectrum Functions
-# =============================================================================
-
-
 @partial(jax.jit, static_argnames=('n_bins',))
-# Note: With KRMHDState registered as a pytree, grid dimensions (Nx, Ny, Nz)
-# are automatically inferred from aux_data during tracing. Only n_bins needs to
-# be explicitly marked as static since it affects array shapes.
 def energy_spectrum_1d(
     state: KRMHDState,
     n_bins: Optional[int] = None,
 ) -> Tuple[Array, Array]:
+    """Shell-averaged energy spectrum E(|k|), |k| = √(kx² + ky² + kz²).
+
+    Bins are n_bins (default Nx//2) uniform shells from 0 to the corner |k| of the box.
+    Returns (bin centres, E). E is a density per unit |k| (see the module docstring for
+    the normalization). n_bins is static under jit.
     """
-    Compute 1D spherically-averaged energy spectrum E(k) vs |k|.
-
-    Shell-averages energy over all wavenumbers with the same magnitude
-    |k| = √(kx² + ky² + kz²). Useful for isotropic turbulence analysis.
-
-    Now JIT-compiled directly thanks to KRMHDState pytree registration!
-
-    Args:
-        state: KRMHD state containing z_plus, z_minus fields
-        n_bins: Number of radial bins for spectrum (default: Nx//2)
-
-    Returns:
-        Tuple of (k_bins, E_k) where:
-        - k_bins: Array of wavenumber magnitudes [n_bins]
-        - E_k: Energy per wavenumber bin [n_bins]
-
-    Algorithm:
-        1. Compute |k| for each Fourier mode
-        2. Bin modes by |k| into shells
-        3. Sum energy in each shell (vectorized with segment_sum)
-        4. Normalize by bin width and account for rfft doubling
-
-    Properties:
-        - Integral ∑E(k)Δk ≈ E_total (Parseval's theorem)
-        - E(k) ≥ 0 (energy is non-negative)
-        - E(k → ∞) → 0 (energy concentrated at low k)
-
-    Example:
-        >>> k, E_k = energy_spectrum_1d(state)
-        >>> # Plot on log-log scale
-        >>> plt.loglog(k, E_k)
-        >>> plt.loglog(k, k**(-5/3), 'k--', label='k^(-5/3)')
-        >>> plt.xlabel('|k|')
-        >>> plt.ylabel('E(k)')
-        >>> plt.legend()
-
-    Physics:
-        For isotropic turbulence, E(k) represents the kinetic + magnetic
-        energy per unit wavenumber in a spherical shell of radius k.
-        The Kolmogorov spectrum E(k) ∝ k^(-5/3) appears in 3D turbulence.
-
-    Performance:
-        JIT-compiled with KRMHDState as pytree (eliminates wrapper overhead).
-        Segment_sum provides 10-100× speedup vs Python loops.
-    """
-    # Extract grid info (static arguments inferred from state structure)
     grid = state.grid
     if n_bins is None:
         n_bins = grid.Nx // 2
 
-    # Extract fields and grid arrays
     z_plus = state.z_plus
     z_minus = state.z_minus
     kx = grid.kx
@@ -170,64 +66,35 @@ def energy_spectrum_1d(
     kz = grid.kz
     Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
 
-    # Create 3D wavenumber arrays
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # Shape: [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # Shape: [1, Ny, 1]
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]  # Shape: [Nz, 1, 1]
 
-    # Compute wavenumber magnitude |k|
     k_mag = jnp.sqrt(kx_3d**2 + ky_3d**2 + kz_3d**2)
 
-    # Compute energy density (perpendicular derivatives only for RMHD)
-    #
-    # Energy formula derivation:
-    #   Real-space energy: E = (1/2) ∫ |∇⊥φ|² + |∇⊥A∥|² dx
-    #   Parseval's theorem: ∫ |∇⊥f|² dx = ∫ k⊥²|f̂(k)|² dk (in Fourier space)
-    #   Spectral energy: E(k) = (1/2) k⊥² (|φ̂(k)|² + |Â∥(k)|²)
-    #
-    # Why k⊥² only (not full k²):
-    #   RMHD energy is in perpendicular gradients/flows only. Parallel gradients
-    #   enter through Alfvén propagation but don't contribute to Elsasser energy.
-    #   This is correct RMHD physics, not an approximation.
-    #
+    # Perpendicular gradient energy: k⊥², not k², even though the bins are in |k|.
     k_perp_squared = kx_3d**2 + ky_3d**2
     phi = (z_plus + z_minus) / 2.0
     A_parallel = (z_plus - z_minus) / 2.0
     energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
 
-    # Handle rfft doubling for reality condition
+    # rfft weights: kx = 0 and the Nyquist plane once, other kx twice
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
     doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
     energy_density = energy_density * doubling_factor
 
-    # Create bins for |k|
     k_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2 + kz[Nz//2]**2)
     k_bins = jnp.linspace(0, k_max, n_bins + 1)
     k_centers = 0.5 * (k_bins[:-1] + k_bins[1:])
 
-    # Bin and sum energy using segment_sum
     k_indices = jnp.digitize(k_mag.flatten(), k_bins) - 1
     k_indices = jnp.clip(k_indices, 0, n_bins - 1)
     energy_flat = energy_density.flatten()
     E_k = segment_sum(energy_flat, k_indices, num_segments=n_bins)
 
-    # Normalize to satisfy Parseval's theorem: ∫ E(k)dk = E_total
-    #
-    # Two normalization factors:
-    # 1. Divide by N_perp = Nx * Ny (NOT Nz * Ny * Nx):
-    #    - DFT normalization to match real-space energy
-    #    - energy() function uses same N_perp for perpendicular energy
-    #    - Ensures Fourier-space energy matches real-space energy
-    #
-    # 2. Divide by dk (bin width):
-    #    - Converts bin sum to spectral density E(k)
-    #    - Allows integration: ∫ E(k)dk = Σ E_k * dk ≈ E_total
-    #    - Without this, units would be wrong (energy vs energy/wavenumber)
-    #
-    # Safety: Maximum ensures no division by zero for edge cases (n_bins=1)
-    #
+    # Divide by N⊥ = Nx·Ny (as physics.energy) and Δk, so Σ E·Δk = E_total.
     N_perp = Nx * Ny
     dk = jnp.maximum(k_bins[1] - k_bins[0], 1e-10)
     E_k = E_k / (N_perp * dk)
@@ -240,128 +107,55 @@ def energy_spectrum_perpendicular(
     state: KRMHDState,
     n_bins: Optional[int] = None,
 ) -> Tuple[Array, Array]:
-    """
-    Compute perpendicular energy spectrum E(k⊥) vs k⊥ = √(kx² + ky²).
+    """Total (kinetic + magnetic) E(k⊥), k⊥ = √(kx² + ky²), summed over kz.
 
-    Sums **total energy** (kinetic + magnetic) over all parallel (k∥ = kz) modes
-    for each k⊥. This is the critical diagnostic for RMHD, where perpendicular
-    cascade dominates.
+    Binned on n_bins (default Nx//2) uniform bins from 0 to the corner k⊥; returns
+    (bin centres, E), E a density per unit k⊥ (module docstring). This is the main RMHD
+    cascade diagnostic. The _kinetic and _magnetic variants split it.
 
-    **Note:** This computes E_total(k⊥) = E_kin(k⊥) + E_mag(k⊥). For separate
-    kinetic and magnetic contributions, use `energy_spectrum_perpendicular_kinetic()`
-    and `energy_spectrum_perpendicular_magnetic()`.
-
-    Now JIT-compiled directly thanks to KRMHDState pytree registration!
-
-    Args:
-        state: KRMHD state containing z_plus, z_minus fields
-        n_bins: Number of k⊥ bins (default: Nx//2)
-
-    Returns:
-        Tuple of (k_perp_bins, E_perp) where:
-        - k_perp_bins: Array of k⊥ values [n_bins]
-        - E_perp: Energy per k⊥ bin [n_bins]
-
-    Algorithm:
-        1. Compute k⊥ = √(kx² + ky²) for each mode
-        2. Bin modes by k⊥
-        3. Sum energy over all kz for each k⊥ (vectorized with segment_sum)
-        4. Account for rfft doubling
-
-    Properties:
-        - Integral ∑E(k⊥)Δk⊥ ≈ E_total
-        - E(k⊥) shows perpendicular cascade rate
-        - Typically steeper than E(k) for anisotropic turbulence
-
-    Example:
-        >>> k_perp, E_perp = energy_spectrum_perpendicular(state)
-        >>> plt.loglog(k_perp, E_perp)
-        >>> plt.xlabel('k_perp')
-        >>> plt.ylabel('E(k_perp)')
-
-    Physics:
-        RMHD turbulence exhibits anisotropic cascade with k⊥ >> k∥.
-        The perpendicular spectrum E(k⊥) captures this dominant cascade.
-        Critical balance predicts k∥ ~ k⊥^(2/3) in inertial range.
-
-    Performance:
-        JIT-compiled with KRMHDState as pytree (eliminates wrapper overhead).
+    Raises:
+        ValueError: n_bins < 2.
     """
     grid = state.grid
     if n_bins is None:
         n_bins = grid.Nx // 2
 
-    # Validate n_bins to prevent degenerate bin spacing (dk_perp = 0)
     if n_bins < 2:
         raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
 
-    # Extract fields
     z_plus = state.z_plus
     z_minus = state.z_minus
     kx = grid.kx
     ky = grid.ky
     Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
 
-    # Create 3D perpendicular wavenumber arrays (need 3D to match state shape)
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
 
-    # Compute perpendicular wavenumber k⊥ (will broadcast to [Nz, Ny, Nx//2+1])
     k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
     
-    # Compute energy density (perpendicular gradients)
-    #
-    # Energy formula derivation:
-    #   Real-space energy: E = (1/2) ∫ |∇⊥φ|² + |∇⊥A∥|² dx
-    #   Parseval's theorem: ∫ |∇⊥f|² dx = ∫ k⊥²|f̂(k)|² dk (in Fourier space)
-    #   Spectral energy: E(k) = (1/2) k⊥² (|φ̂(k)|² + |Â∥(k)|²)
-    #
-    # Why k⊥² only (not full k²):
-    #   RMHD energy is in perpendicular gradients/flows only. Parallel gradients
-    #   enter through Alfvén propagation but don't contribute to Elsasser energy.
-    #   This is correct RMHD physics, not an approximation.
-    #
     k_perp_squared = kx_3d**2 + ky_3d**2
     phi = (z_plus + z_minus) / 2.0
     A_parallel = (z_plus - z_minus) / 2.0
     energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
     
-    # Handle rfft doubling
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
     doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
     energy_density = energy_density * doubling_factor
     
-    # Create bins for k⊥
     k_perp_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2)
     k_perp_bins = jnp.linspace(0, k_perp_max, n_bins + 1)
     k_perp_centers = 0.5 * (k_perp_bins[:-1] + k_perp_bins[1:])
 
-    # Broadcast k_perp to full 3D shape to match energy_density
     k_perp = jnp.broadcast_to(k_perp, (Nz, Ny, Nx//2+1))
 
-    # Bin and sum energy
     k_perp_indices = jnp.digitize(k_perp.flatten(), k_perp_bins) - 1
     k_perp_indices = jnp.clip(k_perp_indices, 0, n_bins - 1)
     energy_flat = energy_density.flatten()
     E_perp = segment_sum(energy_flat, k_perp_indices, num_segments=n_bins)
 
-    # Normalize to satisfy Parseval's theorem: ∫ E(k⊥)dk⊥ = E_total
-    #
-    # Two normalization factors:
-    # 1. Divide by N_perp = Nx * Ny (NOT Nz * Ny * Nx):
-    #    - DFT normalization to match real-space energy
-    #    - energy() function uses same N_perp for perpendicular energy
-    #    - Ensures Fourier-space energy matches real-space energy
-    #
-    # 2. Divide by dk⊥ (bin width):
-    #    - Converts bin sum to spectral density E(k⊥)
-    #    - Allows integration: ∫ E(k⊥)dk⊥ = Σ E_k * dk⊥ ≈ E_total
-    #    - Without this, units would be wrong (energy vs energy/wavenumber)
-    #
-    # Safety: Maximum ensures no division by zero for edge cases (n_bins=1)
-    #
     N_perp = Nx * Ny
     dk = jnp.maximum(k_perp_bins[1] - k_perp_bins[0], 1e-10)
     E_perp = E_perp / (N_perp * dk)
@@ -374,120 +168,50 @@ def energy_spectrum_perpendicular_kinetic(
     state: KRMHDState,
     n_bins: Optional[int] = None,
 ) -> Tuple[Array, Array]:
-    """
-    Compute perpendicular kinetic energy spectrum E_kin(k⊥).
-
-    This function isolates the kinetic energy contribution from the perpendicular
-    flow φ = (z⁺ + z⁻)/2, summing over all parallel (k∥ = kz) modes for each k⊥.
-
-    Now JIT-compiled directly thanks to KRMHDState pytree registration!
-
-    Args:
-        state: KRMHD state containing z_plus, z_minus fields
-        n_bins: Number of k⊥ bins (default: Nx//2)
-
-    Returns:
-        Tuple of (k_perp_bins, E_kin_perp) where:
-        - k_perp_bins: Array of k⊥ values [n_bins]
-        - E_kin_perp: Kinetic energy per k⊥ bin [n_bins]
+    """Kinetic E_kin(k⊥) = ½ Σ_kz k⊥²|φ̂|², φ = (z⁺ + z⁻)/2; binned as energy_spectrum_perpendicular.
 
     Raises:
-        ValueError: If n_bins < 2 (would create degenerate bins with zero spacing)
-
-    Physics:
-        E_kin(k⊥) = (1/2) ∫ k⊥²|φ(k⊥, k∥)|² dk∥
-
-        In Alfvénic turbulence, kinetic and magnetic energies should be
-        approximately equal (equipartition) in the inertial range.
-
-    Example:
-        >>> k_perp, E_kin = energy_spectrum_perpendicular_kinetic(state)
-        >>> k_perp, E_mag = energy_spectrum_perpendicular_magnetic(state)
-        >>> plt.loglog(k_perp, E_kin, label='Kinetic')
-        >>> plt.loglog(k_perp, E_mag, label='Magnetic')
-        >>> plt.loglog(k_perp, k_perp**(-5/3), 'k--', label='k⊥^(-5/3)')
-
-    Performance:
-        JIT-compiled with KRMHDState as pytree for ~2-5× speedup.
-
-    See Also:
-        - energy_spectrum_perpendicular_magnetic: Magnetic energy spectrum
-        - energy_spectrum_perpendicular: Total energy spectrum
+        ValueError: n_bins < 2.
     """
     grid = state.grid
     if n_bins is None:
         n_bins = grid.Nx // 2
 
-    # Validate n_bins to prevent degenerate bin spacing (dk_perp = 0)
     if n_bins < 2:
         raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
 
-    # Extract fields
     z_plus = state.z_plus
     z_minus = state.z_minus
     kx = grid.kx
     ky = grid.ky
     Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
 
-    # Create 3D wavenumber arrays
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
 
-    # Compute perpendicular wavenumber k⊥
     k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
     k_perp_squared = kx_3d**2 + ky_3d**2
 
-    # Compute kinetic energy density from stream function φ = (z⁺ + z⁻)/2
-    #
-    # Energy formula derivation:
-    #   Real-space kinetic energy: E_kin = (1/2) ∫ |∇⊥φ|² dx
-    #   Parseval's theorem: ∫ |∇⊥f|² dx = ∫ k⊥²|f̂(k)|² dk (in Fourier space)
-    #   Spectral energy: E(k⊥) = (1/2) k⊥² |φ̂(k)|²
-    #
-    # Why k⊥² only (not full k²):
-    #   RMHD energy is in perpendicular gradients/flows only. Parallel gradients
-    #   enter through Alfvén propagation but don't contribute to Elsasser energy.
-    #   This is correct RMHD physics, not an approximation.
-    #
     phi = (z_plus + z_minus) / 2.0
     energy_density = 0.5 * k_perp_squared * jnp.abs(phi)**2
 
-    # Handle rfft doubling for reality condition
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
     doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
     energy_density = energy_density * doubling_factor
 
-    # Create bins for k⊥
     k_perp_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2)
     k_perp_bins = jnp.linspace(0, k_perp_max, n_bins + 1)
     k_perp_centers = 0.5 * (k_perp_bins[:-1] + k_perp_bins[1:])
 
-    # Broadcast k_perp to full 3D shape to match energy_density
     k_perp = jnp.broadcast_to(k_perp, (Nz, Ny, Nx//2+1))
 
-    # Bin and sum energy
     k_perp_indices = jnp.digitize(k_perp.flatten(), k_perp_bins) - 1
     k_perp_indices = jnp.clip(k_perp_indices, 0, n_bins - 1)
     energy_flat = energy_density.flatten()
     E_kin_perp = segment_sum(energy_flat, k_perp_indices, num_segments=n_bins)
 
-    # Normalize to satisfy Parseval's theorem: ∫ E_kin(k⊥)dk⊥ = E_kin_total
-    #
-    # Two normalization factors:
-    # 1. Divide by N_perp = Nx * Ny (NOT Nz * Ny * Nx):
-    #    - DFT normalization to match real-space energy
-    #    - energy() function uses same N_perp for perpendicular energy
-    #    - Ensures Fourier-space energy matches real-space energy
-    #
-    # 2. Divide by dk⊥ (bin width):
-    #    - Converts bin sum to spectral density E(k⊥)
-    #    - Allows integration: ∫ E(k⊥)dk⊥ = Σ E_k * dk⊥ ≈ E_kin
-    #    - Without this, units would be wrong (energy vs energy/wavenumber)
-    #
-    # Safety: Maximum ensures no division by zero for edge cases (n_bins=1)
-    #
     N_perp = Nx * Ny
     dk_perp = jnp.maximum(k_perp_bins[1] - k_perp_bins[0], 1e-10)
     E_kin_perp = E_kin_perp / (N_perp * dk_perp)
@@ -500,120 +224,50 @@ def energy_spectrum_perpendicular_magnetic(
     state: KRMHDState,
     n_bins: Optional[int] = None,
 ) -> Tuple[Array, Array]:
-    """
-    Compute perpendicular magnetic energy spectrum E_mag(k⊥).
-
-    This function isolates the magnetic energy contribution from the parallel
-    vector potential A∥ = (z⁺ - z⁻)/2, summing over all parallel (k∥ = kz)
-    modes for each k⊥.
-
-    Now JIT-compiled directly thanks to KRMHDState pytree registration!
-
-    Args:
-        state: KRMHD state containing z_plus, z_minus fields
-        n_bins: Number of k⊥ bins (default: Nx//2)
-
-    Returns:
-        Tuple of (k_perp_bins, E_mag_perp) where:
-        - k_perp_bins: Array of k⊥ values [n_bins]
-        - E_mag_perp: Magnetic energy per k⊥ bin [n_bins]
+    """Magnetic E_mag(k⊥) = ½ Σ_kz k⊥²|Â∥|², A∥ = (z⁺ - z⁻)/2; binned as energy_spectrum_perpendicular.
 
     Raises:
-        ValueError: If n_bins < 2 (would create degenerate bins with zero spacing)
-
-    Physics:
-        E_mag(k⊥) = (1/2) ∫ k⊥²|A∥(k⊥, k∥)|² dk∥
-
-        In Alfvénic turbulence, kinetic and magnetic energies should be
-        approximately equal (equipartition) in the inertial range.
-
-    Example:
-        >>> k_perp, E_kin = energy_spectrum_perpendicular_kinetic(state)
-        >>> k_perp, E_mag = energy_spectrum_perpendicular_magnetic(state)
-        >>> ratio = E_mag / E_kin
-        >>> print(f"Magnetic/Kinetic ratio: {ratio.mean():.3f}")  # Should be ~1
-
-    Performance:
-        JIT-compiled with KRMHDState as pytree for ~2-5× speedup.
-
-    See Also:
-        - energy_spectrum_perpendicular_kinetic: Kinetic energy spectrum
-        - energy_spectrum_perpendicular: Total energy spectrum
+        ValueError: n_bins < 2.
     """
     grid = state.grid
     if n_bins is None:
         n_bins = grid.Nx // 2
 
-    # Validate n_bins to prevent degenerate bin spacing (dk_perp = 0)
     if n_bins < 2:
         raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
 
-    # Extract fields
     z_plus = state.z_plus
     z_minus = state.z_minus
     kx = grid.kx
     ky = grid.ky
     Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
 
-    # Create 3D wavenumber arrays
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
 
-    # Compute perpendicular wavenumber k⊥
     k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
     k_perp_squared = kx_3d**2 + ky_3d**2
 
-    # Compute magnetic energy density from vector potential A∥ = (z⁺ - z⁻)/2
-    #
-    # Energy formula derivation:
-    #   Real-space magnetic energy: E_mag = (1/2) ∫ |∇⊥A∥|² dx
-    #   Parseval's theorem: ∫ |∇⊥f|² dx = ∫ k⊥²|f̂(k)|² dk (in Fourier space)
-    #   Spectral energy: E(k⊥) = (1/2) k⊥² |Â∥(k)|²
-    #
-    # Why k⊥² only (not full k²):
-    #   RMHD energy is in perpendicular gradients/flows only. Parallel gradients
-    #   enter through Alfvén propagation but don't contribute to Elsasser energy.
-    #   This is correct RMHD physics, not an approximation.
-    #
     A_parallel = (z_plus - z_minus) / 2.0
     energy_density = 0.5 * k_perp_squared * jnp.abs(A_parallel)**2
 
-    # Handle rfft doubling for reality condition
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
     doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
     energy_density = energy_density * doubling_factor
 
-    # Create bins for k⊥
     k_perp_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2)
     k_perp_bins = jnp.linspace(0, k_perp_max, n_bins + 1)
     k_perp_centers = 0.5 * (k_perp_bins[:-1] + k_perp_bins[1:])
 
-    # Broadcast k_perp to full 3D shape to match energy_density
     k_perp = jnp.broadcast_to(k_perp, (Nz, Ny, Nx//2+1))
 
-    # Bin and sum energy
     k_perp_indices = jnp.digitize(k_perp.flatten(), k_perp_bins) - 1
     k_perp_indices = jnp.clip(k_perp_indices, 0, n_bins - 1)
     energy_flat = energy_density.flatten()
     E_mag_perp = segment_sum(energy_flat, k_perp_indices, num_segments=n_bins)
 
-    # Normalize to satisfy Parseval's theorem: ∫ E_mag(k⊥)dk⊥ = E_mag_total
-    #
-    # Two normalization factors:
-    # 1. Divide by N_perp = Nx * Ny (NOT Nz * Ny * Nx):
-    #    - DFT normalization to match real-space energy
-    #    - energy() function uses same N_perp for perpendicular energy
-    #    - Ensures Fourier-space energy matches real-space energy
-    #
-    # 2. Divide by dk⊥ (bin width):
-    #    - Converts bin sum to spectral density E(k⊥)
-    #    - Allows integration: ∫ E(k⊥)dk⊥ = Σ E_k * dk⊥ ≈ E_mag
-    #    - Without this, units would be wrong (energy vs energy/wavenumber)
-    #
-    # Safety: Maximum ensures no division by zero for edge cases (n_bins=1)
-    #
     N_perp = Nx * Ny
     dk_perp = jnp.maximum(k_perp_bins[1] - k_perp_bins[0], 1e-10)
     E_mag_perp = E_mag_perp / (N_perp * dk_perp)
@@ -625,47 +279,11 @@ def energy_spectrum_perpendicular_magnetic(
 def energy_spectrum_parallel(
     state: KRMHDState,
 ) -> Tuple[Array, Array]:
+    """Energy per kz mode, summed over (kx, ky); returns (grid.kz, E) in FFT ordering.
+
+    Not a density: no division by Δkz, so Σ E = E_total (original GANDALF convention).
+    kz is the grid's z, not the field-line k∥.
     """
-    Compute parallel energy spectrum E(k∥) vs kz.
-
-    Sums energy over all perpendicular (k⊥) modes for each kz. Shows
-    energy distribution along field lines from Alfvén wave propagation.
-
-    Now JIT-compiled directly thanks to KRMHDState pytree registration!
-
-    Args:
-        state: KRMHD state containing z_plus, z_minus fields
-
-    Returns:
-        Tuple of (kz, E_parallel) where:
-        - kz: Parallel wavenumber array [Nz]
-        - E_parallel: Energy per kz mode [Nz]
-
-    Algorithm:
-        1. For each kz slice
-        2. Sum energy over all (kx, ky) modes (vectorized)
-        3. Account for rfft doubling
-
-    Properties:
-        - Shows field-line structure
-        - Typically flatter than k⊥ spectrum (weak parallel cascade)
-        - Related to Alfvén wave spectrum
-
-    Example:
-        >>> kz, E_parallel = energy_spectrum_parallel(state)
-        >>> plt.semilogy(kz, E_parallel)
-        >>> plt.xlabel('k_parallel')
-        >>> plt.ylabel('E(k_parallel)')
-
-    Physics:
-        Weak parallel cascade in RMHD leads to flatter E(k∥) compared
-        to perpendicular spectrum. Energy transfer along field lines
-        dominated by Alfvén wave propagation rather than cascade.
-
-    Performance:
-        JIT-compiled with KRMHDState as pytree for ~2-5× speedup.
-    """
-    # Extract fields
     z_plus = state.z_plus
     z_minus = state.z_minus
     grid = state.grid
@@ -674,18 +292,6 @@ def energy_spectrum_parallel(
     kz = grid.kz
     Nx, Ny = grid.Nx, grid.Ny
     
-    # Compute energy density
-    #
-    # Energy formula derivation:
-    #   Real-space energy: E = (1/2) ∫ |∇⊥φ|² + |∇⊥A∥|² dx
-    #   Parseval's theorem: ∫ |∇⊥f|² dx = ∫ k⊥²|f̂(k)|² dk (in Fourier space)
-    #   Spectral energy: E(k) = (1/2) k⊥² (|φ̂(k)|² + |Â∥(k)|²)
-    #
-    # Why k⊥² only (not full k²):
-    #   RMHD energy is in perpendicular gradients/flows only. Parallel gradients
-    #   enter through Alfvén propagation but don't contribute to Elsasser energy.
-    #   This is correct RMHD physics, not an approximation.
-    #
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
     k_perp_squared = kx_3d**2 + ky_3d**2
@@ -694,64 +300,37 @@ def energy_spectrum_parallel(
     A_parallel = (z_plus - z_minus) / 2.0
     energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
     
-    # Handle rfft doubling
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
     doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
     energy_density = energy_density * doubling_factor
     
-    # Sum over perpendicular modes for each kz
     E_parallel = jnp.sum(energy_density, axis=(1, 2))  # Sum over ky, kx
 
-    # Normalize by N_perp only (NO division by dkz like other spectrum functions)
-    #
-    # Why different normalization from 1D/perpendicular spectra?
-    # - This function returns energy PER kz MODE, not spectral density
-    # - Integration is: Σ E(kz) (discrete sum), NOT ∫ E(kz)dkz (continuous integral)
-    # - Other spectra divide by dk to get density E(k)/dk for continuous-like integration
-    # - Here we keep E(kz) as discrete mode energy, matching original GANDALF convention
-    #
-    # DFT normalization still required:
-    # - Divide by N_perp = Nx * Ny to match real-space energy
-    # - Same as energy() function for perpendicular energy
-    # - Ensures Fourier-space energy matches real-space energy
-    #
-    # To verify Parseval: np.sum(E_parallel) ≈ E_total (within binning error)
-    #
+    # Energy per kz mode, not a density: divide by N⊥ only, so Σ E = E_total.
     N_perp = Nx * Ny
     E_parallel = E_parallel / N_perp
 
     return kz, E_parallel
 
 
-# =============================================================================
-# Turbulence Diagnostics for Instability Investigation (Issue #82)
-# =============================================================================
-
-
 @dataclass
 class TurbulenceDiagnostics:
-    """
-    Container for turbulence diagnostics at a single timestep.
+    """Turbulence health metrics at one time, for tracking forced-run instabilities (Issue #82).
 
-    Designed for Issue #82 investigation: tracks key metrics to identify
-    WHEN and WHERE numerical instabilities develop in forced turbulence.
-
-    Attributes:
-        time: Simulation time in Alfvén units (τ_A)
-        max_velocity: Maximum perpendicular velocity |v⊥| = |(z⁺ + z⁻)/2|
-        cfl_number: Courant-Friedrichs-Lewy number = max_vel × dt / dx
-        max_nonlinear: Maximum nonlinear term |{z∓, ∇²z±}|
-        energy_highk: Fraction of energy at high-k (k > k_threshold × k_max)
-        critical_balance_ratio: Mean τ_nl/τ_A in inertial range (k ~ 5-10)
-        energy_total: Total energy for normalization
-
-    Usage:
-        >>> diag = compute_turbulence_diagnostics(state, dt=0.005, v_A=1.0)
-        >>> print(f"CFL = {diag.cfl_number:.3f}, max_vel = {diag.max_velocity:.2f}")
-        >>> if diag.cfl_number > 1.0:
-        ...     print("WARNING: CFL condition violated!")
+    Fields (see compute_turbulence_diagnostics):
+        time: simulation time.
+        max_velocity: max |φ| in real space, φ = (z⁺ + z⁻)/2. This is the stream
+            function, not |v⊥| = |∇⊥φ|.
+        cfl_number: max_velocity·dt / min(dx, dy, dz).
+        max_nonlinear: max over the grid of |{z⁻, ∇²z⁺}| + |{z⁺, ∇²z⁻}|, ∇² the full
+            3D Laplacian.
+        energy_highk: fraction (0-1) of the perpendicular gradient energy at
+            k⊥ > k_threshold·k_max, k_max the 2/3-rule edge.
+        critical_balance_ratio: median τ_nl/τ_A over the inertial-range modes; 0.0
+            when unreliable.
+        energy_total: physics.energy total.
     """
     time: float
     max_velocity: float
@@ -768,62 +347,24 @@ def compute_turbulence_diagnostics(
     v_A: float = 1.0,
     k_threshold: float = 0.9,  # Fraction of k_max for high-k energy
 ) -> TurbulenceDiagnostics:
+    """Fill a TurbulenceDiagnostics for state. Not jitted: it returns Python floats.
+
+    dt is in Alfvén times. k_threshold sets the high-k fraction cut at
+    k_threshold·k_max, k_max = |(2π/Lx·(Nx-1)//3, 2π/Ly·(Ny-1)//3)|, so the default 0.9
+    sees pile-up before the dealiasing edge.
+
+    Critical balance uses τ_nl = 1/(k⊥ v_k), v_k = √(|z⁺|² + |z⁻|²)/2, and
+    τ_A = 1/(|kz| v_A), over 0.1 ≤ k⊥/k_Ny ≤ 0.3 (k_Ny = πNx/Lx) and
+    |kz| > 0.05 k_Ny. Goldreich & Sridhar (1995) predict a ratio of
+    order 1 in developed turbulence. A median above 1e10 or NaN (too few modes, or
+    near-zero k∥ or v) warns and is set to 0.0.
+
+    Expect CFL < 0.5 for stability. References: Issue #82 (64³ instability), PR #81
+    (parameter search).
     """
-    Compute comprehensive turbulence diagnostics for instability investigation.
-
-    Note: This function is NOT JIT-compiled because it returns a Python dataclass
-    with float fields, which requires converting JAX arrays to Python floats outside
-    of a tracing context.
-
-    Designed for Issue #82: identifies WHEN and WHERE numerical instabilities
-    develop in forced Alfvénic turbulence. Tracks key metrics:
-
-    1. **Max velocity**: Detects field amplitude blow-up
-    2. **CFL number**: Checks timestep stability constraint
-    3. **Max nonlinear term**: Identifies cascade rate extremes
-    4. **High-k energy fraction**: Fraction (0-1) of energy at high-k, detects
-       spectral pile-up near dealiasing boundary
-    5. **Critical balance**: Validates RMHD cascade assumptions τ_nl ~ τ_A
-
-    Args:
-        state: Current KRMHD state with Elsasser variables z±
-        dt: Timestep in Alfvén times
-        v_A: Alfvén velocity (default: 1.0)
-        k_threshold: Fraction of k_max for high-k energy (default: 0.9)
-
-    Returns:
-        TurbulenceDiagnostics: Container with all diagnostic metrics
-
-    Example:
-        >>> # Track diagnostics during evolution
-        >>> diagnostics_list = []
-        >>> for i in range(n_steps):
-        ...     diag = compute_turbulence_diagnostics(state, dt=0.005)
-        ...     diagnostics_list.append(diag)
-        ...     if diag.cfl_number > 1.0:
-        ...         print(f"WARNING: CFL violation at t={diag.time:.2f}")
-        ...     state = gandalf_step(state, dt=0.005, eta=1.0, v_A=1.0)
-
-    Physics:
-        - **CFL condition**: CFL = max(|v|) × dt / dx < 0.5 for stability
-        - **Critical balance**: τ_nl/τ_A ~ 1 in inertial range (Goldreich-Sridhar).
-          Returns 0.0 if ratio > 1e10 (indicates insufficient modes in inertial range
-          or near-zero k_parallel/velocity). Most reliable for fully developed turbulence.
-        - **High-k pile-up**: Energy accumulation at k ~ k_max indicates
-          insufficient dissipation or dealiasing failure
-        - **k_threshold**: Fraction of k_max (default 0.9 = 90%) for high-k definition,
-          detects pile-up before reaching dealiasing boundary at k_max ≈ (2/3)k_nyquist
-
-    References:
-        - Issue #82: 64³ resolution instability investigation
-        - PR #81: Parameter search history for 64³ forced turbulence
-        - Goldreich & Sridhar (1995): Critical balance in MHD turbulence
-    """
-    # Extract grid dimensions from state
     Nz, Ny, Nx_h = state.z_plus.shape
     Nx = 2 * (Nx_h - 1)  # Real space x-dimension for rfft
 
-    # Grid spacing from state.grid
     Lx = state.grid.Lx
     Ly = state.grid.Ly
     Lz = state.grid.Lz
@@ -832,23 +373,18 @@ def compute_turbulence_diagnostics(
     dz = Lz / Nz
     min_dx = jnp.min(jnp.array([dx, dy, dz]))
 
-    # Get wavenumbers from state.grid
     kx = state.grid.kx  # Shape: [Nx//2+1]
     ky = state.grid.ky  # Shape: [Ny]
     kz = state.grid.kz  # Shape: [Nz]
 
-    # 1. Max velocity: |v⊥| = |(z⁺ + z⁻)/2|
-    # Convert to real space and compute magnitude
+    # max_velocity is max |(z⁺ + z⁻)/2| = max |φ|, not |∇⊥φ|
     velocity_fourier = (state.z_plus + state.z_minus) / 2.0
     velocity_real = rfftn_inverse(velocity_fourier, Nz, Ny, Nx)
     max_velocity = jnp.max(jnp.abs(velocity_real))
 
-    # 2. CFL number
     cfl_number = max_velocity * dt / min_dx
 
-    # 3. Max nonlinear term: |{z∓, ∇²z±}|
-    # Import needed: we'll need poisson_bracket_3d and laplacian
-    # For now, compute Laplacian here inline
+    # max_nonlinear: max |{z⁻, ∇²z⁺}| + |{z⁺, ∇²z⁻}|, ∇² the full 3D Laplacian
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]  # [Nz, 1, 1]
@@ -857,16 +393,12 @@ def compute_turbulence_diagnostics(
     lap_z_plus = -(k_perp_sq + kz_3d**2) * state.z_plus
     lap_z_minus = -(k_perp_sq + kz_3d**2) * state.z_minus
 
-    # Poisson bracket in real space: {f, g} = ∂ₓf ∂ᵧg - ∂ᵧf ∂ₓg
-    # We need {z⁻, ∇²z⁺} and {z⁺, ∇²z⁻}
-    # For simplicity, compute an approximation using field magnitudes
-    # Full implementation would use poisson_bracket_3d
+    # Brackets in real space: {f, g} = ∂ₓf ∂ᵧg - ∂ᵧf ∂ₓg
     z_plus_real = rfftn_inverse(state.z_plus, Nz, Ny, Nx)
     z_minus_real = rfftn_inverse(state.z_minus, Nz, Ny, Nx)
     lap_z_plus_real = rfftn_inverse(lap_z_plus, Nz, Ny, Nx)
     lap_z_minus_real = rfftn_inverse(lap_z_minus, Nz, Ny, Nx)
 
-    # Compute derivatives for Poisson bracket
     dz_plus_dx_real = rfftn_inverse(derivative_x(state.z_plus, kx), Nz, Ny, Nx)
     dz_plus_dy_real = rfftn_inverse(derivative_y(state.z_plus, ky), Nz, Ny, Nx)
     dz_minus_dx_real = rfftn_inverse(derivative_x(state.z_minus, kx), Nz, Ny, Nx)
@@ -883,8 +415,7 @@ def compute_turbulence_diagnostics(
 
     max_nonlinear = jnp.max(jnp.abs(pb1) + jnp.abs(pb2))
 
-    # 4. High-k energy: E(k > k_threshold × k_max)
-    # Compute k_perp for each mode
+    # energy_highk: gradient-energy fraction at k⊥ > k_threshold·k_max
     k_perp = jnp.sqrt(k_perp_sq)
 
     # k_max at 2/3 dealiasing boundary
@@ -894,15 +425,12 @@ def compute_turbulence_diagnostics(
     k_max_y = (2 * jnp.pi / Ly) * idx_max_y
     k_max = jnp.sqrt(k_max_x**2 + k_max_y**2)
 
-    # 4. High-k energy fraction and total energy
-    # Use physics.energy() for consistent calculation with gradient energy |∇φ|² + |∇A∥|²
+    # energy_total is reported from physics.energy
     from krmhd.physics import energy as compute_energy_components
 
     energy_dict = compute_energy_components(state)
     energy_total_physical = energy_dict["total"]
 
-    # For high-k pile-up detection, compute energy density WITH gradient factor
-    # E ~ k_perp^2 * |z±|^2 (gradient energy)
     kx_3d = state.grid.kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = state.grid.ky[jnp.newaxis, :, jnp.newaxis]
     k_perp_squared = kx_3d**2 + ky_3d**2
@@ -912,36 +440,24 @@ def compute_turbulence_diagnostics(
     A_par_3d = 0.5 * (state.z_plus - state.z_minus)
     energy_density = 0.5 * k_perp_squared * (jnp.abs(phi_3d)**2 + jnp.abs(A_par_3d)**2)
 
-    # rfft symmetry factors
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
     rfft_factor = jnp.where(kx_middle, 2.0, 1.0)
 
-    # High-k mask
     high_k_mask = k_perp > (k_threshold * k_max)
 
-    # Sum with rfft symmetry
-    # Normalize both energies consistently before taking fraction
     energy_highk_normalized = jnp.sum(jnp.where(high_k_mask, rfft_factor * energy_density, 0.0)) / (Nx * Ny)
     energy_total_from_gradient = jnp.sum(rfft_factor * energy_density) / (Nx * Ny)
 
-    # Fraction of energy at high-k (should be between 0 and 1)
     energy_highk_fraction = energy_highk_normalized / (energy_total_from_gradient + 1e-30)
 
-    # 5. Critical balance ratio: τ_nl/τ_A in inertial range (k ~ 5-10)
-    # τ_nl = 1 / (k_perp * v_perp) - nonlinear time
-    # τ_A = 1 / (k_parallel * v_A) - Alfvén time
-    # Critical balance: τ_nl ~ τ_A
-
-    # Define inertial range: resolution-dependent (10-30% of k_nyquist)
-    # k_nyquist = π * Nx / Lx, k_max (dealiased) = (2/3) * k_nyquist
+    # Critical balance τ_nl/τ_A over the inertial range
     k_nyquist = jnp.pi * Nx / Lx
     k_inertial_min = 0.1 * k_nyquist  # 10% of Nyquist (avoids large-scale forcing)
     k_inertial_max = 0.3 * k_nyquist  # 30% of Nyquist (avoids dissipation range)
 
-    # Exclude nearly-2D modes (kz ≈ 0) which have infinite τ_A
-    # Strengthen threshold to avoid division by near-zero k_parallel
+    # Drop kz ≈ 0 modes, whose τ_A is infinite
     k_parallel_min = jnp.maximum(0.5 * k_inertial_min, 0.01 * k_nyquist)
     inertial_mask = (
         (k_perp >= k_inertial_min) &
@@ -950,27 +466,21 @@ def compute_turbulence_diagnostics(
         (jnp.abs(kz_3d) > k_parallel_min)  # Exclude kz ≈ 0
     )
 
-    # Velocity amplitude at each k: v_k ~ |z±_k|
     v_perp_k = jnp.sqrt(jnp.abs(state.z_plus)**2 + jnp.abs(state.z_minus)**2) / 2.0
 
-    # Nonlinear time at each k
     tau_nl = 1.0 / (k_perp * v_perp_k + 1e-30)
 
-    # Alfvén time at each k (using k_parallel = kz)
     k_parallel = jnp.abs(kz_3d)
     tau_A_k = 1.0 / (k_parallel * v_A + 1e-30)
 
-    # Critical balance ratio
     cb_ratio = tau_nl / tau_A_k
 
     # Median over inertial range (more robust to outliers than mean)
     cb_ratio_inertial_values = jnp.where(inertial_mask, cb_ratio, jnp.nan)
-    # Use nanmedian equivalent: median of finite values
     valid_cb = cb_ratio_inertial_values[jnp.isfinite(cb_ratio_inertial_values)]
     cb_ratio_median = jnp.median(valid_cb) if valid_cb.size > 0 else 0.0
 
-    # Validate critical balance is physically reasonable
-    # Values > 1e10 indicate numerical issues (division by near-zero k_parallel or v_perp)
+    # Above 1e10 means a near-zero k∥ or v in a denominator
     cb_ratio_value = float(cb_ratio_median.item() if hasattr(cb_ratio_median, 'item') else cb_ratio_median)
     if cb_ratio_value > 1e10 or jnp.isnan(cb_ratio_value):
         import warnings
@@ -995,125 +505,65 @@ def compute_turbulence_diagnostics(
     )
 
 
-# =============================================================================
-# Field Line Following and Spectral Interpolation
-# =============================================================================
-
-
 @partial(jax.jit, static_argnames=['padding_factor'])
 def spectral_pad_and_ifft(
     field_fourier: Array,
     padding_factor: int = 2,
 ) -> Array:
-    """
-    Pad Fourier modes and inverse FFT to get high-resolution real-space field.
+    """Zero-pad a Fourier field by padding_factor in each direction and return it in real space.
 
-    Uses spectral interpolation via zero-padding in Fourier space to achieve
-    high-resolution representation of band-limited fields. The resulting fine
-    grid has spectral accuracy at grid points. When combined with trilinear
-    interpolation (see interpolate_on_fine_grid), achieves O(h²/padding_factor²)
-    sub-grid accuracy - not pure spectral accuracy, but much better than
-    direct trilinear interpolation on the coarse grid.
+    Zero-padding is ideal sinc interpolation, exact on the fine grid points for a
+    band-limited field. Values are rescaled by padding_factor³ so the field keeps its
+    amplitude. Output is [Nz·p, Ny·p, Nx·p]: p³ times the memory and FFT cost.
 
-    Args:
-        field_fourier: Field in Fourier space, shape [Nz, Ny, Nx//2+1]
-        padding_factor: Factor to increase resolution (default: 2 for 2× resolution)
-
-    Returns:
-        field_real_fine: Real-space field on fine grid
-                        Shape: [Nz*padding_factor, Ny*padding_factor, Nx*padding_factor]
-
-    Algorithm:
-        1. Pad Fourier modes with zeros to simulate higher resolution
-        2. Inverse FFT to get fine real-space grid
-        3. Result is band-limited to original k_max but on finer grid
-
-    Example:
-        >>> B_fine = spectral_pad_and_ifft(B_fourier, padding_factor=2)
-        >>> # B_fine is now 2× resolution in each dimension
-
-    Physics:
-        Zero-padding in Fourier space is equivalent to ideal sinc interpolation
-        in real space. For band-limited functions, this is exact interpolation
-        (Shannon sampling theorem).
-
-    Performance:
-        - Memory: padding_factor³ × original size
-        - Compute: O(N log N) FFT cost on padded grid
-        - For padding_factor=2: 8× memory, 8× FFT cost
+    Raises:
+        ValueError: Nx, Ny or Nz < 4.
     """
     Nz, Ny, Nx_half = field_fourier.shape
     Nx = (Nx_half - 1) * 2  # Original Nx from rfft format
 
-    # Validate grid size (must be large enough for spectral padding)
     if Nx < 4 or Ny < 4 or Nz < 4:
         raise ValueError(
             f"Grid too small for spectral padding: Nx={Nx}, Ny={Ny}, Nz={Nz}. "
             f"Minimum size is 4 in each dimension."
         )
 
-    # Calculate padded dimensions
     Nz_pad = Nz * padding_factor
     Ny_pad = Ny * padding_factor
     Nx_pad = Nx * padding_factor
     Nx_pad_half = Nx_pad // 2 + 1
 
-    # Create padded array in Fourier space
-    # For 3D rfft: shape is [Nz, Ny, Nx//2+1]
-    # We need to pad in all three k-dimensions carefully
-
-    # Initialize padded array with zeros
     field_padded = jnp.zeros((Nz_pad, Ny_pad, Nx_pad_half), dtype=complex)
 
-    # Copy original modes to padded array
-    # kx: 0 to Nx//2 (already in rfft format)
-    # ky: 0 to Ny//2, then -Ny//2 to -1 (need to handle wraparound)
-    # kz: 0 to Nz//2, then -Nz//2 to -1 (need to handle wraparound)
-
-    # Handle ky: positive frequencies [0, Ny//2], negative [-Ny//2, -1]
+    # Copy the four (±kz, ±ky) blocks; kx is non-negative and needs no wraparound.
     ky_pos = Ny // 2 + 1  # Number of positive ky frequencies
     ky_neg = Ny - ky_pos  # Number of negative ky frequencies
 
-    # Handle kz: positive frequencies [0, Nz//2], negative [-Nz//2, -1]
     kz_pos = Nz // 2 + 1  # Number of positive kz frequencies
     kz_neg = Nz - kz_pos  # Number of negative kz frequencies
 
-    # Copy positive kz, positive ky
     field_padded = field_padded.at[:kz_pos, :ky_pos, :Nx_half].set(
         field_fourier[:kz_pos, :ky_pos, :]
     )
 
-    # Copy positive kz, negative ky
     if ky_neg > 0:
         field_padded = field_padded.at[:kz_pos, -ky_neg:, :Nx_half].set(
             field_fourier[:kz_pos, -ky_neg:, :]
         )
 
-    # Copy negative kz, positive ky
     if kz_neg > 0:
         field_padded = field_padded.at[-kz_neg:, :ky_pos, :Nx_half].set(
             field_fourier[-kz_neg:, :ky_pos, :]
         )
 
-    # Copy negative kz, negative ky
     if kz_neg > 0 and ky_neg > 0:
         field_padded = field_padded.at[-kz_neg:, -ky_neg:, :Nx_half].set(
             field_fourier[-kz_neg:, -ky_neg:, :]
         )
 
-    # Inverse FFT to real space
-    # JAX's irfftn normalizes by 1/(Nz_pad * Ny_pad * Nx_pad)
-    # But the original forward FFT normalized by 1/(Nz * Ny * Nx)
-    # So we need to rescale by (N_pad/N)³ = padding_factor³ to preserve field values
-    #
-    # Note: Hermitian symmetry is automatically preserved by irfftn, which
-    # enforces the conjugate relationship f(-kx,-ky,-kz) = f*(kx,ky,kz).
-    # Since we only copy modes (no modification), and the input has correct
-    # Hermitian symmetry from rfftn, the output is guaranteed to be real.
-    #
-    # Note: Nyquist frequencies (kx=Nx//2, ky=Ny//2, kz=Nz//2) are automatically
-    # handled correctly by JAX's irfftn. For even grid sizes, the Nyquist mode
-    # is real-valued and irfftn enforces this constraint internally.
+    # irfftn divides by N_pad, not N, so rescale by padding_factor³ = N_pad/N.
+    # Copied modes keep their Hermitian symmetry. The kx Nyquist plane becomes interior
+    # and counts twice, so it must be zero, as it is in a dealiased field.
     field_real_fine = jnp.fft.irfftn(field_padded, s=(Nz_pad, Ny_pad, Nx_pad))
     field_real_fine = field_real_fine * (padding_factor ** 3)
 
@@ -1129,47 +579,18 @@ def interpolate_on_fine_grid(
     Lz: float,
     padding_factor: int = 2,
 ) -> Array:
-    """
-    Interpolate field value at arbitrary position using fine grid.
+    """Trilinear interpolation of a spectral_pad_and_ifft field at a physical position [x, y, z].
 
-    Uses trilinear interpolation on the spectrally-padded grid. This achieves
-    O(h²/padding_factor²) sub-grid accuracy, where h is the coarse grid spacing.
-    Not pure spectral accuracy (which would be O(machine precision)), but
-    significantly better than trilinear on the coarse grid (O(h²)).
-
-    Args:
-        field_fine: Fine grid field from spectral_pad_and_ifft()
-                   Shape: [Nz*padding_factor, Ny*padding_factor, Nx*padding_factor]
-        position: Physical position [x, y, z] to interpolate at
-        Lx, Ly, Lz: Domain sizes in physical units
-        padding_factor: Padding factor used (must match field_fine)
-
-    Returns:
-        Interpolated field value at position (scalar)
-
-    Algorithm:
-        1. Convert physical position to fine grid indices
-        2. Find 8 surrounding grid points
-        3. Trilinear interpolation using weighted average
-        4. Handle periodic boundaries
-
-    Example:
-        >>> value = interpolate_on_fine_grid(B_fine, jnp.array([1.2, 3.4, 5.6]),
-        ...                                   Lx=2*np.pi, Ly=2*np.pi, Lz=2*np.pi)
-
-    Notes:
-        - Handles periodic boundaries automatically
-        - Position should be in physical units [0, Lx] × [0, Ly] × [0, Lz]
-        - Returns 0 if position is exactly on the boundary (shouldn't happen)
+    Periodic in all three directions. The error is O(h²/padding_factor²), h the coarse
+    spacing: not spectral, but far better than trilinear on the coarse grid.
+    padding_factor must match field_fine.
     """
     Nz_fine, Ny_fine, Nx_fine = field_fine.shape
 
-    # Convert physical position to grid indices (periodic)
     ix_float = (position[0] % Lx) / Lx * Nx_fine
     iy_float = (position[1] % Ly) / Ly * Ny_fine
     iz_float = (position[2] % Lz) / Lz * Nz_fine
 
-    # Get integer indices and fractional parts
     ix0 = jnp.floor(ix_float).astype(int) % Nx_fine
     iy0 = jnp.floor(iy_float).astype(int) % Ny_fine
     iz0 = jnp.floor(iz_float).astype(int) % Nz_fine
@@ -1178,13 +599,10 @@ def interpolate_on_fine_grid(
     iy1 = (iy0 + 1) % Ny_fine
     iz1 = (iz0 + 1) % Nz_fine
 
-    # Fractional distances
     dx = ix_float - jnp.floor(ix_float)
     dy = iy_float - jnp.floor(iy_float)
     dz = iz_float - jnp.floor(iz_float)
 
-    # Trilinear interpolation
-    # c000 = (1-dx)(1-dy)(1-dz), etc.
     c000 = field_fine[iz0, iy0, ix0] * (1 - dx) * (1 - dy) * (1 - dz)
     c001 = field_fine[iz0, iy0, ix1] * dx * (1 - dy) * (1 - dz)
     c010 = field_fine[iz0, iy1, ix0] * (1 - dx) * dy * (1 - dz)
@@ -1201,72 +619,28 @@ def compute_magnetic_field_components(
     state: KRMHDState,
     padding_factor: int = 2,
 ) -> Dict[str, Array]:
-    """
-    Compute magnetic field components B = (Bx, By, Bz) on fine grid.
+    """Return {'Bx', 'By', 'Bz'} on the padded fine grid, each [Nz·p, Ny·p, Nx·p].
 
-    Computes the full 3D magnetic field including:
-    - Perpendicular components from the flux function: B⊥ = ẑ × ∇Ψ
-    - Parallel component: Bz = B₀ (uniform guide field)
+    B = B₀ẑ + B⊥ with B⊥ = ẑ × ∇Ψ = (-∂yΨ, ∂xΨ, 0), Ψ = (z⁺ - z⁻)/2, so that
+    B⊥·∇⊥f = {Ψ, f} and ∇∥ = ∂z + {Ψ, ·} as in the Elsasser and Hermite RHS
+    (Issue #159). Bz = B₀ = 1 exactly: δB∥ is not evolved here. It is a derived
+    diagnostic of the Λ± Hermite hierarchies (thesis; dne_dbpar.cu in the original
+    GANDALF), not yet implemented, and O(ε) in the RMHD ordering.
 
-    All components are computed on a spectrally-padded fine grid for
-    accurate field line following.
-
-    Args:
-        state: KRMHD state with z_plus, z_minus
-        padding_factor: Resolution increase factor (default: 2)
-
-    Returns:
-        Dictionary with keys 'Bx', 'By', 'Bz', each containing fine-grid array
-        Shape of each: [Nz*padding_factor, Ny*padding_factor, Nx*padding_factor]
-
-    Physics:
-        The magnetic field in RMHD:
-        B = B₀ẑ + δB⊥
-
-        where:
-        - B⊥ = ẑ × ∇Ψ = (-∂yΨ, ∂xΨ, 0), so that B⊥·∇⊥f = {Ψ, f} and
-          ∇∥ = ∂z + {Ψ, ·} as in the Elsasser and Hermite RHS
-        - Bz = B₀ (the δB∥ fluctuation is taken to be zero)
-
-        Here Ψ = (z⁺ - z⁻)/2 is the parallel vector potential (up to normalization).
-
-        Note: δB∥ is not an evolved field in this formulation — it is a
-        derived diagnostic of the Λ± Hermite hierarchies (thesis;
-        dne_dbpar.cu in the original GANDALF), not yet implemented. Field
-        line following therefore uses Bz = B₀ exactly. This is consistent
-        with the RMHD ordering, where δB∥/B₀ = O(ε).
-
-        Note: In the normalized equations, B₀ may not appear explicitly, but
-        for field line following we need the full field direction.
-
-    Example:
-        >>> B = compute_magnetic_field_components(state, padding_factor=2)
-        >>> Bx_fine, By_fine, Bz_fine = B['Bx'], B['By'], B['Bz']
-
-    Performance:
-        - Computes 3 derivative operations in Fourier space
-        - Performs 3 padded IFFTs
-        - Memory: 3 × padding_factor³ × base grid size
-        - For 256³ with padding_factor=2: 3 × 8 × ~130 MB ≈ 3.1 GB
+    Memory: 3·p³ × the base grid, about 3.1 GB at 256³ with p = 2.
     """
     grid = state.grid
 
-    # Compute Ψ = (z⁺ - z⁻)/2 (parallel vector potential)
     Psi = (state.z_plus - state.z_minus) / 2.0
 
-    # Compute perpendicular B components: B⊥ = ẑ × ∇Ψ, matching the dynamics'
-    # ∇∥ = ∂z + {Ψ, ·} = ∂z + B⊥·∇⊥ with {f, g} = ∂xf ∂yg - ∂yf ∂xg (Issue #159)
-    # Bx = -∂yΨ
-    # By = ∂xΨ
+    # B⊥ = ẑ × ∇Ψ: this sign matches ∇∥ = ∂z + {Ψ, ·} (Issue #159)
     Bx_fourier = -derivative_y(Psi, grid.ky)
     By_fourier = derivative_x(Psi, grid.kx)
 
-    # Pad and transform perpendicular components to real space
     Bx_fine = spectral_pad_and_ifft(Bx_fourier, padding_factor)
     By_fine = spectral_pad_and_ifft(By_fourier, padding_factor)
 
-    # Parallel component: Bz = B₀ (δB∥ is not an evolved field in this
-    # formulation; the fluctuation is identically zero here)
+    # δB∥ is not evolved: Bz = B₀
     Bz_fine = jnp.ones_like(Bx_fine)  # B₀ = 1 in code units
 
     return {
@@ -1284,23 +658,7 @@ def _follow_field_line_from_B(
     dz: Optional[float] = None,
     padding_factor: int = 2,
 ) -> Array:
-    """
-    Internal helper: Follow field line using precomputed B field components.
-
-    This function performs the actual RK2 integration given precomputed B field
-    components. Used internally by follow_field_line() and plot_field_lines().
-
-    Args:
-        B_components: Dict with 'Bx', 'By', 'Bz' arrays on fine grid
-        grid: Spectral grid for domain parameters
-        x0, y0: Starting position in perpendicular plane
-        dz: Step size in z-direction (default: Lz / (10*Nz))
-        padding_factor: Padding factor used for B_components
-
-    Returns:
-        trajectory: Array of shape [n_steps, 3] containing (x, y, z) positions
-    """
-    # Set default step size
+    """Integrate one field line through precomputed B components; see follow_field_line."""
     if dz is None:
         dz = grid.Lz / (10 * grid.Nz)
 
@@ -1308,27 +666,18 @@ def _follow_field_line_from_B(
     By_fine = B_components['By']
     Bz_fine = B_components['Bz']
 
-    # Initialize trajectory storage
     trajectory_list = []
 
-    # Starting position
     pos = jnp.array([x0, y0, -grid.Lz / 2])
     trajectory_list.append(pos.copy())
 
-    # Integration loop
-    # Note: Can't use jax.lax.while_loop easily because of trajectory accumulation
-    # For now, use Python loop (can optimize later with fixed-step scan)
-    #
-    # CRITICAL: Safety margin must be multiplicative, not additive!
-    # When Bz becomes locally small, field lines spiral in (x,y) with minimal z-progress.
-    # Arc length can be >> Lz even in RMHD-valid regimes (ε << 1).
+    # Python loop: the number of steps is not known in advance (FIELD_LINE_SAFETY_FACTOR).
     n_steps_max = int(jnp.ceil(grid.Lz / dz)) * FIELD_LINE_SAFETY_FACTOR
 
     for step in range(n_steps_max):
         if pos[2] >= grid.Lz / 2:
             break
 
-        # Interpolate B at current position
         Bx = interpolate_on_fine_grid(Bx_fine, pos, grid.Lx, grid.Ly, grid.Lz, padding_factor)
         By = interpolate_on_fine_grid(By_fine, pos, grid.Lx, grid.Ly, grid.Lz, padding_factor)
         Bz = interpolate_on_fine_grid(Bz_fine, pos, grid.Lx, grid.Ly, grid.Lz, padding_factor)
@@ -1336,22 +685,18 @@ def _follow_field_line_from_B(
         B = jnp.array([Bx, By, Bz])
         B_magnitude = jnp.linalg.norm(B)
 
-        # Avoid division by zero: if |B| is very small, use z-direction (mean field)
-        # This handles magnetic null points gracefully
+        # b̂ = ẑ at magnetic nulls
         b_hat = jnp.where(
             B_magnitude > B_MAGNITUDE_MIN,
             B / B_magnitude,
             jnp.array([0.0, 0.0, 1.0])  # Default to z-direction
         )
 
-        # RK2 predictor: half-step
         pos_half = pos + 0.5 * dz * b_hat
 
-        # Apply periodic boundaries
         pos_half = pos_half.at[0].set(pos_half[0] % grid.Lx)
         pos_half = pos_half.at[1].set(pos_half[1] % grid.Ly)
 
-        # Interpolate B at half-step
         Bx_half = interpolate_on_fine_grid(Bx_fine, pos_half, grid.Lx, grid.Ly, grid.Lz, padding_factor)
         By_half = interpolate_on_fine_grid(By_fine, pos_half, grid.Lx, grid.Ly, grid.Lz, padding_factor)
         Bz_half = interpolate_on_fine_grid(Bz_fine, pos_half, grid.Lx, grid.Ly, grid.Lz, padding_factor)
@@ -1359,24 +704,20 @@ def _follow_field_line_from_B(
         B_half = jnp.array([Bx_half, By_half, Bz_half])
         B_half_magnitude = jnp.linalg.norm(B_half)
 
-        # Avoid division by zero at midpoint
         b_hat_half = jnp.where(
             B_half_magnitude > B_MAGNITUDE_MIN,
             B_half / B_half_magnitude,
             jnp.array([0.0, 0.0, 1.0])  # Default to z-direction
         )
 
-        # RK2 corrector: full step with midpoint slope
         pos_new = pos + dz * b_hat_half
 
-        # Apply periodic boundaries
         pos_new = pos_new.at[0].set(pos_new[0] % grid.Lx)
         pos_new = pos_new.at[1].set(pos_new[1] % grid.Ly)
 
         pos = pos_new
         trajectory_list.append(pos.copy())
 
-    # Check for incomplete trajectory (hit step limit before reaching z_max)
     if pos[2] < grid.Lz / 2:
         warnings.warn(
             f"Field line integration incomplete: stopped at z={float(pos[2]):.3f} "
@@ -1388,7 +729,6 @@ def _follow_field_line_from_B(
             stacklevel=2
         )
 
-    # Convert list to array
     trajectory = jnp.array(trajectory_list)
 
     return trajectory
@@ -1401,109 +741,33 @@ def follow_field_line(
     dz: Optional[float] = None,
     padding_factor: int = 2,
 ) -> Array:
+    """Trace the field line dr/ds = b̂ = B/|B| from (x0, y0, -Lz/2) to z = Lz/2.
+
+    Returns the [n_steps, 3] trajectory of (x, y, z), periodic in x and y. RK2 midpoint
+    steps of fixed arc length dz (default Lz/(10·Nz)) along b̂, with B interpolated on
+    the padded grid (compute_magnetic_field_components). Where |B| < B_MAGNITUDE_MIN,
+    b̂ = ẑ. Wandering is δr⊥ ~ ε·Lz, ε ~ δB⊥/B₀.
+
+    z advances dz·b̂_z per step, so where |B⊥| is not small against Bz the line needs
+    more steps. The loop stops at FIELD_LINE_SAFETY_FACTOR·Lz/dz steps and warns if
+    z_max was not reached; then lower dz or step adaptively, ds = dz/max(|b̂_z|, 0.1).
+
+    A Python loop, not jitted (a jax.lax.scan rewrite is Issue #61). B is computed per
+    call: for many lines from one state, plot_field_lines computes it once.
     """
-    Follow magnetic field line from (x0, y0, z_min) to (x0, y0, z_max).
-
-    Uses RK2 (midpoint method) integration along field line direction b̂ = B/|B|.
-    Interpolation uses spectrally-padded grid for high accuracy.
-
-    Args:
-        state: KRMHD state to compute field lines from
-        x0, y0: Starting position in perpendicular plane
-        dz: Step size in z-direction (default: Lz / (10*Nz))
-        padding_factor: Fine grid resolution multiplier (default: 2)
-
-    Returns:
-        trajectory: Array of shape [n_steps, 3] containing (x, y, z) positions
-
-    Algorithm:
-        1. Compute B field components on fine grid (once)
-        2. Initialize position at (x0, y0, -Lz/2)
-        3. RK2 integration:
-           - Predictor: pos_half = pos + 0.5 * ds * b̂(pos)
-           - Corrector: pos_new = pos + ds * b̂(pos_half)
-        4. Continue until z > Lz/2
-        5. Apply periodic boundaries in (x, y)
-
-    Example:
-        >>> traj = follow_field_line(state, x0=np.pi, y0=np.pi)
-        >>> x_traj, y_traj, z_traj = traj[:, 0], traj[:, 1], traj[:, 2]
-
-    Physics:
-        Field line equation: dr/ds = b̂ where b̂ = B/|B|
-
-        In straight field limit (B = B₀ẑ), this gives straight vertical lines.
-        With turbulent δB⊥, field lines wander in (x, y) plane.
-
-        Wandering amplitude: δr⊥ ~ ε × Lz, where ε ~ δB⊥/B₀ is the RMHD
-        expansion parameter (ε << 1 required for RMHD validity)
-
-    Limitations:
-        1. **Step size (numerical concern when Bz locally small):**
-           - Uses fixed dz in z-direction, not adaptive arc-length ds
-           - When Bz → 0 locally (due to δB∥ fluctuations), field lines become
-             nearly horizontal (b̂_z ≈ 0), causing minimal z-progress and spiraling
-           - This can occur even in RMHD-valid regimes (ε << 1)
-           - Current safety factor (10×) handles typical cases
-           - **Recommended for production:** Adaptive step size
-             ds = dz / max(|b̂_z|, 0.1) to account for field line direction
-           - Alternative: Smaller fixed dz (more steps but safer)
-
-        2. **Performance:**
-           - Uses Python loop (not JIT-compiled)
-           - ~100× slower than JAX-native implementation
-           - **For production:** Rewrite using jax.lax.scan (Issue #61)
-           - Expected speedup: 10-100× with JIT compilation
-
-    Performance:
-        - One-time cost: Compute B_fine (3 × spectral_pad_and_ifft)
-        - Per-step cost: 3 trilinear interpolations
-        - Typical: 10*Nz steps per field line
-        - For 256³ grid: ~2560 steps, ~7 ms per field line
-
-    Note:
-        For tracing multiple field lines from the same state, consider using
-        plot_field_lines() which computes B once and reuses it for all traces.
-    """
-    # Compute B field components (expensive)
     B_components = compute_magnetic_field_components(state, padding_factor)
 
-    # Call internal helper to perform integration
     return _follow_field_line_from_B(
         B_components, state.grid, x0, y0, dz, padding_factor
     )
 
 
-# =============================================================================
-# Energy History Tracking
-# =============================================================================
-
-
 @dataclass
 class EnergyHistory:
-    """
-    Track energy evolution E(t) during KRMHD simulation.
+    """Time series of physics.energy (magnetic, kinetic, total) for E(t) checks.
 
-    Stores time series of all energy components (magnetic, kinetic)
-    for analyzing energy conservation, dissipation rates, and equilibration.
-
-    Attributes:
-        times: List of simulation times
-        E_magnetic: List of magnetic energy values
-        E_kinetic: List of kinetic energy values
-        E_total: List of total energy values
-
-    Example:
-        >>> history = EnergyHistory()
-        >>> for i in range(100):
-        ...     history.append(state)
-        ...     state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
-
-    Physics:
-        Energy conservation check:
-        - Inviscid (η=0): E_total should be constant to machine precision
-        - Viscous (η>0): E_total should decay exponentially
-        - Selective decay: E_magnetic/E_kinetic increases (magnetic dominates)
+    Inviscid runs keep E_total constant; resistive runs decay; selective decay raises
+    E_magnetic/E_kinetic.
     """
     times: List[float] = field(default_factory=list)
     E_magnetic: List[float] = field(default_factory=list)
@@ -1511,25 +775,12 @@ class EnergyHistory:
     E_total: List[float] = field(default_factory=list)
 
     def append(self, state: KRMHDState) -> None:
-        """
-        Record energy from current state.
-
-        Args:
-            state: Current KRMHD state to record
-
-        Example:
-            >>> history.append(state)
-        """
+        """Record state.time and physics.energy(state)."""
         energies = compute_energy(state)
         self.times.append(state.time)
         self.E_magnetic.append(energies['magnetic'])
         self.E_kinetic.append(energies['kinetic'])
         self.E_total.append(energies['total'])
-
-
-# =============================================================================
-# Visualization Functions
-# =============================================================================
 
 
 def plot_state(
@@ -1539,55 +790,31 @@ def plot_state(
     filename: Optional[str] = None,
     show: bool = True,
 ) -> None:
-    """
-    Visualize current KRMHD state with 2D slices of φ and A∥.
+    """Plot real-space φ and A∥ in the z-plane of index z_slice.
 
-    Creates two side-by-side color plots showing spatial structure at a
-    given z-plane. Useful for quick inspection of turbulent structures.
-
-    Args:
-        state: KRMHD state to visualize
-        z_slice: Which z-plane to plot (default: 0)
-        figsize: Figure size in inches (width, height)
-        filename: If provided, save figure to this path
-        show: If True, display figure interactively
-
-    Example:
-        >>> plot_state(state, z_slice=0)
-        >>> plot_state(state, filename='state_t100.png', show=False)
-
-    Physics:
-        - φ (stream function): Shows vortex structures, v⊥ = ẑ × ∇φ
-        - A∥ (parallel vector potential): Shows current sheets, B⊥ = ẑ × ∇A∥
-        - Turbulent structures appear as coherent vortices and current filaments
+    Like every plot_* function, it saves to filename if given and shows the figure if show.
     """
     grid = state.grid
 
-    # Convert to physical variables for visualization
     phi = (state.z_plus + state.z_minus) / 2.0
     A_parallel = (state.z_plus - state.z_minus) / 2.0
 
-    # Extract z-slice and convert to real space
     phi_slice_fourier = phi[z_slice, :, :]
     A_slice_fourier = A_parallel[z_slice, :, :]
 
-    # Convert to real space using inverse FFT
-    # Note: rfftn handles 3D, need to add dummy z dimension
+    # rfftn_inverse is 3D: add a unit z axis
     phi_slice_3d = phi_slice_fourier[jnp.newaxis, :, :]
     A_slice_3d = A_slice_fourier[jnp.newaxis, :, :]
 
     phi_real = rfftn_inverse(phi_slice_3d, 1, grid.Ny, grid.Nx)[0, :, :]
     A_real = rfftn_inverse(A_slice_3d, 1, grid.Ny, grid.Nx)[0, :, :]
 
-    # Create coordinate arrays for plotting
     x = np.linspace(0, grid.Lx, grid.Nx, endpoint=False)
     y = np.linspace(0, grid.Ly, grid.Ny, endpoint=False)
     X, Y = np.meshgrid(x, y)
 
-    # Create figure
     fig, axes = plt.subplots(1, 2, figsize=figsize)
 
-    # Plot φ
     im1 = axes[0].pcolormesh(X, Y, phi_real, shading='auto', cmap='RdBu_r')
     axes[0].set_xlabel('x / Lx')
     axes[0].set_ylabel('y / Ly')
@@ -1595,7 +822,6 @@ def plot_state(
     axes[0].set_aspect('equal')
     plt.colorbar(im1, ax=axes[0], label='φ')
 
-    # Plot A∥
     im2 = axes[1].pcolormesh(X, Y, A_real, shading='auto', cmap='RdBu_r')
     axes[1].set_xlabel('x / Lx')
     axes[1].set_ylabel('y / Ly')
@@ -1623,29 +849,7 @@ def plot_energy_history(
     filename: Optional[str] = None,
     show: bool = True,
 ) -> None:
-    """
-    Plot energy evolution E(t) from EnergyHistory.
-
-    Shows time series of all energy components (magnetic, kinetic, total)
-    on same axes for comparison.
-
-    Args:
-        history: EnergyHistory object with recorded time series
-        figsize: Figure size in inches (width, height)
-        log_scale: If True, use log scale for y-axis
-        filename: If provided, save figure to this path
-        show: If True, display figure interactively
-
-    Example:
-        >>> plot_energy_history(history)
-        >>> plot_energy_history(history, log_scale=True, filename='energy.png')
-
-    Physics:
-        Key features to look for:
-        - Conservation: E_total constant (inviscid) or exponential decay (viscous)
-        - Selective decay: E_magnetic/E_kinetic increases over time
-        - Equilibration: E_kinetic → E_magnetic for Alfvén waves
-    """
+    """Plot E_magnetic, E_kinetic and E_total against time."""
     times = np.array(history.times)
     E_mag = np.array(history.E_magnetic)
     E_kin = np.array(history.E_kinetic)
@@ -1687,62 +891,26 @@ def plot_energy_spectrum(
     filename: Optional[str] = None,
     show: bool = True,
 ) -> None:
+    """Plot E(k) on log-log axes, dropping k ≤ 0 or E ≤ 0.
+
+    reference_slope draws k^slope through the middle point of the spectrum.
+    spectrum_type only labels the axes.
     """
-    Plot energy spectrum E(k) on log-log axes.
-
-    Shows power-law scaling and compares with theoretical predictions
-    (e.g., Kolmogorov k^(-5/3), Kraichnan k^(-3/2)).
-
-    Args:
-        k: Wavenumber array
-        E_k: Energy spectrum array
-        spectrum_type: Type label ('1D', 'perpendicular', 'parallel')
-        reference_slope: If provided, plot k^reference_slope line for comparison
-        figsize: Figure size in inches (width, height)
-        filename: If provided, save figure to this path
-        show: If True, display figure interactively
-
-    Example:
-        >>> k, E_k = energy_spectrum_1d(state)
-        >>> plot_energy_spectrum(k, E_k, reference_slope=-5/3)
-        >>>
-        >>> k_perp, E_perp = energy_spectrum_perpendicular(state)
-        >>> plot_energy_spectrum(k_perp, E_perp, spectrum_type='perpendicular',
-        ...                      reference_slope=-3/2)
-
-    Physics:
-        Theoretical power laws:
-        - k^(-5/3): Kolmogorov (isotropic 3D turbulence)
-        - k^(-3/2): Kraichnan (2D turbulence, RMHD perpendicular cascade)
-        - k^(-2): Steep dissipation range
-        - k^(-1): Shallow injection range
-
-        Deviations from power law indicate:
-        - Bottleneck effect (pile-up before dissipation)
-        - Intermittency (non-Gaussian statistics)
-        - Anisotropy (different scalings for k⊥ vs k∥)
-    """
-    # Convert to numpy for matplotlib
     k = np.array(k)
     E_k = np.array(E_k)
 
-    # Filter out zero/negative values for log scale
     valid = (k > 0) & (E_k > 0)
     k = k[valid]
     E_k = E_k[valid]
 
     fig, ax = plt.subplots(figsize=figsize)
 
-    # Plot spectrum
     ax.loglog(k, E_k, 'b-', linewidth=2, label=f'E({spectrum_type})')
 
-    # Add reference slope if requested
     if reference_slope is not None:
-        # Choose reference point in middle of spectrum
         k_ref = k[len(k) // 2]
         E_ref = E_k[len(E_k) // 2]
 
-        # Create reference line over visible range
         k_line = np.logspace(np.log10(k.min()), np.log10(k.max()), 100)
         E_line = E_ref * (k_line / k_ref)**reference_slope
 
@@ -1775,72 +943,38 @@ def plot_field_lines(
     filename: Optional[str] = None,
     show: bool = True,
 ) -> None:
-    """
-    Visualize magnetic field line trajectories in 3D.
+    """Trace n_lines field lines and plot them in 3D and as an (x, y) projection.
 
-    Traces multiple field lines and shows their wandering in (x, y) plane
-    as a function of z. Creates side-by-side 3D and 2D projections.
-
-    Args:
-        state: KRMHD state to trace field lines from
-        n_lines: Number of field lines to trace (default: 10)
-        padding_factor: Fine grid resolution (default: 2)
-        figsize: Figure size in inches (width, height)
-        filename: If provided, save figure to this path
-        show: If True, display figure interactively
-
-    Example:
-        >>> plot_field_lines(state, n_lines=20)
-        >>> plot_field_lines(state, filename='field_lines.png', show=False)
-
-    Physics:
-        Field line wandering amplitude δr⊥ ~ (δB⊥/B₀) × Lz shows:
-        - Straight lines: Weak turbulence (δB⊥ << B₀)
-        - Strong wandering: Strong turbulence (δB⊥ ~ B₀)
-        - Random walk statistics: Field line diffusion
-
-    Performance:
-        Optimized to compute B field components once for all field lines.
-        For n_lines=20: 3 expensive operations instead of 60 (~20× speedup).
-        Uses internal _follow_field_line_from_B() helper with precomputed B.
+    Start points are evenly spaced along the diagonal. B is computed once and reused for all lines.
     """
     grid = state.grid
 
-    # Sample starting points uniformly
     x_starts = np.linspace(0, grid.Lx, n_lines, endpoint=False)
     y_starts = np.linspace(0, grid.Ly, n_lines, endpoint=False)
 
-    # Create figure with 3D and 2D views
     fig = plt.figure(figsize=figsize)
     ax3d = fig.add_subplot(121, projection='3d')
     ax2d = fig.add_subplot(122)
 
-    # Compute B field components ONCE for all field lines (major performance optimization)
     B_components = compute_magnetic_field_components(state, padding_factor)
 
-    # Trace field lines using precomputed B components
     for i in range(n_lines):
         x0 = x_starts[i]
         y0 = y_starts[i]
 
-        # Use internal helper with precomputed B (n_lines× faster than follow_field_line)
         trajectory = _follow_field_line_from_B(
             B_components, state.grid, x0, y0, padding_factor=padding_factor
         )
 
-        # Convert to numpy for plotting
         traj_np = np.array(trajectory)
         x_traj = traj_np[:, 0]
         y_traj = traj_np[:, 1]
         z_traj = traj_np[:, 2]
 
-        # 3D plot
         ax3d.plot(x_traj, y_traj, z_traj, alpha=0.7, linewidth=1)
 
-        # 2D projection (x-y plane)
         ax2d.plot(x_traj, y_traj, alpha=0.7, linewidth=1)
 
-    # Format 3D plot
     ax3d.set_xlabel('x')
     ax3d.set_ylabel('y')
     ax3d.set_zlabel('z')
@@ -1849,7 +983,6 @@ def plot_field_lines(
     ax3d.set_ylim(0, grid.Ly)
     ax3d.set_zlim(-grid.Lz/2, grid.Lz/2)
 
-    # Format 2D plot
     ax2d.set_xlabel('x')
     ax2d.set_ylabel('y')
     ax2d.set_title('Field Line Wandering (x-y projection)')
@@ -1878,64 +1011,34 @@ def plot_parallel_spectrum_comparison(
     filename: Optional[str] = None,
     show: bool = True,
 ) -> None:
-    """
-    Compare E(k∥) vs E(kz) spectra side-by-side.
+    """Placeholder comparison of E(kz) with the field-line E(k∥).
 
-    Shows the difference between true field-line-following k∥ and simple kz.
-    In turbulent plasmas with δB⊥ ~ B₀, these can differ significantly.
-
-    Args:
-        state: KRMHD state to analyze
-        padding_factor: Fine grid resolution (default: 2)
-        figsize: Figure size in inches (width, height)
-        filename: If provided, save figure to this path
-        show: If True, display figure interactively
-
-    Example:
-        >>> plot_parallel_spectrum_comparison(state)
-
-    Physics:
-        - E(kz): Energy vs wavenumber in z-direction
-        - E(k∥): Energy vs wavenumber along curved field lines
-        - Difference: Measures effect of field line curvature
-        - Expected: E(k∥) < E(kz) for passive scalars (no parallel cascade)
-
-    Note:
-        This function requires the true k∥ spectrum diagnostic, which needs
-        to be implemented. For now, we'll just plot the kz spectrum twice
-        as a placeholder.
+    The field-line k∥ spectrum is not implemented, so both panels show E(kz).
     """
     grid = state.grid
 
-    # Compute kz spectrum (simple)
     kz, E_kz = energy_spectrum_parallel(state)  # This is actually E(kz)
 
-    # TODO: Implement true field-line k∥ spectrum
-    # For now, use placeholder
+    # TODO: field-line k∥ spectrum; E(kz) stands in for it
     k_parallel = kz
     E_parallel = E_kz
 
-    # Create side-by-side plots
     fig, axes = plt.subplots(1, 2, figsize=figsize)
 
-    # Convert to numpy
     kz = np.array(kz)
     E_kz = np.array(E_kz)
     k_parallel = np.array(k_parallel)
     E_parallel = np.array(E_parallel)
 
-    # Filter positive values for log scale
     valid_kz = (kz > 0) & (E_kz > 0)
     valid_kpar = (k_parallel > 0) & (E_parallel > 0)
 
-    # Plot E(kz)
     axes[0].semilogy(kz[valid_kz], E_kz[valid_kz], 'b-', linewidth=2)
     axes[0].set_xlabel('kz', fontsize=12)
     axes[0].set_ylabel('E(kz)', fontsize=12)
     axes[0].set_title('Simple kz Spectrum', fontsize=13)
     axes[0].grid(True, alpha=0.3)
 
-    # Plot E(k∥)
     axes[1].semilogy(k_parallel[valid_kpar], E_parallel[valid_kpar], 'r-', linewidth=2)
     axes[1].set_xlabel('k∥ (field-line)', fontsize=12)
     axes[1].set_ylabel('E(k∥)', fontsize=12)
@@ -1955,84 +1058,37 @@ def plot_parallel_spectrum_comparison(
         plt.close()
 
 
-# =============================================================================
-# Phase Mixing Diagnostics (Hermite Moment Flux)
-# =============================================================================
-
-# Note on JIT Compilation Architecture:
-# With KRMHDState and SpectralGrid registered as JAX pytrees, diagnostic functions
-# can be JIT-compiled directly while accepting these Pydantic models as inputs.
-#
-# This provides:
-# - Clean API: Functions directly accept KRMHDState objects
-# - Performance: Eliminates wrapper function overhead
-# - Simplicity: No need for separate JIT helper functions
-# - Compatibility: Works seamlessly with jax.jit, jax.vmap, and jax.tree_map
-
-
 def hermite_flux(state: KRMHDState) -> Array:
-    """
-    Compute the per-mode Hermite free-energy flux from moment m to m+1.
+    """Per-mode Hermite free-energy flux from moment m to m+1, shape [Nz, Ny, Nx//2+1, M].
 
         F_{m+½,k} = √βᵢ · pₘ · √((m+1)/2) · Re[gₘ*(k) · (∇∥gₘ₊₁)(k)]
 
-    with the full field-line derivative ∇∥ = ∂z + {Ψ, ·} and Ψ = (z⁺ - z⁻)/2.
-    The weights are p₀ = 1 - 1/Λ and pₘ = 1 for m ≥ 1.
+    with ∇∥ = ∂z + {Ψ, ·}, Ψ = (z⁺ - z⁻)/2, p₀ = 1 - 1/Λ and pₘ = 1 for m ≥ 1.
+    Positive F is phase mixing (towards higher m), negative is unmixing.
 
-    Args:
-        state: KRMHD state with Hermite moments g[Nz, Ny, Nx//2+1, M+1]
+    physics.g_rhs couples moments m and m+1 through √βᵢ·√((m+1)/2)·∇∥, with the
+    (1 - 1/Λ) factor on the g₁ ← g₀ link. The free energy
+    W = ½[(1 - 1/Λ)|g₀|² + Σ_{m≥1} |gₘ|²] then obeys, per moment,
 
-    Returns:
-        flux: Hermite flux array, shape [Nz, Ny, Nx//2+1, M]
-              flux[:,:,:,m] is the free-energy flux from moment m to m+1
-              Positive flux → phase mixing (energy flows to higher m)
-              Negative flux → phase unmixing (energy flows back to lower m)
+        d/dt ½pₘ⟨|gₘ|²⟩ = F_{m-½} - F_{m+½} + (advection, dissipation)
 
-    Physics:
-        The hierarchy evolved by physics.g_rhs couples
-        moments m and m+1 through √βᵢ·√((m+1)/2)·∇∥ (with the (1 - 1/Λ)
-        factor on the g₁ ← g₀ link). The free energy
-        W = ½[(1 - 1/Λ)|g₀|² + Σ_{m≥1} |gₘ|²] then obeys, per moment,
+    with F_{m+½} = Σₖ w_k F_{m+½,k}, w_k the rfft mode weights (2 for kx > 0 off
+    Nyquist, else 1); the returned values are not weighted. The {Φ, ·} advection
+    integrates to zero over the box.
 
-            d/dt ½pₘ⟨|gₘ|²⟩ = F_{m-½} - F_{m+½} + (advection, dissipation)
+    The flux does not depend on the closure. Under closure="symmetric" the last
+    moment's budget holds with p_M = √M/(√M + √(M+1)) (hermite_free_energy):
+    d/dt ½p_M⟨|g_M|²⟩ = F_{M-½}, since p_M times the g_M ← g_(M-1) coupling
+    √(M/2) + √((M+1)/2) is √(M/2). No link coefficient involves p_M.
 
-        with F_{m+½} = Σₖ w_k F_{m+½,k} (w_k the rfft mode weights). The
-        {Φ, ·} advection term integrates to zero over the box.
+    Both parts of ∇∥ are needed. The ∂z part alone gives -k_z·Im[gₘ₊₁·gₘ*]. The
+    {Ψ, ·} part carries the transfer along the perturbed field and is comparable to
+    the backward flux once the turbulence is not weak (Issue #159). The bracket is
+    mapped over moments with jax.lax.map, one Poisson bracket per transition: a
+    jax.vmap would batch the inverse FFTs past 2³¹ entries (Issue #219).
 
-        The flux does not depend on the truncation closure. Under
-        closure="symmetric" the budget of the last moment holds with the
-        weight p_M = √M/(√M + √(M+1)) of hermite_free_energy(closure=
-        "symmetric"): d/dt ½p_M⟨|g_M|²⟩ = F_{M-½}, because p_M times the
-        g_M ← g_(M-1) coupling √(M/2) + √((M+1)/2) equals √(M/2). No link
-        coefficient involves p_M, so the expression below is unchanged.
-
-        Both parts of ∇∥ are needed. The ∂z part alone, ik_z gₘ₊₁, gives
-        -k_z·Im[gₘ₊₁·gₘ*]. The {Ψ, ·} part carries the transfer along the
-        perturbed field and is comparable to the backward flux once the
-        turbulence is not weak (Issue #159).
-
-        Phase mixing cascade:
-        - Positive F: Energy flows from m → m+1 (fine-scale generation)
-        - Negative F: Energy flows from m+1 → m (coarse-graining)
-
-    Example:
-        >>> flux = hermite_flux(state)
-        >>> # Net flux through each moment transition
-        >>> flux_net = jnp.sum(flux, axis=(0, 1, 2))  # [M]
-
-    References:
-        - Thesis §2.5.3, Eq 2.30 - Hermite moment flux definition
-        - Schekochihin et al. (2016) J. Plasma Phys. 82:905820212
-          "Phase mixing versus nonlinear advection in drift-kinetic turbulence"
-        - Adkins & Schekochihin (2018) J. Plasma Phys. 84:905840107
-          "A solvable model of Vlasov-kinetic plasma turbulence"
-
-    Note:
-        - The per-mode values are not rfft-weighted. Weight kx>0 modes by 2
-          (kx=0 and Nyquist by 1) when summing over k.
-        - Flux is real-valued.
-        - Shape: [Nz, Ny, Nx//2+1, M] for M moment transitions.
-        - Cost: one Poisson bracket per moment transition.
+    References: thesis §2.5.3, Eq. 2.30; Schekochihin et al. (2016) JPP 82:905820212;
+    Adkins & Schekochihin (2018) JPP 84:905840107.
     """
     grid = state.grid
     M = state.M  # Number of moments (g has shape [..., M+1])
@@ -2072,70 +1128,39 @@ def _compute_rfft_weighted_energy(
     grid: SpectralGrid3D,
     sum_axes: tuple,
 ) -> Array:
+    """Sum field_squared over sum_axes and the kx axis (axis 2) with rfft mode weights.
+
+    kx = 0 and the even-Nx Nyquist plane count once, other kx twice. mask, if given,
+    multiplies field_squared first. sum_axes must not include axis 2.
     """
-    Helper function to compute energy with proper rfft mode weighting.
-
-    Handles the correct accounting for rfft format where:
-    - kx=0 plane: counted once (real modes)
-    - kx=Nyquist plane: counted once (for even Nx, it's real)
-    - kx>0 (non-Nyquist): counted twice (complex conjugate pairs)
-
-    Args:
-        field_squared: |field|² array, shape [..., Nx//2+1, ...]
-        mask: Optional boolean mask to select subset of modes
-        grid: Spectral grid for Nx information
-        sum_axes: Axes to sum over (e.g., (0, 1) for z, y)
-                  IMPORTANT: Must NOT include kx axis (axis 2). This function
-                  handles the kx summation separately to properly weight rfft modes.
-                  Typical usage: sum_axes=(0, 1) to sum over z and y dimensions,
-                  leaving the moment dimension (if present) and handling kx internally.
-
-    Returns:
-        Properly weighted energy sum
-
-    Note:
-        This helper reduces code duplication across hermite_moment_energy(),
-        phase_mixing_energy(), and phase_unmixing_energy().
-    """
-    # Apply mask if provided
     if mask is not None:
         field_squared = field_squared * mask
 
-    # Determine which axis corresponds to kx
-    # Assume kx is axis 2 for shapes like [Nz, Ny, Nx//2+1, ...]
-    # This assumption relies on the rfft convention: rfft(x-axis) → kx
     kx_axis = 2
 
-    # Validate dimensionality assumption
     assert field_squared.ndim >= 3, \
         f"Expected at least 3D array for rfft weighting, got {field_squared.ndim}D"
 
-    # Energy from kx=0 plane (always counted once)
     energy_kx0 = jnp.sum(
         jnp.take(field_squared, 0, axis=kx_axis),
         axis=sum_axes
     )
 
     if grid.Nx % 2 == 0:
-        # Even Nx: Nyquist mode at kx=Nx/2 (last index), counted once
         energy_kx_nyquist = jnp.sum(
             jnp.take(field_squared, -1, axis=kx_axis),
             axis=sum_axes
         )
 
-        # kx>0 (excluding Nyquist): counted twice
-        # Need to slice along kx axis and sum over it plus other axes
         slices = [slice(None)] * field_squared.ndim
         slices[kx_axis] = slice(1, -1)
         field_squared_middle = field_squared[tuple(slices)]
 
-        # Sum over kx and other specified axes
         sum_axes_with_kx = tuple(ax if ax < kx_axis else ax for ax in sum_axes) + (kx_axis,)
         energy_kx_pos = jnp.sum(field_squared_middle, axis=sum_axes_with_kx)
 
         energy = energy_kx0 + 2.0 * energy_kx_pos + energy_kx_nyquist
     else:
-        # Odd Nx: No Nyquist mode, kx>0 all counted twice
         slices = [slice(None)] * field_squared.ndim
         slices[kx_axis] = slice(1, None)
         field_squared_pos = field_squared[tuple(slices)]
@@ -2149,62 +1174,20 @@ def _compute_rfft_weighted_energy(
 
 
 def hermite_moment_energy(state: KRMHDState, account_for_rfft: bool = True) -> Array:
-    """
-    Compute the per-moment Hermite spectrum: Eₘ = ∑ₖ |gₘ,ₖ|².
+    """Per-moment Hermite spectrum Eₘ = Σₖ |gₘ,ₖ|², shape [M+1].
 
-    Returns the distribution of |gₘ|² across Hermite moments, showing how
-    fluctuation amplitude is distributed in velocity space.
-
-    IMPORTANT: This is the per-moment SPECTRUM ∑ₖ|gₘ,ₖ|², NOT the conserved
-    free energy. For Λ ≠ ∞ the parallel streaming matrix T is asymmetric in
-    its (0,1) block (T[1,0] carries the (1 - 1/Λ) kinetic correction), so the
-    unweighted total ∑ₘ Eₘ is NOT conserved by the streaming dynamics. The
-    conserved quadratic invariant weights the m=0 moment by w₀ = 1 - 1/Λ —
-    use hermite_free_energy() for free-energy budgets.
-
-    Args:
-        state: KRMHD state with Hermite moments g[Nz, Ny, Nx//2+1, M+1]
-        account_for_rfft: If True, properly weight rfft modes (default: True)
-
-    Returns:
-        energy: Array of shape [M+1] containing energy in each moment
-                energy[m] = ∑ₖ |gₘ,ₖ|² (summed over all k-space)
-
-    Physics:
-        The energy in each Hermite moment represents the amplitude of
-        velocity-space structure at scale m:
-        - m=0: Density fluctuations (v-independent)
-        - m=1: Parallel velocity fluctuations
-        - m≥2: Higher-order velocity-space structure
-
-        In kinetic turbulence:
-        - Phase mixing cascade: Energy flows to high m
-        - Collision damping: High m are exponentially damped
-        - Convergence: E_M << E_0 ensures valid truncation
-
-    Example:
-        >>> E_m = hermite_moment_energy(state)
-        >>> # Plot energy vs moment
-        >>> plt.semilogy(range(state.M+1), E_m)
-        >>> plt.xlabel('Hermite moment m')
-        >>> plt.ylabel('Energy E_m')
-
-    Note:
-        Uses proper rfft accounting:
-        - kx=0 plane counted once (real modes)
-        - kx=Nyquist plane counted once (for even Nx, it's real)
-        - kx>0 (non-Nyquist) planes counted twice (complex conjugate pairs)
-        - Ensures proper Parseval's theorem: ∑Eₘ = E_total
+    This is not the conserved free energy. For finite Λ, T[1,0] carries the (1 - 1/Λ)
+    factor, so Σₘ Eₘ is not conserved by streaming; use hermite_free_energy for
+    budgets. account_for_rfft=False skips the rfft weights (see
+    _compute_rfft_weighted_energy). A converged truncation has E_M ≪ E_0.
     """
     M = state.M
     g = state.g  # Shape: [Nz, Ny, Nx//2+1, M+1]
     grid = state.grid
 
-    # Compute |gₘ|² for all moments
     g_squared = jnp.abs(g) ** 2  # Shape: [Nz, Ny, Nx//2+1, M+1]
 
     if account_for_rfft:
-        # Use helper function for proper rfft mode weighting
         energy = _compute_rfft_weighted_energy(
             g_squared,
             mask=None,  # No mask - sum all modes
@@ -2212,7 +1195,6 @@ def hermite_moment_energy(state: KRMHDState, account_for_rfft: bool = True) -> A
             sum_axes=(0, 1),  # Sum over z, y (keep moment axis)
         )
     else:
-        # Simple sum without rfft correction (for testing/debugging)
         energy = jnp.sum(g_squared, axis=(0, 1, 2))  # Shape: [M+1]
 
     return energy
@@ -2223,266 +1205,137 @@ def hermite_free_energy(
     account_for_rfft: bool = True,
     closure: str = "zero",
 ) -> float:
-    """
-    Compute the Λ-weighted Hermite free energy W = ∑ₘ wₘ ∑ₖ |gₘ,ₖ|².
+    """Λ-weighted Hermite free energy W = Σₘ wₘ Σₖ |gₘ,ₖ|², the hierarchy's quadratic invariant.
 
-    This is the quadratic invariant of the Hermite hierarchy, with weights
-    (hermite.free_energy_weights)
+    Weights (hermite.free_energy_weights):
 
         w₀ = 1 - 1/Λ,    wₘ = 1  for 1 ≤ m < M,
         w_M = 1                          closure = "zero"
         w_M = √M / (√M + √(M+1))         closure = "symmetric"
 
-    Unlike the unweighted sum of hermite_moment_energy() (which is the
-    per-moment spectrum, not an invariant), W is exactly conserved by the
-    inviscid, collisionless dynamics, provided `closure` matches the closure
-    the state is evolved with (the `closure` argument of gandalf_step /
-    krmhd_rhs, or config.physics.closure).
+    W is exactly conserved by the inviscid, collisionless dynamics when `closure`
+    matches the one the state is evolved with (gandalf_step / krmhd_rhs `closure`, or
+    config.physics.closure). The state does not record its closure.
 
-    Derivation (detailed balance):
-        The linear parallel streaming term is
+    Derivation (detailed balance). Parallel streaming is
 
-            dgₘ/dt = -i·√βᵢ·k∥·∑ₙ T[m,n]·gₙ
+        dgₘ/dt = -i·√βᵢ·k∥·Σₙ T[m,n]·gₙ
 
-        with the tridiagonal coupling matrix T from
-        hermite.compute_streaming_matrix(M, Λ, closure):
+    with the tridiagonal T of hermite.compute_streaming_matrix(M, Λ, closure):
 
-            T[0,1] = √(1/2),  T[1,0] = (1 - 1/Λ)/√2,  T[1,2] = 1,
-            T[m,m+1] = √((m+1)/2),  T[m,m-1] = √(m/2)   (m ≥ 2),
+        T[0,1] = √(1/2),  T[1,0] = (1 - 1/Λ)/√2,  T[1,2] = 1,
+        T[m,m+1] = √((m+1)/2),  T[m,m-1] = √(m/2)   (m ≥ 2),
 
-        and, for closure = "symmetric" (g_(M+1) = g_(M-1)),
-        T[M,M-1] = √(M/2) + √((M+1)/2).
+    and, for closure = "symmetric" (g_(M+1) = g_(M-1)), T[M,M-1] = √(M/2) + √((M+1)/2).
 
-        Requiring d/dt ∑ₘ wₘ|gₘ|² = 0 for ALL g and k∥ gives the
-        detailed-balance condition wₘ·T[m,n] = wₙ·T[n,m] for every pair.
-        Under the zero closure all m ≥ 1 pairs are already symmetric, so
-        wₘ = wₙ there, and the only asymmetric pair is (0,1):
+    d/dt Σₘ wₘ|gₘ|² = 0 for all g and k∥ requires wₘ·T[m,n] = wₙ·T[n,m]. Under the
+    zero closure the only asymmetric pair is (0,1):
 
-            w₀·√(1/2) = w₁·(1 - 1/Λ)/√2   ⇒   w₀ = (1 - 1/Λ)·w₁
+        w₀·√(1/2) = w₁·(1 - 1/Λ)/√2   ⇒   w₀ = (1 - 1/Λ)·w₁
 
-        i.e. (up to an overall constant) w₀ = 1 - 1/Λ and wₘ≥₁ = 1. The
-        symmetric closure also makes the (M-1, M) pair asymmetric:
+    The symmetric closure also makes (M-1, M) asymmetric:
 
-            w_(M-1)·√(M/2) = w_M·[√(M/2) + √((M+1)/2)]
-                ⇒   w_M = √M / (√M + √(M+1))  ≈ 1/2.
+        w_(M-1)·√(M/2) = w_M·[√(M/2) + √((M+1)/2)]
+            ⇒   w_M = √M / (√M + √(M+1))  ≈ 1/2.
 
-        The perpendicular advection terms {Φ, gₘ} conserve each moment's
-        ∑ₖ|gₘ|² individually, and the field-line term {Ψ, ·} carries the
-        same moment couplings as ∂z (including the closure), so W is an
-        invariant of the full nonlinear hierarchy (absent collisions and
-        dissipation). Collisions and resistive damping only remove free
-        energy: dW/dt ≤ 0.
+    {Φ, gₘ} conserves each Σₖ|gₘ|², and {Ψ, ·} carries the same moment couplings as
+    ∂z (closure included), so W is an invariant of the full nonlinear hierarchy.
+    Collisions and resistivity give dW/dt ≤ 0.
 
-    Special cases:
-        - Λ → ∞:  w₀ → 1, recovering the unweighted sum ∑ₘ Eₘ (zero closure)
-        - Λ = 1:  w₀ = 0, g₀ decouples from the invariant (T[1,0] = 0)
-        - Λ = -1: w₀ = 2 — the thesis-standard α = 1 case (the code's Λ
-          relates to the thesis kinetic parameter via α = -1/Λ, see
-          docs/HERMITE_CASCADE_INVESTIGATION.md). Free-energy budgets at
-          α = 1 must weight the m = 0 moment by 2.
+    Special cases: Λ → ∞ gives w₀ → 1, the unweighted sum. Λ = 1 gives w₀ = 0 and g₀
+    decouples (T[1,0] = 0). Λ = -1 gives w₀ = 2, the thesis-standard α = 1 case
+    (α = -1/Λ, docs/HERMITE_CASCADE_INVESTIGATION.md): α = 1 budgets weight m = 0 by 2.
 
-    Positivity:
-        For 0 < Λ < 1 the weight w₀ is negative and W is not positive
-        definite. That range lies outside the physical regime —
-        hermite.compute_streaming_eigensystem() already rejects those Λ
-        values via its complex-eigenvalue check — so for all usable Λ
-        (Λ ≥ 1 or Λ < 0) the form is positive (semi-)definite, with the
-        semi-definite boundary at Λ = 1 where g₀ carries zero weight.
-        w_M > 0 for both closures.
+    Positivity: for 0 < Λ < 1, w₀ < 0 and W is indefinite, but
+    hermite.compute_streaming_eigensystem rejects that range (complex eigenvalues).
+    For Λ > 1 or Λ < 0, W is positive definite; at Λ = 1 it is semi-definite.
+    w_M > 0 for both closures.
 
-    Args:
-        state: KRMHD state with Hermite moments g[Nz, Ny, Nx//2+1, M+1]
-        account_for_rfft: If True, properly weight rfft modes (default: True)
-        closure: Hermite truncation closure the state is evolved with,
-            "zero" (default, g_(M+1) = 0) or "symmetric" (g_(M+1) = g_(M-1)).
-            The state does not record its closure, so pass the same value
-            given to gandalf_step.
-
-    Returns:
-        W: Scalar free energy w₀·E₀ + ∑ₘ₌₁ᴹ wₘ·Eₘ
+    M = 0 gives W = w₀·E₀; M = 1 has only the zero closure, W = w₀·E₀ + E₁.
 
     Raises:
-        ValueError: If closure is unknown, or closure = "symmetric" with
-            M < 2 (the code defines the symmetric closure only for M ≥ 2;
-            see hermite.validate_closure).
-
-    Note:
-        For M = 0 the sum degenerates to w₀·E₀ (defined, but the streaming
-        hierarchy itself is trivial in that fluid-only limit). For M = 1
-        only the zero closure exists, and W = w₀·E₀ + E₁.
-
-    Example:
-        >>> W = hermite_free_energy(state, closure="symmetric")
-        >>> # Track free-energy budget during inviscid evolution
-        >>> # (constant for eta = nu = 0 when closure matches gandalf_step)
+        ValueError: unknown closure, or closure = "symmetric" with M < 2
+            (hermite.validate_closure).
     """
     weights = free_energy_weights(state.M, state.Lambda, closure)
     E_m = hermite_moment_energy(state, account_for_rfft)
-    # Under the zero closure every tail weight is exactly 1 and w₀ is a Python
-    # float, so the result is bit-identical to w₀·E₀ + ∑ₘ≥₁ Eₘ (pre-#164).
-    # E_m[1:] is empty for M=0, so this degenerates cleanly to w₀·E₀.
+    # Zero closure: tail weights are exactly 1 and w₀ a Python float, so this is
+    # bit-identical to w₀·E₀ + Σₘ≥₁ Eₘ (pre-#164). E_m[1:] is empty for M = 0.
     w0 = float(weights[0])
     w_tail = jnp.asarray(weights[1:], dtype=E_m.dtype)
     return float(w0 * E_m[0] + jnp.sum(w_tail * E_m[1:]))
 
 
 def phase_mixing_energy(state: KRMHDState, m: int, account_for_rfft: bool = True) -> float:
+    """Σₖ |gₘ,ₖ|² over the modes whose hermite_flux F_{m+½,k} > 0 (phase mixing, m → m+1).
+
+    With phase_unmixing_energy it splits Eₘ; modes with zero flux are in neither.
+    Each call computes hermite_flux in full.
+
+    Raises:
+        ValueError: m >= M.
     """
-    Compute energy in phase-mixing modes at moment m.
-
-    Phase-mixing modes are k-space modes where Γₘ,ₖ > 0, indicating
-    energy flow from moment m to m+1 (fine-scale generation in v∥).
-
-    Args:
-        state: KRMHD state with Hermite moments
-        m: Hermite moment index (0 ≤ m < M)
-        account_for_rfft: If True, properly weight rfft modes (default: True)
-
-    Returns:
-        E_mixing: Total energy in modes where Γₘ,ₖ > 0
-
-    Physics:
-        Phase mixing occurs when:
-        - Landau resonance: particles at v∥ ~ ω/k∥ resonate with waves
-        - Free streaming: particles with different v∥ dephase
-        - Result: Energy cascades to higher m (finer velocity scales)
-
-        Positive flux Γₘ,ₖ > 0 identifies modes undergoing phase mixing.
-
-    Example:
-        >>> E_mix = [phase_mixing_energy(state, m) for m in range(state.M)]
-        >>> E_unmix = [phase_unmixing_energy(state, m) for m in range(state.M)]
-        >>> # Total energy should equal sum
-        >>> E_total = hermite_moment_energy(state)
-        >>> assert jnp.allclose(E_mix + E_unmix, E_total[:-1])
-
-    Note:
-        - Returns energy at moment m, not the flux itself
-        - Complementary to phase_unmixing_energy()
-        - Together they partition E_m into mixing/unmixing components
-
-    Performance:
-        If computing both phase_mixing_energy() and phase_unmixing_energy()
-        for the same moment, consider computing hermite_flux() once and
-        implementing a custom function that uses the cached flux to avoid
-        redundant computation.
-    """
-    # Validate moment index
     if m >= state.M:
         raise ValueError(f"Moment index m={m} must be < M={state.M}")
 
-    # Compute flux at moment transition m → m+1
     flux = hermite_flux(state)  # Shape: [Nz, Ny, Nx//2+1, M]
     flux_m = flux[:, :, :, m]   # Shape: [Nz, Ny, Nx//2+1]
 
-    # Identify phase-mixing modes: Γₘ,ₖ > 0
     mixing_mask = flux_m > 0.0  # Boolean mask: [Nz, Ny, Nx//2+1]
 
-    # Extract energy at moment m for these modes
     g_m = state.g[:, :, :, m]  # Shape: [Nz, Ny, Nx//2+1]
     g_m_squared = jnp.abs(g_m) ** 2
 
     if account_for_rfft:
-        # Add a dummy axis to make it 4D for the helper: [Nz, Ny, Nx//2+1, 1]
         g_m_squared_4d = g_m_squared[:, :, :, jnp.newaxis]
         mixing_mask_4d = mixing_mask[:, :, :, jnp.newaxis]
 
-        # Use helper function for proper rfft mode weighting
         energy_array = _compute_rfft_weighted_energy(
             g_m_squared_4d,
             mask=mixing_mask_4d,
             grid=state.grid,
             sum_axes=(0, 1),  # Sum over z, y (keep dummy moment axis)
         )
-        # Extract scalar from [1] array
         E_mixing = float(energy_array[0])
     else:
-        # Simple sum
         E_mixing = float(jnp.sum(g_m_squared * mixing_mask))
 
     return E_mixing
 
 
 def phase_unmixing_energy(state: KRMHDState, m: int, account_for_rfft: bool = True) -> float:
+    """Σₖ |gₘ,ₖ|² over the modes with hermite_flux F_{m+½,k} < 0 (unmixing, m+1 → m).
+
+    Unmixing comes from nonlinear advection and the plasma echo (Schekochihin et al.
+    2016; Adkins & Schekochihin 2018); in steady state it balances phase mixing.
+    See phase_mixing_energy.
+
+    Raises:
+        ValueError: m >= M.
     """
-    Compute energy in phase-unmixing modes at moment m.
-
-    Phase-unmixing modes are k-space modes where Γₘ,ₖ < 0, indicating
-    energy flow from moment m+1 back to m (coarse-graining in v∥).
-
-    Args:
-        state: KRMHD state with Hermite moments
-        m: Hermite moment index (0 ≤ m < M)
-        account_for_rfft: If True, properly weight rfft modes (default: True)
-
-    Returns:
-        E_unmixing: Total energy in modes where Γₘ,ₖ < 0
-
-    Physics:
-        Phase unmixing (or "anti-phase-mixing") occurs when:
-        - Nonlinear advection: E×B drifts couple velocity moments
-        - Plasma echo: coherent particle response to stochastic forcing
-        - Result: Energy returns to lower m (coarser velocity scales)
-
-        Negative flux Γₘ,ₖ < 0 identifies modes undergoing phase unmixing.
-
-        Competition: In steady-state turbulence, phase mixing and unmixing
-        balance, creating a stationary spectrum |gₘ|² vs m.
-
-    Example:
-        >>> # Analyze phase mixing vs unmixing
-        >>> for m in range(state.M):
-        ...     E_mix = phase_mixing_energy(state, m)
-        ...     E_unmix = phase_unmixing_energy(state, m)
-        ...     ratio = E_mix / (E_mix + E_unmix)
-        ...     print(f"m={m}: {ratio:.2%} mixing, {1-ratio:.2%} unmixing")
-
-    References:
-        - Schekochihin et al. (2016) - "Anti-phase-mixing" and plasma echo
-        - Adkins & Schekochihin (2018) - Flux suppression in solvable model
-
-    Note:
-        - Complementary to phase_mixing_energy()
-        - Together: E_m = E_mixing(m) + E_unmixing(m)
-        - Sign convention: Γₘ,ₖ < 0 means flux from m+1 → m
-
-    Performance:
-        If computing both phase_mixing_energy() and phase_unmixing_energy()
-        for the same moment, consider computing hermite_flux() once and
-        implementing a custom function that uses the cached flux to avoid
-        redundant computation.
-    """
-    # Validate moment index
     if m >= state.M:
         raise ValueError(f"Moment index m={m} must be < M={state.M}")
 
-    # Compute flux at moment transition m → m+1
     flux = hermite_flux(state)  # Shape: [Nz, Ny, Nx//2+1, M]
     flux_m = flux[:, :, :, m]   # Shape: [Nz, Ny, Nx//2+1]
 
-    # Identify phase-unmixing modes: Γₘ,ₖ < 0
     unmixing_mask = flux_m < 0.0  # Boolean mask: [Nz, Ny, Nx//2+1]
 
-    # Extract energy at moment m for these modes
     g_m = state.g[:, :, :, m]  # Shape: [Nz, Ny, Nx//2+1]
     g_m_squared = jnp.abs(g_m) ** 2
 
     if account_for_rfft:
-        # Add a dummy axis to make it 4D for the helper: [Nz, Ny, Nx//2+1, 1]
         g_m_squared_4d = g_m_squared[:, :, :, jnp.newaxis]
         unmixing_mask_4d = unmixing_mask[:, :, :, jnp.newaxis]
 
-        # Use helper function for proper rfft mode weighting
         energy_array = _compute_rfft_weighted_energy(
             g_m_squared_4d,
             mask=unmixing_mask_4d,
             grid=state.grid,
             sum_axes=(0, 1),  # Sum over z, y (keep dummy moment axis)
         )
-        # Extract scalar from [1] array
         E_unmixing = float(energy_array[0])
     else:
-        # Simple sum
         E_unmixing = float(jnp.sum(g_m_squared * unmixing_mask))
 
     return E_unmixing
