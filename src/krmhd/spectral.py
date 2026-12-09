@@ -1,15 +1,9 @@
-"""
-Core spectral infrastructure for KRMHD solver.
+"""3D Fourier spectral infrastructure for the KRMHD solver.
 
-This module provides 3D spectral operations using FFT methods:
-- SpectralGrid3D: Pydantic model defining 3D grid parameters and wavenumbers
-- FFT operations using rfftn for real-to-complex transforms
-- Spectral derivatives (∂x, ∂y, ∂z) computed as multiplication in Fourier space
-- Laplacian operators (∇², ∇²⊥)
-- Dealiasing using the 2/3 rule to prevent aliasing errors
-- Hermitian projection of the self-paired kx=0/Nyquist rfft planes
-
-All performance-critical functions are JIT-compiled with JAX.
+SpectralGrid3D (grid, wavenumbers, 2/3-rule mask), rfftn transforms,
+spectral derivatives and Laplacians, dealiasing, and the Hermitian projection
+of the self-paired kx=0/Nyquist rfft planes. Fourier arrays are stored as
+[Nz, Ny, Nx//2+1] (rfft in x); z is parallel to B₀.
 """
 
 import math
@@ -22,34 +16,21 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
 def _dealias_keep_1d(N: int, rfft: bool = False) -> Array:
-    """
-    Boolean 2/3-rule keep-mask along one periodic axis of N points.
+    """Boolean 2/3-rule keep-mask along one periodic axis of N points: |n| <= (N-1)//3.
 
-    Keeps the integer mode numbers n with |n| <= (N-1)//3, i.e. 3|n| < N.
-    The mode numbers follow FFT ordering: n = [0, 1, ..., N//2] on the
-    rfft (last) axis and n = [0, 1, ..., N/2-1, -N/2, ..., -1] otherwise,
-    matching the kx, ky, kz arrays of the grids below.
+    n is the integer mode number in FFT ordering: [0, ..., N//2] on the rfft axis
+    (rfft=True, length N//2+1), [0, ..., N/2-1, -N/2, ..., -1] otherwise.
 
-    Why 3|n| < N: a quadratic product of kept modes n1, n2 (|n1|, |n2| <= K)
-    has |n1 + n2| <= 2K. On the grid it can alias to n1 + n2 ∓ N, whose
-    magnitude is at least N - 2K. The aliased content lands outside the kept
-    band, and the mask removes it, iff N - 2K > K, i.e. 3K < N. The same
-    condition makes the grid sum of a triple product of kept modes equal
-    its continuous integral, so the semi-discrete pseudo-spectral brackets
-    conserve the ideal quadratic invariants exactly. The comparison
-    |k| <= (2/3)·k_Nyquist gives the same set unless 3 divides N, in which
-    case it also keeps |n| = N/3, and two such modes alias onto -N/3
-    (Issue #171).
+    Why 3|n| < N: a product of kept modes n1, n2 (|n1|, |n2| <= K) has
+    |n1 + n2| <= 2K and aliases to n1 + n2 ∓ N, of magnitude >= N - 2K. That lands
+    outside the kept band, where the mask removes it, iff 3K < N. The same
+    condition makes the grid sum of a triple product of kept modes equal its
+    integral, so the semi-discrete brackets conserve the ideal quadratic
+    invariants exactly. |k| <= (2/3)·k_Nyquist gives the same set unless 3 | N,
+    where it also keeps |n| = N/3, and two such modes alias onto -N/3 (Issue #171).
 
-    K = (N-1)//3 is the same edge that normalises the hyper-dissipation in
+    K = (N-1)//3 is also the edge that normalises the hyper-dissipation in
     timestepping.py (idx_max, idy_max, idz_max).
-
-    Args:
-        N: Number of grid points along the axis
-        rfft: True for the rfft (non-negative, length N//2+1) axis
-
-    Returns:
-        Boolean array of shape [N//2+1] if rfft else [N]
     """
     n_keep = (N - 1) // 3
     if rfft:
@@ -61,32 +42,11 @@ def _dealias_keep_1d(N: int, rfft: bool = False) -> Array:
 
 
 class SpectralGrid3D(BaseModel):
-    """
-    Immutable 3D spectral grid specification with wavenumber arrays.
+    """Immutable periodic grid Nx × Ny × Nz (all even) on Lx × Ly × Lz, z ∥ B₀.
 
-    Defines a rectangular grid in real space (Nx × Ny × Nz) with periodic boundary
-    conditions. Wavenumber arrays are pre-computed for spectral derivatives,
-    and a dealiasing mask implements the 2/3 rule for nonlinear operations.
-
-    The z-direction is parallel to the background magnetic field B₀.
-
-    Attributes:
-        Nx: Number of grid points in x direction (must be > 0, even)
-        Ny: Number of grid points in y direction (must be > 0, even)
-        Nz: Number of grid points in z direction (must be > 0, even)
-        Lx: Physical domain size in x direction (must be > 0)
-        Ly: Physical domain size in y direction (must be > 0)
-        Lz: Physical domain size in z direction (must be > 0)
-        kx: Wavenumber array in x (shape: [Nx//2+1], non-negative for rfftn)
-        ky: Wavenumber array in y (shape: [Ny], includes negative frequencies)
-        kz: Wavenumber array in z (shape: [Nz], includes negative frequencies)
-        dealias_mask: Boolean mask for 2/3 rule dealiasing (shape: [Nz, Ny, Nx//2+1])
-
-    Example:
-        >>> grid = SpectralGrid3D.create(Nx=128, Ny=128, Nz=128,
-        ...                               Lx=1.0, Ly=1.0, Lz=2*jnp.pi)
-        >>> grid.Nx
-        128
+    kx = rfftfreq [Nx//2+1] (non-negative), ky [Ny] and kz [Nz] in FFT ordering,
+    all as 2π/L × mode number. dealias_mask [Nz, Ny, Nx//2+1] is True for kept
+    modes. Build it with SpectralGrid3D.create.
     """
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
@@ -120,36 +80,14 @@ class SpectralGrid3D(BaseModel):
         Ly: float = 2 * jnp.pi,
         Lz: float = 2 * jnp.pi,
     ) -> "SpectralGrid3D":
-        """
-        Factory method to create a SpectralGrid3D with computed wavenumbers.
+        """Build a grid with its wavenumbers and 2/3-rule mask.
 
-        Wavenumber arrays follow the rfftn convention:
-        - kx: [0, 1, 2, ..., Nx//2] (non-negative only, exploits reality)
-        - ky: [0, 1, ..., Ny//2-1, -Ny//2, ..., -1] (standard FFT ordering)
-        - kz: [0, 1, ..., Nz//2-1, -Nz//2, ..., -1] (standard FFT ordering)
-
-        The 2/3 dealiasing mask keeps the modes with integer mode numbers
-        |nx| <= (Nx-1)//3, |ny| <= (Ny-1)//3 and |nz| <= (Nz-1)//3 (3|n| < N
-        in each direction), which makes quadratic nonlinear terms alias-free.
-        For N not divisible by 3 this is the same set as
-        |k| <= (2/3)·k_Nyquist; for N divisible by 3 the edge |n| = N/3 is
-        excluded (Issue #171).
-
-        Args:
-            Nx: Number of grid points in x (must be even and > 0)
-            Ny: Number of grid points in y (must be even and > 0)
-            Nz: Number of grid points in z (must be even and > 0)
-            Lx: Physical domain size in x (default: 2π)
-            Ly: Physical domain size in y (default: 2π)
-            Lz: Physical domain size in z (default: 2π)
-
-        Returns:
-            SpectralGrid3D instance with pre-computed wavenumbers and mask
+        The mask keeps |n| <= (N-1)//3 in each of x, y and z (see _dealias_keep_1d).
+        z is masked too because the nonlinear products are formed on the 3D grid.
 
         Raises:
-            ValueError: If Nx, Ny, or Nz are not positive even integers, or if Lx, Ly, Lz ≤ 0
+            ValueError: if a dimension is not a positive even integer or a length is <= 0.
         """
-        # Early validation before JAX operations
         if Nx <= 0 or Ny <= 0 or Nz <= 0:
             raise ValueError(
                 f"Grid dimensions must be positive, got Nx={Nx}, Ny={Ny}, Nz={Nz}"
@@ -163,22 +101,13 @@ class SpectralGrid3D(BaseModel):
                 f"Domain sizes must be positive, got Lx={Lx}, Ly={Ly}, Lz={Lz}"
             )
 
-        # Wavenumber arrays (frequency space)
         kx = jnp.fft.rfftfreq(Nx, d=Lx / (2 * jnp.pi * Nx))
         ky = jnp.fft.fftfreq(Ny, d=Ly / (2 * jnp.pi * Ny))
         kz = jnp.fft.fftfreq(Nz, d=Lz / (2 * jnp.pi * Nz))
 
-        # 2/3 rule dealiasing on integer mode numbers: keep |n| <= (N-1)//3
-        # per direction (see _dealias_keep_1d). Built from integers rather
-        # than a float comparison against (2/3)·k_Nyquist, which keeps the
-        # aliasing edge |n| = N/3 when 3 divides N. The z-direction is masked
-        # too: the nonlinear products are formed on the 3D grid, so they alias
-        # in z as well.
-        # Mask: True where mode should be kept, False where it should be zeroed.
-        # Shape matches rfftn output [Nz, Ny, Nx//2+1].
-        keep_x = _dealias_keep_1d(Nx, rfft=True)  # [Nx//2+1]
-        keep_y = _dealias_keep_1d(Ny)  # [Ny]
-        keep_z = _dealias_keep_1d(Nz)  # [Nz]
+        keep_x = _dealias_keep_1d(Nx, rfft=True)
+        keep_y = _dealias_keep_1d(Ny)
+        keep_z = _dealias_keep_1d(Nz)
         dealias_mask = (
             keep_z[:, jnp.newaxis, jnp.newaxis]
             & keep_y[jnp.newaxis, :, jnp.newaxis]
@@ -199,26 +128,15 @@ class SpectralGrid3D(BaseModel):
         )
 
 
-# Register SpectralGrid3D as JAX pytree
 def _spectral_grid_3d_flatten(grid: SpectralGrid3D):
-    """
-    Flatten SpectralGrid3D into arrays (children) and static data (aux_data).
-
-    Arrays (children): kx, ky, kz, dealias_mask
-    Static data (aux_data): Nx, Ny, Nz, Lx, Ly, Lz
-    """
+    """Pytree children: kx, ky, kz, dealias_mask. Static aux data: Nx, Ny, Nz, Lx, Ly, Lz."""
     children = (grid.kx, grid.ky, grid.kz, grid.dealias_mask)
     aux_data = (grid.Nx, grid.Ny, grid.Nz, grid.Lx, grid.Ly, grid.Lz)
     return children, aux_data
 
 
 def _spectral_grid_3d_unflatten(aux_data, children):
-    """
-    Reconstruct SpectralGrid3D from aux_data and children.
-
-    This bypasses the factory method and directly constructs the object,
-    preserving the exact arrays from JAX tree operations.
-    """
+    """Rebuild the grid from its pytree parts, bypassing create so arrays pass through as-is."""
     Nx, Ny, Nz, Lx, Ly, Lz = aux_data
     kx, ky, kz, dealias_mask = children
     return SpectralGrid3D(
@@ -235,7 +153,6 @@ def _spectral_grid_3d_unflatten(aux_data, children):
     )
 
 
-# Register with JAX
 jax.tree_util.register_pytree_node(
     SpectralGrid3D,
     _spectral_grid_3d_flatten,
@@ -243,49 +160,16 @@ jax.tree_util.register_pytree_node(
 )
 
 
-# =============================================================================
-# FFT Operations (JIT-compiled)
-# =============================================================================
-
-
 @jax.jit
 def rfftn_forward(field_real: Array) -> Array:
-    """
-    Forward 3D real-to-complex FFT.
-
-    Uses rfftn to exploit reality condition: F(-k) = F*(k), saving ~50% memory.
-    The real FFT is performed only in the x-direction (last axis).
-
-    Args:
-        field_real: Real-space field (shape: [Nz, Ny, Nx])
-
-    Returns:
-        Fourier-space field (shape: [Nz, Ny, Nx//2+1], complex)
-
-    Note:
-        No normalization on forward transform (normalization is on inverse).
-        Uses axes=(0, 1, 2) for full 3D transform with rfft in x-direction.
-    """
+    """Forward 3D rfftn of a real [Nz, Ny, Nx] field to [Nz, Ny, Nx//2+1]; unnormalised."""
     return jnp.fft.rfftn(field_real, axes=(0, 1, 2))
 
 
 def rfftn_inverse(field_fourier: Array, Nz: int, Ny: int, Nx: int) -> Array:
-    """
-    Inverse 3D complex-to-real FFT.
+    """Inverse of rfftn_forward to a real [Nz, Ny, Nx] field; irfftn applies 1/(Nx·Ny·Nz).
 
-    Args:
-        field_fourier: Fourier-space field (shape: [Nz, Ny, Nx//2+1], complex)
-        Nz: Output shape in z direction
-        Ny: Output shape in y direction
-        Nx: Output shape in x direction
-
-    Returns:
-        Real-space field (shape: [Nz, Ny, Nx], real)
-
-    Note:
-        Normalization factor 1/(Nx*Ny*Nz) is automatically applied by irfftn.
-        Not JIT-compiled because shape arguments cannot be traced.
-        The underlying jnp.fft.irfftn is already highly optimized.
+    Not jitted: the output shape arguments must be static.
     """
     return jnp.fft.irfftn(field_fourier, s=(Nz, Ny, Nx), axes=(0, 1, 2))
 
@@ -297,11 +181,10 @@ IRFFTN_MAX_ENTRIES = 2**31 - 1
 
 
 def irfftn_batched(field_fourier: Array, Nz: int, Ny: int, Nx: int) -> Array:
-    """
-    Inverse rfft over the last three axes of [..., Nz, Ny, Nx//2+1], with any
-    leading batch axes. Past IRFFTN_MAX_ENTRIES real entries it transforms the
-    batch in groups of at most half of it, written one after another into the
-    output.
+    """Inverse rfft over the last three axes of [..., Nz, Ny, Nx//2+1], any leading batch.
+
+    Past IRFFTN_MAX_ENTRIES real entries it transforms the batch in groups of at
+    most half of it, written one after another into the output.
     """
     batch = field_fourier.shape[:-3]
     count = math.prod(batch)
@@ -317,29 +200,9 @@ def irfftn_batched(field_fourier: Array, Nz: int, Ny: int, Nx: int) -> Array:
     return real.reshape(batch + (Nz, Ny, Nx))
 
 
-# =============================================================================
-# Spectral Derivatives (JIT-compiled)
-# =============================================================================
-
-
 @partial(jax.jit, static_argnames=['ndim'])
 def _broadcast_wavenumber_x(k: Array, ndim: int) -> Array:
-    """
-    Broadcast 1D wavenumber array for x-direction to match field dimensionality.
-
-    Args:
-        k: 1D wavenumber array
-        ndim: Target dimensionality (2 or 3) - static argument for JIT compilation
-
-    Returns:
-        Broadcasted array with shape appropriate for element-wise multiplication
-        - 2D: [1, len(k)] for shape [Ny, Nx//2+1]
-        - 3D: [1, 1, len(k)] for shape [Nz, Ny, Nx//2+1]
-
-    Note:
-        JIT-compiled with ndim as a static argument, allowing JAX to specialize
-        the function for each dimensionality without recompilation overhead.
-    """
+    """Shape kx for a [Ny, Nx//2+1] (ndim=2) or [Nz, Ny, Nx//2+1] (ndim=3) field."""
     if ndim == 2:
         return k[jnp.newaxis, :]  # [1, Nx//2+1]
     elif ndim == 3:
@@ -350,22 +213,7 @@ def _broadcast_wavenumber_x(k: Array, ndim: int) -> Array:
 
 @partial(jax.jit, static_argnames=['ndim'])
 def _broadcast_wavenumber_y(k: Array, ndim: int) -> Array:
-    """
-    Broadcast 1D wavenumber array for y-direction to match field dimensionality.
-
-    Args:
-        k: 1D wavenumber array
-        ndim: Target dimensionality (2 or 3) - static argument for JIT compilation
-
-    Returns:
-        Broadcasted array with shape appropriate for element-wise multiplication
-        - 2D: [len(k), 1] for shape [Ny, Nx//2+1]
-        - 3D: [1, len(k), 1] for shape [Nz, Ny, Nx//2+1]
-
-    Note:
-        JIT-compiled with ndim as a static argument, allowing JAX to specialize
-        the function for each dimensionality without recompilation overhead.
-    """
+    """Shape ky for a [Ny, Nx//2+1] (ndim=2) or [Nz, Ny, Nx//2+1] (ndim=3) field."""
     if ndim == 2:
         return k[:, jnp.newaxis]  # [Ny, 1]
     elif ndim == 3:
@@ -376,181 +224,66 @@ def _broadcast_wavenumber_y(k: Array, ndim: int) -> Array:
 
 @jax.jit
 def derivative_x(field_fourier: Array, kx: Array) -> Array:
-    """
-    Compute ∂f/∂x in Fourier space: ∂f/∂x → i·kx·f̂(k).
-
-    This is exact for band-limited functions (no truncation error).
-
-    Args:
-        field_fourier: Fourier-space field (shape: [Ny, Nx//2+1] or [Nz, Ny, Nx//2+1])
-        kx: Wavenumber array in x (shape: [Nx//2+1])
-
-    Returns:
-        Fourier-space derivative ∂f/∂x (same shape as input)
-
-    Example:
-        >>> # For f(x) = sin(kx), ∂f/∂x = k·cos(kx)
-        >>> df_dx_fourier = derivative_x(f_fourier, grid.kx)
-        >>> df_dx_real = rfftn_inverse(df_dx_fourier, grid.Nz, grid.Ny, grid.Nx)
-    """
+    """∂f/∂x → i·kx·f̂ for a 2D or 3D Fourier field."""
     kx_nd = _broadcast_wavenumber_x(kx, field_fourier.ndim)
     return 1j * kx_nd * field_fourier
 
 
 @jax.jit
 def derivative_y(field_fourier: Array, ky: Array) -> Array:
-    """
-    Compute ∂f/∂y in Fourier space: ∂f/∂y → i·ky·f̂(k).
-
-    This is exact for band-limited functions (no truncation error).
-
-    Args:
-        field_fourier: Fourier-space field (shape: [Ny, Nx//2+1] or [Nz, Ny, Nx//2+1])
-        ky: Wavenumber array in y (shape: [Ny])
-
-    Returns:
-        Fourier-space derivative ∂f/∂y (same shape as input)
-
-    Example:
-        >>> # For f(y) = sin(ky), ∂f/∂y = k·cos(ky)
-        >>> df_dy_fourier = derivative_y(f_fourier, grid.ky)
-        >>> df_dy_real = rfftn_inverse(df_dy_fourier, grid.Nz, grid.Ny, grid.Nx)
-    """
+    """∂f/∂y → i·ky·f̂ for a 2D or 3D Fourier field."""
     ky_nd = _broadcast_wavenumber_y(ky, field_fourier.ndim)
     return 1j * ky_nd * field_fourier
 
 
 @jax.jit
 def derivative_z(field_fourier: Array, kz: Array) -> Array:
-    """
-    Compute ∂f/∂z in Fourier space: ∂f/∂z → i·kz·f̂(k).
-
-    This is the parallel gradient operator ∇∥ for KRMHD with B₀ = B₀ẑ.
-    Exact for band-limited functions (no truncation error).
-
-    Args:
-        field_fourier: Fourier-space field (shape: [Nz, Ny, Nx//2+1])
-        kz: Wavenumber array in z (shape: [Nz])
-
-    Returns:
-        Fourier-space derivative ∂f/∂z (shape: [Nz, Ny, Nx//2+1])
+    """∇∥f = ∂f/∂z → i·kz·f̂ for a 3D Fourier field.
 
     Raises:
-        ValueError: If field_fourier is not 3D
-
-    Example:
-        >>> # For f(z) = sin(kz), ∂f/∂z = k·cos(kz)
-        >>> df_dz_fourier = derivative_z(f_fourier, grid.kz)
-        >>> df_dz_real = rfftn_inverse(df_dz_fourier, grid.Nz, grid.Ny, grid.Nx)
+        ValueError: if field_fourier is not 3D.
     """
     if field_fourier.ndim != 3:
         raise ValueError(f"Unsupported field dimensionality: {field_fourier.ndim}")
-    # Broadcast kz to shape [Nz, Ny, Nx//2+1]
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]  # Shape: [Nz, 1, 1]
+    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
     return 1j * kz_3d * field_fourier
 
 
 @jax.jit
 def laplacian(field_fourier: Array, kx: Array, ky: Array, kz: Optional[Array] = None) -> Array:
-    """
-    Compute Laplacian ∇²f in Fourier space.
+    """∇²f → -k²·f̂, with k² = kx² + ky² (+ kz² if kz is given and the field is 3D).
 
-    For 2D: ∇²f → -(kx² + ky²)·f̂(k)
-    For 3D: ∇²f → -(kx² + ky² + kz²)·f̂(k)
-
-    Args:
-        field_fourier: Fourier-space field (shape: [Ny, Nx//2+1] or [Nz, Ny, Nx//2+1])
-        kx: Wavenumber array in x (shape: [Nx//2+1])
-        ky: Wavenumber array in y (shape: [Ny])
-        kz: Wavenumber array in z (shape: [Nz], optional for 3D)
-
-    Returns:
-        Fourier-space Laplacian ∇²f (same shape as input)
-
-    Example:
-        >>> # 2D: For f(x,y) = sin(kx*x)·sin(ky*y), ∇²f = -(kx² + ky²)·f
-        >>> lap_fourier = laplacian(f_fourier, grid.kx, grid.ky)
-
-        >>> # 3D: Include kz for full 3D Laplacian
-        >>> lap_fourier_3d = laplacian(f_fourier_3d, grid.kx, grid.ky, grid.kz)
-
-    Note:
-        **When to use kz=None:**
-        - Perpendicular dynamics: Use kz=None for ∇²⊥ = ∂²/∂x² + ∂²/∂y²
-        - Dissipation in 3D: Use kz=grid.kz for full 3D Laplacian ∇² = ∇²⊥ + ∂²/∂z²
-
-        For 3D fields, kz=None computes perpendicular Laplacian at each z-plane,
-        which is the standard form for KRMHD turbulent cascade operators.
+    With kz=None a 3D field gets ∇²⊥ on each z-plane, the form the
+    perpendicular dynamics use; pass kz for the full 3D ∇².
     """
     ndim = field_fourier.ndim
     kx_nd = _broadcast_wavenumber_x(kx, ndim)
     ky_nd = _broadcast_wavenumber_y(ky, ndim)
     k_squared = kx_nd**2 + ky_nd**2
 
-    # Add z-component for full 3D Laplacian if requested
     if ndim == 3 and kz is not None:
-        kz_nd = kz[:, jnp.newaxis, jnp.newaxis]  # Shape: [Nz, 1, 1]
+        kz_nd = kz[:, jnp.newaxis, jnp.newaxis]
         k_squared = k_squared + kz_nd**2
 
-    # ∇²f = -k²·f̂(k)
     return -k_squared * field_fourier
-
-
-# =============================================================================
-# Dealiasing (JIT-compiled)
-# =============================================================================
 
 
 @jax.jit
 def dealias(field_fourier: Array, dealias_mask: Array) -> Array:
-    """
-    Apply 2/3 rule dealiasing by zeroing high-wavenumber modes.
-
-    Prevents aliasing errors in nonlinear terms by ensuring products of
-    dealiased fields remain properly resolved. Modes outside the grid's
-    2/3-rule mask, i.e. with integer mode number |n| > (N-1)//3 in any
-    direction, are set to zero.
-
-    This is CRITICAL for stability in nonlinear spectral codes.
-
-    Args:
-        field_fourier: Fourier-space field (shape: [Nz, Ny, Nx//2+1])
-        dealias_mask: Boolean mask for dealiasing (shape: [Nz, Ny, Nx//2+1])
-
-    Returns:
-        Dealiased Fourier-space field (shape: [Nz, Ny, Nx//2+1])
-
-    Example:
-        >>> # After computing nonlinear term: f * g
-        >>> fg_fourier = rfftn_forward(f_real * g_real)
-        >>> fg_fourier = dealias(fg_fourier, grid.dealias_mask)  # MUST dealias!
-    """
+    """Zero the modes outside the 2/3-rule mask. Apply after every nonlinear product."""
     return field_fourier * dealias_mask
 
 
-# =============================================================================
-# Reality Condition on Self-Paired rfft Planes (Issues #156, #165)
-# =============================================================================
-
-
 def _rfft_paired_planes(Nx: int) -> tuple[int, ...]:
-    """
-    rfft x-indices whose planes store both Hermitian partners explicitly.
+    """rfft x-indices whose planes store both Hermitian partners: kx=0, and Nyquist for even Nx.
 
-    The kx=0 plane always does. The kx=Nyquist plane (index Nx//2) does only
-    for even Nx. For odd Nx the last rfft index is an ordinary kx > 0 mode
-    whose partner is implied, so it must not be touched.
+    For odd Nx the last rfft index is an ordinary kx > 0 mode and must not be touched.
     """
     return (0, Nx // 2) if Nx % 2 == 0 else (0,)
 
 
 def _rfft_partner(plane: Array) -> Array:
-    """
-    Value at (-kz, -ky) for every (kz, ky) entry of a [Nz, Ny, ...] Fourier plane.
-
-    Index i maps to (-i) mod N, so flip both axes and roll by one. Trailing
-    axes (e.g. the Hermite index m) are carried along unchanged.
-    """
+    """Value at (-kz, -ky) for every (kz, ky) of a [Nz, Ny, ...] plane: flip both axes, roll by one."""
     return jnp.roll(jnp.flip(plane, axis=(0, 1)), shift=1, axis=(0, 1))
 
 
@@ -565,42 +298,23 @@ def _check_rfft_shape(field: Array, Nx: int) -> None:
 
 @partial(jax.jit, static_argnames=("Nx",))
 def enforce_hermitian(field: Array, Nx: int) -> Array:
-    """
-    Project the self-paired planes of an rfftn field onto their Hermitian part.
+    """Project the self-paired planes of an rfftn field onto their Hermitian part.
 
-    In rfft storage [Nz, Ny, Nx//2+1], a mode (kx, ky, kz) with kx > 0 has its
-    conjugate partner (-kx, -ky, -kz) implied. On the kx=0 plane (and the
-    kx=Nyquist plane for even Nx) the partner (kx, -ky, -kz) is stored
-    explicitly, and a real field needs f(kx, -ky, -kz) = f*(kx, ky, kz)
-    between the two stored entries.
+    On the kx=0 plane (and kx=Nyquist for even Nx) both partners (kx, ky, kz) and
+    (kx, -ky, -kz) are stored, and a real field needs f(kx, -ky, -kz) =
+    f*(kx, ky, kz). The violating anti-Hermitian "ghost" is dropped by irfftn, so
+    the dynamics never see it, but the linear operators keep it in the Fourier
+    state and every Fourier-space diagnostic counts it (Issues #156, #165). Taking
+    the real part of each entry does NOT remove it.
 
-    Whatever violates this is an anti-Hermitian "ghost". irfftn discards it,
-    so the dynamics never see it, but the linear operators preserve it in the
-    Fourier state and every Fourier-space diagnostic counts it (Issues #156,
-    #165). Taking the real part of each entry does NOT remove it: two
-    independent real values are conjugates only if they are equal.
+    f → (f + conj(f_partner))/2 removes it exactly and leaves irfftn(f) unchanged.
+    Self-partnered entries (ky, kz each 0 or Nyquist) become real; kx > 0 planes
+    are untouched; the projection is idempotent. Works on [Nz, Ny, Nx//2+1] and
+    with trailing axes (e.g. Hermite [..., M+1]).
 
-    The projection f → (f + conj(f_partner)) / 2 removes it exactly and leaves
-    irfftn(f) unchanged. Entries that are their own partner (ky and kz each 0
-    or Nyquist) become real. All kx > 0 planes are untouched, and the
-    projection is idempotent.
-
-    For independent draws of equal variance at the two partners, the cross
-    term averages to zero, so the expected power per entry halves: E|f'|² =
-    E|f|²/2, the same as taking the real part. Callers that need the kx=0
-    modes to match the kx > 0 spectrum must rescale.
-
-    Args:
-        field: Complex Fourier field [Nz, Ny, Nx//2+1] or with trailing axes,
-            e.g. Hermite moments [Nz, Ny, Nx//2+1, M+1]
-        Nx: Full grid size in x (static); the Nyquist plane exists only if even
-
-    Returns:
-        Field of the same shape whose kx=0 (and Nyquist) planes satisfy
-        Hermitian symmetry exactly
-
-    Example:
-        >>> g = enforce_hermitian(state.g, grid.Nx)  # every g_m at once
+    For independent equal-variance draws at the two partners the expected power
+    per entry halves, E|f'|² = E|f|²/2. Callers that need the kx=0 modes to match
+    the kx > 0 spectrum must rescale.
     """
     _check_rfft_shape(field, Nx)
     for ix in _rfft_paired_planes(Nx):
@@ -611,30 +325,17 @@ def enforce_hermitian(field: Array, Nx: int) -> Array:
 
 @partial(jax.jit, static_argnames=("Nx", "relative_to"))
 def anti_hermitian_fraction(field: Array, Nx: int, relative_to: str = "planes") -> Array:
-    """
-    Anti-Hermitian share of the stored power on the self-paired rfft planes.
+    """Anti-Hermitian share of the stored power on the self-paired rfft planes.
 
-    The anti-Hermitian part f_A = (f - conj(f_partner)) / 2 of the kx=0 (and
-    even-Nx Nyquist) planes is what enforce_hermitian removes. It is
-    orthogonal to the Hermitian part, so the share lies in [0, 1]. "Stored
-    power" is the unweighted sum Σ|f|² over rfft entries (all trailing axes,
-    e.g. every Hermite moment, included).
+    f_A = (f - conj(f_partner))/2 is what enforce_hermitian removes; it is
+    orthogonal to the Hermitian part, so the share is in [0, 1]. Power is the
+    unweighted Σ|f|² over rfft entries, trailing axes included. 0 when the
+    denominator is 0.
 
-    Args:
-        field: Complex Fourier field [Nz, Ny, Nx//2+1, ...]
-        Nx: Full grid size in x (static)
-        relative_to: Denominator (static).
-            "planes" (default): stored power on the paired planes, i.e. the
-            ghost's share of the kx=0/Nyquist power.
-            "total": stored power of the whole array, i.e. the share that
-            unweighted Fourier-space sums overcount. Robust when the paired
-            planes hold little power, so it suits round-off thresholds.
-
-    Returns:
-        Scalar share (0-d array); 0 when the denominator is 0
-
-    Example:
-        >>> float(anti_hermitian_fraction(state.z_plus, grid.Nx))  # ≈ 0 when clean
+    relative_to (static): "planes" divides by the power on the paired planes (the
+    ghost's share there); "total" divides by the whole array's power (the share
+    unweighted Fourier sums overcount; robust for round-off thresholds when the
+    planes hold little power).
     """
     _check_rfft_shape(field, Nx)
     if relative_to not in ("planes", "total"):
