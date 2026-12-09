@@ -162,7 +162,6 @@ def check_hermite_convergence(
             f"(< {100*threshold:.2f}% threshold). Truncation at M={M} is valid."
         )
     else:
-        # Rough guess: 20% more moments.
         suggested_M = int(M * 1.2)
         recommendation = (
             f"✗ Not converged: Energy in g_{M} is {100*energy_fraction:.2f}% of total "

@@ -36,7 +36,6 @@ from krmhd.spectral import SpectralGrid3D, anti_hermitian_fraction
 from krmhd.diagnostics import EnergyHistory, TurbulenceDiagnostics
 from krmhd.timestepping import Scheme, SUPPORTED_SCHEMES
 
-# Increment on a breaking change to the file layout.
 IO_FORMAT_VERSION = "1.0.0"
 
 COMPRESSION_LEVEL = 4
@@ -71,7 +70,6 @@ def save_checkpoint(
     """
     filepath = Path(filename)
 
-    # Before touching the filesystem, so a typo leaves no partial file.
     if scheme is not None:
         _validate_scheme(scheme, kwarg_name="scheme")
 
@@ -222,7 +220,6 @@ def load_checkpoint(
 
         state_group = f['state']
 
-        # Legacy B_parallel_{real,imag} datasets are deliberately not read.
         z_plus_real = jnp.array(state_group['z_plus_real'][:], dtype=jnp.float32)
         z_plus_imag = jnp.array(state_group['z_plus_imag'][:], dtype=jnp.float32)
         z_minus_real = jnp.array(state_group['z_minus_real'][:], dtype=jnp.float32)
@@ -267,7 +264,6 @@ def load_checkpoint(
             grid=grid,
         )
 
-        # Decode every attribute: h5py < 3.0 returns all strings as bytes.
         metadata = {k: _decode_attr(v) for k, v in f['metadata'].attrs.items()}
 
     if enforce_hermitian:
@@ -425,7 +421,6 @@ def load_timeseries(filename: str) -> Tuple[EnergyHistory, Dict[str, Any]]:
                 UserWarning
             )
 
-        # A legacy E_compressive dataset is deliberately not read.
         history = EnergyHistory(
             times=f['times'][:].tolist(),
             E_magnetic=f['E_magnetic'][:].tolist(),
@@ -445,9 +440,7 @@ def save_turbulence_diagnostics(
 ) -> None:
     """Save a list of TurbulenceDiagnostics (Issue #82) to HDF5, overwriting the file.
 
-    One dataset per field: times (τ_A), max_velocity (max |v⊥|), cfl_number,
-    max_nonlinear (max |{z∓, ∇²z±}|), energy_highk (high-k energy fraction),
-    critical_balance_ratio (mean τ_nl/τ_A in the inertial range), energy_total.
+    One float dataset per TurbulenceDiagnostics field, with time stored as times.
     """
     times = np.array([d.time for d in diagnostics_list])
     max_velocity = np.array([d.max_velocity for d in diagnostics_list])

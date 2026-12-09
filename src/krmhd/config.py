@@ -56,7 +56,6 @@ class PhysicsConfig(BaseModel):
         ),
     )
 
-    # Hyper-dissipation (Issue #28); the allowed orders match gandalf_step.
     hyper_r: int = Field(1, description="Hyper-resistivity order (1, 2, 4, or 8)")
     hyper_n: int = Field(1, description="Hyper-collision order (1, 2, 3, 4, or 6)")
 
@@ -147,13 +146,11 @@ class InitialConditionConfig(BaseModel):
         "zero"
     ] = Field("random_spectrum", description="Type of initial condition")
 
-    # random_spectrum
     amplitude: float = Field(1.0, ge=0, description="Initial amplitude")
     alpha: float = Field(1.667, description="Spectral index (k^-alpha, 5/3 for Kolmogorov)")
     k_min: float = Field(1.0, gt=0, description="Minimum wavenumber")
     k_max: float = Field(10.0, gt=0, description="Maximum wavenumber")
 
-    # alfven_wave, kinetic_alfven_wave
     k_wave: list[float] = Field(
         [0.0, 0.0, 1.0],
         description="Wave vector [kx, ky, kz]"

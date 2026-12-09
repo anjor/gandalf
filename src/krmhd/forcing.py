@@ -31,8 +31,6 @@ def _mode_to_wavenumber(n: int, L: float) -> float:
     return 2.0 * jnp.pi * n / L
 
 
-# Hermitian projection of the kx=0/Nyquist planes (Issue #156), shared from
-# spectral.py (Issue #165); the alias keeps the kernels and tests unchanged.
 _enforce_rfft_hermitian = enforce_hermitian
 
 
@@ -101,9 +99,8 @@ def _gaussian_white_noise_fourier_jit(
 
     forcing_mask = (k_mag >= k_min) & (k_mag <= k_max)
 
-    # dE/dt ∝ amplitude²/dt² (Issue #159). The cast rounds the scale to the noise
-    # precision, so a Python-float dt and a traced float64 dt (krmhd.runloop)
-    # give the same increment.
+    # The cast rounds the scale to the noise precision, so a Python-float dt and
+    # a traced float64 dt (krmhd.runloop) give the same increment.
     scale = (amplitude / jnp.sqrt(dt)).astype(real_part.dtype)
 
     noise = (real_part + 1j * imag_part) * scale
@@ -112,8 +109,6 @@ def _gaussian_white_noise_fourier_jit(
 
     forced_field = forced_field.at[0, 0, 0].set(0.0 + 0.0j)
 
-    # irfftn drops an anti-Hermitian part on the kx=0/Nyquist planes, but it
-    # would stay in the state and in diagnostics (Issue #156).
     forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
 
     return forced_field
@@ -182,7 +177,6 @@ def gandalf_forcing_fourier(
 
     key, subkey1, subkey2 = jax.random.split(key, 3)
 
-    # minval > 0 keeps log finite.
     random_amplitude = jax.random.uniform(subkey1, shape=(grid.Nz, grid.Ny, grid.Nx//2+1),
                                          minval=1e-10, maxval=1.0)
 
@@ -249,7 +243,6 @@ def _perp_lowkz_noise(
 
     k1 = 2.0 * jnp.pi / grid.Lz
     kz = grid.kz
-    # |n_z| as the nearest integer to |kz|/k1.
     nz_float = jnp.round(jnp.abs(kz) / k1)
     nz_int = nz_float.astype(jnp.int32)
     kz_allowed = nz_int <= max_nz
@@ -374,8 +367,6 @@ def _shell_noise(
 
     key, subkey1, subkey2 = jax.random.split(key, 3)
 
-    # float32 matches the float32 wavenumbers and complex64 z±; the sampling
-    # noise of a stochastic force dwarfs float32 rounding.
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1)
     real_part = jax.random.normal(subkey1, shape, dtype=jnp.float32)
     imag_part = jax.random.normal(subkey2, shape, dtype=jnp.float32)
@@ -496,7 +487,6 @@ def force_alfven_modes(
     max_nz and include_nz0 must be None with band="shell".
     Returns (new_state, new_key).
     """
-    # The noise generators validate n_min, n_max and dt.
     if amplitude <= 0:
         raise ValueError(f"amplitude must be positive, got {amplitude}")
 
@@ -686,7 +676,6 @@ def force_alfven_modes_specific(
 
     key, subkey1, subkey2 = jax.random.split(key, 3)
 
-    # minval > 0 keeps log finite.
     random_amp = jax.random.uniform(subkey1, shape=(n_modes,),
                                     minval=1e-10, maxval=1.0)
 
@@ -783,7 +772,6 @@ def force_hermite_moments(
     """
     from typing import Tuple as TupleType
 
-    # The noise generators validate n_min and n_max.
     if amplitude <= 0:
         raise ValueError(f"amplitude must be positive, got {amplitude}")
     if dt <= 0:
@@ -849,8 +837,8 @@ def force_hermite_moments_specific(
 ) -> Tuple[KRMHDState, Array]:
     """Force listed (nx, ny, nz) mode triplets of the Hermite moments in forced_moments with white noise amplitude/√dt and a random phase.
 
-    For single- or few-mode Hermite cascade tests of the Langevin equation
-    ∂g₀/∂t + ∂(g₁/√2)/∂z = χ(k,t) (Thesis Ch. 3, Eq 3.26-3.28, 3.37). Forcing one
+    For kinetic FDT validation (Thesis §3.2.1): single- or few-mode Hermite
+    cascade tests of the Langevin equation ∂g₀/∂t + ∂(g₁/√2)/∂z = χ(k,t) (Thesis Ch. 3, Eq 3.26-3.28, 3.37). Forcing one
     k_z ≠ 0 mode, e.g. [(0, 0, 1)], drives streaming to high m against
     collisions; the expected spectrum is E_m ~ m^(-1/2). dE/dt ∝ amplitude²/dt²
     (see module docstring). Returns (new_state, new_key).

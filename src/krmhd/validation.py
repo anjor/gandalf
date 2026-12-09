@@ -12,7 +12,7 @@ import warnings
 import jax.numpy as jnp
 
 
-OVERFLOW_SAFETY_THRESHOLD = 50.0  # η·dt and ν·dt
+OVERFLOW_SAFETY_THRESHOLD = 50.0
 WARNING_THRESHOLD_RATIO = 0.8
 INJECTION_DISSIPATION_RATIO_LIMIT = 10.0
 DEFAULT_CFL_LIMIT = 1.0
@@ -262,7 +262,6 @@ def suggest_parameters(
         n_force_min = 1
         n_force_max = 2
     elif simulation_type == "decaying":
-        # Lower dissipation for slower decay.
         eta = eta_base * 0.5
         nu = nu_base * 0.5
         force_amplitude = 0.0
@@ -313,7 +312,7 @@ def validate_parameters(
     all_errors.extend(result_overflow.errors)
     all_suggestions.extend(result_overflow.suggestions)
 
-    dx_min = min(1.0/Nx, 1.0/Ny, 1.0/Nz)  # unit box
+    dx_min = min(1.0/Nx, 1.0/Ny, 1.0/Nz)
     result_cfl = validate_cfl_condition(dt, dx_min, v_A)
     all_warnings.extend(result_cfl.warnings)
     all_errors.extend(result_cfl.errors)

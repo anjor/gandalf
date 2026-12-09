@@ -36,11 +36,8 @@ from krmhd.spectral import (
 )
 
 
-# |B| below which field-line following takes b̂ = ẑ.
 B_MAGNITUDE_MIN = 1e-8
 
-# Field-line step cap, as a multiple of Lz/dz. It must be multiplicative: where
-# b̂_z is small the arc length to cross the box is much longer than Lz.
 FIELD_LINE_SAFETY_FACTOR = 10
 
 
@@ -72,13 +69,11 @@ def energy_spectrum_1d(
 
     k_mag = jnp.sqrt(kx_3d**2 + ky_3d**2 + kz_3d**2)
 
-    # Perpendicular gradient energy: k⊥², not k², even though the bins are in |k|.
     k_perp_squared = kx_3d**2 + ky_3d**2
     phi = (z_plus + z_minus) / 2.0
     A_parallel = (z_plus - z_minus) / 2.0
     energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
 
-    # rfft weights: kx = 0 and the Nyquist plane once, other kx twice
     kx_zero = (kx_3d == 0.0)
     kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
     kx_middle = ~(kx_zero | kx_nyquist)
@@ -94,7 +89,6 @@ def energy_spectrum_1d(
     energy_flat = energy_density.flatten()
     E_k = segment_sum(energy_flat, k_indices, num_segments=n_bins)
 
-    # Divide by N⊥ = Nx·Ny (as physics.energy) and Δk, so Σ E·Δk = E_total.
     N_perp = Nx * Ny
     dk = jnp.maximum(k_bins[1] - k_bins[0], 1e-10)
     E_k = E_k / (N_perp * dk)
@@ -308,7 +302,6 @@ def energy_spectrum_parallel(
     
     E_parallel = jnp.sum(energy_density, axis=(1, 2))  # Sum over ky, kx
 
-    # Energy per kz mode, not a density: divide by N⊥ only, so Σ E = E_total.
     N_perp = Nx * Ny
     E_parallel = E_parallel / N_perp
 
@@ -377,14 +370,12 @@ def compute_turbulence_diagnostics(
     ky = state.grid.ky  # Shape: [Ny]
     kz = state.grid.kz  # Shape: [Nz]
 
-    # max_velocity is max |(z⁺ + z⁻)/2| = max |φ|, not |∇⊥φ|
     velocity_fourier = (state.z_plus + state.z_minus) / 2.0
     velocity_real = rfftn_inverse(velocity_fourier, Nz, Ny, Nx)
     max_velocity = jnp.max(jnp.abs(velocity_real))
 
     cfl_number = max_velocity * dt / min_dx
 
-    # max_nonlinear: max |{z⁻, ∇²z⁺}| + |{z⁺, ∇²z⁻}|, ∇² the full 3D Laplacian
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]  # [Nz, 1, 1]
@@ -393,7 +384,6 @@ def compute_turbulence_diagnostics(
     lap_z_plus = -(k_perp_sq + kz_3d**2) * state.z_plus
     lap_z_minus = -(k_perp_sq + kz_3d**2) * state.z_minus
 
-    # Brackets in real space: {f, g} = ∂ₓf ∂ᵧg - ∂ᵧf ∂ₓg
     z_plus_real = rfftn_inverse(state.z_plus, Nz, Ny, Nx)
     z_minus_real = rfftn_inverse(state.z_minus, Nz, Ny, Nx)
     lap_z_plus_real = rfftn_inverse(lap_z_plus, Nz, Ny, Nx)
@@ -415,7 +405,6 @@ def compute_turbulence_diagnostics(
 
     max_nonlinear = jnp.max(jnp.abs(pb1) + jnp.abs(pb2))
 
-    # energy_highk: gradient-energy fraction at k⊥ > k_threshold·k_max
     k_perp = jnp.sqrt(k_perp_sq)
 
     # k_max at 2/3 dealiasing boundary
@@ -425,7 +414,6 @@ def compute_turbulence_diagnostics(
     k_max_y = (2 * jnp.pi / Ly) * idx_max_y
     k_max = jnp.sqrt(k_max_x**2 + k_max_y**2)
 
-    # energy_total is reported from physics.energy
     from krmhd.physics import energy as compute_energy_components
 
     energy_dict = compute_energy_components(state)
@@ -452,12 +440,10 @@ def compute_turbulence_diagnostics(
 
     energy_highk_fraction = energy_highk_normalized / (energy_total_from_gradient + 1e-30)
 
-    # Critical balance τ_nl/τ_A over the inertial range
     k_nyquist = jnp.pi * Nx / Lx
     k_inertial_min = 0.1 * k_nyquist  # 10% of Nyquist (avoids large-scale forcing)
     k_inertial_max = 0.3 * k_nyquist  # 30% of Nyquist (avoids dissipation range)
 
-    # Drop kz ≈ 0 modes, whose τ_A is infinite
     k_parallel_min = jnp.maximum(0.5 * k_inertial_min, 0.01 * k_nyquist)
     inertial_mask = (
         (k_perp >= k_inertial_min) &
@@ -480,7 +466,6 @@ def compute_turbulence_diagnostics(
     valid_cb = cb_ratio_inertial_values[jnp.isfinite(cb_ratio_inertial_values)]
     cb_ratio_median = jnp.median(valid_cb) if valid_cb.size > 0 else 0.0
 
-    # Above 1e10 means a near-zero k∥ or v in a denominator
     cb_ratio_value = float(cb_ratio_median.item() if hasattr(cb_ratio_median, 'item') else cb_ratio_median)
     if cb_ratio_value > 1e10 or jnp.isnan(cb_ratio_value):
         import warnings
@@ -535,7 +520,6 @@ def spectral_pad_and_ifft(
 
     field_padded = jnp.zeros((Nz_pad, Ny_pad, Nx_pad_half), dtype=complex)
 
-    # Copy the four (±kz, ±ky) blocks; kx is non-negative and needs no wraparound.
     ky_pos = Ny // 2 + 1  # Number of positive ky frequencies
     ky_neg = Ny - ky_pos  # Number of negative ky frequencies
 
@@ -562,8 +546,6 @@ def spectral_pad_and_ifft(
         )
 
     # irfftn divides by N_pad, not N, so rescale by padding_factor³ = N_pad/N.
-    # Copied modes keep their Hermitian symmetry. The kx Nyquist plane becomes interior
-    # and counts twice, so it must be zero, as it is in a dealiased field.
     field_real_fine = jnp.fft.irfftn(field_padded, s=(Nz_pad, Ny_pad, Nx_pad))
     field_real_fine = field_real_fine * (padding_factor ** 3)
 
@@ -633,14 +615,12 @@ def compute_magnetic_field_components(
 
     Psi = (state.z_plus - state.z_minus) / 2.0
 
-    # B⊥ = ẑ × ∇Ψ: this sign matches ∇∥ = ∂z + {Ψ, ·} (Issue #159)
     Bx_fourier = -derivative_y(Psi, grid.ky)
     By_fourier = derivative_x(Psi, grid.kx)
 
     Bx_fine = spectral_pad_and_ifft(Bx_fourier, padding_factor)
     By_fine = spectral_pad_and_ifft(By_fourier, padding_factor)
 
-    # δB∥ is not evolved: Bz = B₀
     Bz_fine = jnp.ones_like(Bx_fine)  # B₀ = 1 in code units
 
     return {
@@ -671,7 +651,6 @@ def _follow_field_line_from_B(
     pos = jnp.array([x0, y0, -grid.Lz / 2])
     trajectory_list.append(pos.copy())
 
-    # Python loop: the number of steps is not known in advance (FIELD_LINE_SAFETY_FACTOR).
     n_steps_max = int(jnp.ceil(grid.Lz / dz)) * FIELD_LINE_SAFETY_FACTOR
 
     for step in range(n_steps_max):
@@ -685,7 +664,6 @@ def _follow_field_line_from_B(
         B = jnp.array([Bx, By, Bz])
         B_magnitude = jnp.linalg.norm(B)
 
-        # b̂ = ẑ at magnetic nulls
         b_hat = jnp.where(
             B_magnitude > B_MAGNITUDE_MIN,
             B / B_magnitude,
@@ -802,7 +780,6 @@ def plot_state(
     phi_slice_fourier = phi[z_slice, :, :]
     A_slice_fourier = A_parallel[z_slice, :, :]
 
-    # rfftn_inverse is 3D: add a unit z axis
     phi_slice_3d = phi_slice_fourier[jnp.newaxis, :, :]
     A_slice_3d = A_slice_fourier[jnp.newaxis, :, :]
 
@@ -1019,7 +996,6 @@ def plot_parallel_spectrum_comparison(
 
     kz, E_kz = energy_spectrum_parallel(state)  # This is actually E(kz)
 
-    # TODO: field-line k∥ spectrum; E(kz) stands in for it
     k_parallel = kz
     E_parallel = E_kz
 
@@ -1259,8 +1235,6 @@ def hermite_free_energy(
     """
     weights = free_energy_weights(state.M, state.Lambda, closure)
     E_m = hermite_moment_energy(state, account_for_rfft)
-    # Zero closure: tail weights are exactly 1 and w₀ a Python float, so this is
-    # bit-identical to w₀·E₀ + Σₘ≥₁ Eₘ (pre-#164). E_m[1:] is empty for M = 0.
     w0 = float(weights[0])
     w_tail = jnp.asarray(weights[1:], dtype=E_m.dtype)
     return float(w0 * E_m[0] + jnp.sum(w_tail * E_m[1:]))
