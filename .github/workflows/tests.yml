@@ -36,6 +36,15 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      # The persistent JAX compilation cache (tests/conftest.py), carried from
+      # the last run with the same lock file.
+      - name: Restore the JAX compilation cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gandalf-jax-tests
+          key: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.sha }}
+          restore-keys: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
+
       # --frozen fails the run if uv.lock is stale relative to pyproject.toml,
       # so dependency drift shows up here rather than in a later release build.
       - name: Run test suite
