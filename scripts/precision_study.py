@@ -221,8 +221,7 @@ def make_accounting(float32_state: bool, twin_every: int = TWIN_EVERY) -> Accoun
         """The float64 step of the float32 step's input: the state's own rounding."""
         exact = _gandalf_step_lawson_rk4_jit(
             _upcast(forced), dt.astype(jnp.float64), GRID.kx, GRID.ky, GRID.kz, GRID.dealias_mask,
-            ETA, 1.0, BETA, NU, LAMBDA, M, N, N, N, HYPER_R, HYPER_N,
-            streaming_eigenvalues=lam, streaming_P_T=P.T, streaming_P_inv_T=P_inv.T, closure="zero",
+            ETA, BETA, NU, M, N, N, N, HYPER_R, HYPER_N, eigenvalues=lam, P=P, P_inv=P_inv,
         )
         a = _upcast(after)
 

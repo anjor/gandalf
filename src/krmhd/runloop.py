@@ -43,6 +43,7 @@ from krmhd.timestepping import (
     HermiteClosure,
     KRMHDFields,
     Scheme,
+    _LawsonConstants,
     _scheme_constants,
     _scheme_step,
     _validate_step_args,
@@ -275,14 +276,14 @@ def _next_dt(after: KRMHDFields, dt: Array, steps: Array, grid: SpectralGrid3D, 
 
 
 def _one_step(
-    state: RunState, acc: Any, grid: SpectralGrid3D, consts: Tuple[Array, ...], plan: _Plan
+    state: RunState, acc: Any, grid: SpectralGrid3D, consts: Optional[_LawsonConstants], plan: _Plan
 ) -> Tuple[RunState, Any]:
     """One loop step: forcing, the scheme's step, the accounting hook, the dt update."""
     before, dt = state.fields, state.dt
     forced, increment, key = _force(before, dt, state.key, grid, plan.forcing, plan.step.mesh)
     p = plan.step
     after = _scheme_step(
-        p.scheme, forced, dt, grid, consts, p.eta, p.v_A, plan.beta_i, plan.nu, plan.Lambda,
+        p.scheme, forced, dt, grid, consts, p.eta, plan.beta_i, plan.nu, plan.Lambda,
         plan.M, p.hyper_r, p.hyper_n, p.eta_z, p.hyper_rz, p.closure, p.mesh,
     )
     if plan.update is not None:
@@ -297,7 +298,7 @@ def _advance_impl(
     acc: Any,
     n_steps: Array,
     grid: SpectralGrid3D,
-    consts: Tuple[Array, ...],
+    consts: Optional[_LawsonConstants],
     plan: _Plan,
 ) -> Tuple[RunState, Any]:
     return jax.lax.fori_loop(

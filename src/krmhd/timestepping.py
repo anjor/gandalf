@@ -52,6 +52,17 @@ HermiteClosure = Literal["zero", "symmetric"]
 MAX_DAMPING_RATE_THRESHOLD = 50.0
 DAMPING_RATE_WARNING_THRESHOLD = 20.0
 
+HYPER_ORDERS = {"hyper_r": (1, 2, 4, 8), "hyper_n": (1, 2, 3, 4, 6), "hyper_rz": (1, 2, 4, 8)}
+
+
+def check_hyper_order(name: str, order: int) -> int:
+    """order, or ValueError unless HYPER_ORDERS[name] allows it."""
+    allowed = HYPER_ORDERS[name]
+    if order not in allowed:
+        listed = ", ".join(map(str, allowed[:-1]))
+        raise ValueError(f"{name} must be {listed}, or {allowed[-1]} (got {order})")
+    return order
+
 
 class KRMHDFields(NamedTuple):
     """JAX pytree of the Fourier-space fields for the jitted hot path; convert to and from KRMHDState at the boundary.
@@ -164,9 +175,7 @@ def _krmhd_rhs_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
-    nu: float,
     Lambda: float,
     M: int,
     Nz: int,
@@ -217,9 +226,7 @@ def krmhd_rhs(
         grid.kz,
         grid.dealias_mask,
         eta,
-        v_A,
         state.beta_i,
-        state.nu,
         state.Lambda,
         state.M,
         grid.Nz,
@@ -304,8 +311,7 @@ def _slice_advection_rhs(
 @partial(
     jax.jit,
     static_argnames=[
-        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure", "hermite_chunk",
-        "mesh",
+        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "hermite_chunk", "mesh",
     ],
 )
 def _gandalf_step_lawson_rk4_jit(
@@ -316,10 +322,8 @@ def _gandalf_step_lawson_rk4_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -328,10 +332,10 @@ def _gandalf_step_lawson_rk4_jit(
     hyper_n: int = 1,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
-    streaming_eigenvalues: Array = None,
-    streaming_P_T: Array = None,
-    streaming_P_inv_T: Array = None,
-    closure: str = "zero",
+    *,
+    eigenvalues: Array,
+    P: Array,
+    P_inv: Array,
     hermite_chunk: int | None = None,
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
@@ -365,8 +369,7 @@ def _gandalf_step_lawson_rk4_jit(
 
     The eigensystem must be
     - real, so that each slice is the transform of a real field (the real FFTs
-      of _slice_advection_rhs). T has complex eigenvalues at some Λ < 1; a
-      complex eigensystem raises ValueError at trace time.
+      of _slice_advection_rhs).
     - well conditioned: the step loses about cond(P)·eps. cond(P) ≈ 1.4 at
       Λ = √5 for every M ≤ 768. For odd M it grows like (Λ - 1)^(-1/2) as Λ → 1
       (about 10 at Λ = 1.01, 100 at Λ = 1.0001). At Λ = 1 with odd M, T is
@@ -374,8 +377,6 @@ def _gandalf_step_lawson_rk4_jit(
       and compute_streaming_eigensystem raises for cond(P) > 1e3 (Issue #192).
       Use an IMEX scheme there, or Λ ≠ 1.
 
-    streaming_eigenvalues, streaming_P_T = P.T and streaming_P_inv_T = P⁻¹.T come
-    from compute_streaming_eigensystem.
     hermite_chunk (static): slices advanced together in place. None: one at a
     time when hermite.advance_in_place(g), all at once otherwise. Results agree
     to round-off.
@@ -390,22 +391,8 @@ def _gandalf_step_lawson_rk4_jit(
     )
     return _on_mesh(
         step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z,
-        streaming_eigenvalues, streaming_P_T, streaming_P_inv_T,
+        eigenvalues, P, P_inv,
     )
-
-
-def _real_eigenbasis(
-    scheme: str, eigenvalues: Array, P_T: Array, P_inv_T: Array
-) -> Tuple[Array, Array, Array]:
-    """(λ, P, P⁻¹) from a Lawson kernel's P.T, P⁻¹.T; ValueError at trace time unless real."""
-    P, P_inv = P_T.T, P_inv_T.T
-    if any(jnp.iscomplexobj(a) for a in (eigenvalues, P, P_inv)):
-        raise ValueError(
-            f"scheme={scheme!r} needs a real eigensystem of the streaming "
-            "matrix T, but it is complex (T has complex eigenvalues for "
-            "Lambda < 1). Use scheme='imex_rk222' or 'imex_ars343'."
-        )
-    return eigenvalues, P, P_inv
 
 
 def _collision_factors(M: int, nu: float, hyper_n: int, dt: float, dtype) -> Array:
@@ -540,6 +527,50 @@ def _elsasser_midpoint(
     return grads_half, z_plus_new, z_minus_new
 
 
+def _lawson_rk4_slices(
+    h: Array,
+    E_half: Array,
+    slice_speeds: Array,
+    dt: float | Array,
+    grads: Tuple[PhiPsiGradients, PhiPsiGradients, PhiPsiGradients],
+    kx: Array,
+    ky: Array,
+    dealias_mask: Array,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+) -> Array:
+    """One undamped Lawson-RK4 step of dt for the slices h [C, Nz, Ny, Nx//2+1].
+
+    E_half = exp(-i·√β_i·kz·λ_j·dt/2) [C, Nz, 1, 1] is the streaming factor over
+    half the step, slice_speeds = √β_i λ_j [C], and grads holds ∇Φ, ∇Ψ at the
+    start, middle and end of the step. RK4 in the interaction picture, with
+    E = E_half and N = _slice_advection_rhs:
+        k1 = N(h, start)
+        k2 = N(E·(h + dt/2·k1),     middle)
+        k3 = N(E·h + dt/2·k2,       middle)
+        k4 = N(E·(E·h + dt·k3),     end)
+        h(t + dt) = E²·h + dt/6·(E²·k1 + 2E·k2 + 2E·k3 + k4)
+    Stages 2 and 3 share the middle fields because the Hermite hierarchy is
+    passive: g samples Φ and Ψ but does not feed back on the Alfvénic sector.
+    """
+    grads_start, grads_mid, grads_end = grads
+
+    def advect(stage_grads: PhiPsiGradients, h_stage: Array) -> Array:
+        return _slice_advection_rhs(
+            stage_grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
+        )
+
+    k = advect(grads_start, h)
+    acc = E_half * E_half * (h + (dt / 6.0) * k)
+    k = advect(grads_mid, E_half * (h + (dt / 2.0) * k))
+    acc = acc + (dt / 3.0) * E_half * k
+    k = advect(grads_mid, E_half * h + (dt / 2.0) * k)
+    acc = acc + (dt / 3.0) * E_half * k
+    k = advect(grads_end, E_half * (E_half * h + dt * k))
+    return acc + (dt / 6.0) * k
+
+
 def _lawson_rk4_step(
     fields: KRMHDFields,
     dt: float,
@@ -551,9 +582,9 @@ def _lawson_rk4_step(
     beta_i: float,
     nu: float,
     eta_z: float,
-    streaming_eigenvalues: Array,
-    streaming_P_T: Array,
-    streaming_P_inv_T: Array,
+    lam: Array,
+    P: Array,
+    P_inv: Array,
     *,
     M: int,
     Nz: int,
@@ -589,45 +620,18 @@ def _lawson_rk4_step(
     if M == 0:
         g_new = fields.g * uniform_damping
     else:
-        lam, P, P_inv = _real_eigenbasis(
-            "lawson_rk4", streaming_eigenvalues, streaming_P_T, streaming_P_inv_T
-        )
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
         grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
 
         def rk4(h: Array, lam_c: Array) -> Array:
-            """One Lawson-RK4 step of the slices h [C, Nz, Ny, Nx//2+1] with
-            eigenvalues lam_c [C]; returns h^(n+1) with the uniform damping."""
-            slice_speeds = sqrt_beta * lam_c
-            # Streaming integrating factor over half a step, diagonal in the
-            # slices: exp(-i·√β_i·kz·λ_j·dt/2), shape [C, Nz, 1, 1].
             lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
             E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * dt / 2.0)
-
-            def advect(grads: Tuple[Array, ...], h_stage: Array) -> Array:
-                return _slice_advection_rhs(
-                    grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
-                )
-
-            # Lawson-form RK4 in the interaction picture, with E = E_half:
-            #   k1 = N(h, z^n)
-            #   k2 = N(E·(h + dt/2·k1),     z^(n+1/2))
-            #   k3 = N(E·h + dt/2·k2,       z^(n+1/2))
-            #   k4 = N(E·(E·h + dt·k3),     z^(n+1))
-            #   h^(n+1) = E²·h + dt/6·(E²·k1 + 2E·k2 + 2E·k3 + k4)
-            # Stages 2 and 3 share the Elsasser midpoint state because the
-            # Hermite hierarchy is passive: g samples Φ and Ψ but does not feed
-            # back on the Alfvénic sector.
-            k = advect(grads_n, h)
-            acc = E_half * E_half * (h + (dt / 6.0) * k)
-            k = advect(grads_half, E_half * (h + (dt / 2.0) * k))
-            acc = acc + (dt / 3.0) * E_half * k
-            k = advect(grads_half, E_half * h + (dt / 2.0) * k)
-            acc = acc + (dt / 3.0) * E_half * k
-            k = advect(grads_new, E_half * (E_half * h + dt * k))
-            acc = acc + (dt / 6.0) * k
+            acc = _lawson_rk4_slices(
+                h, E_half, sqrt_beta * lam_c, dt, (grads_n, grads_half, grads_new),
+                kx, ky, dealias_mask, Nz, Ny, Nx,
+            )
             return acc * uniform_damping[jnp.newaxis, :, :, :]
 
         if M >= 2:
@@ -692,6 +696,172 @@ def _lawson_rk4_step(
         z_minus=z_minus_undamped * damping,
         g=g_new,
         time=fields.time + dt,
+    )
+
+
+MAX_SUBSTEPS = 4096
+
+# Relative slack on the Courant rule, so that round-off in v_j does not add a
+# substep: a dt from compute_cfl_timestep(mode="courant") gives every slice one.
+COURANT_RTOL = 1e-5
+
+
+def _slice_courant_speeds(grads: PhiPsiGradients, slice_speeds: Array) -> Array:
+    """v_j = max over space of |∇⊥(Φ + c_j Ψ)| for each slice speed c_j.
+
+    One reduction per slice, in sequence, so no [S, Nz, Ny, Nx] temporary.
+    """
+    dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
+
+    def speed(c: Array) -> Array:
+        return jnp.sqrt(jnp.max((dphi_dx + c * dpsi_dx) ** 2 + (dphi_dy + c * dpsi_dy) ** 2))
+
+    return jax.lax.map(speed, slice_speeds)
+
+
+def _substep_counts(speeds: Array, dt: Array, substep_courant: Array) -> Array:
+    """n_j = ceil(dt·v_j / substep_courant), clipped to [1, MAX_SUBSTEPS] (int32).
+
+    The ratio is first reduced by COURANT_RTOL. A non-finite ratio (NaN
+    fields) takes one substep, so a blown-up run fails as fast as lawson_rk4
+    would.
+    """
+    ratio = dt * speeds / substep_courant * (1.0 - COURANT_RTOL)
+    n = jnp.ceil(jnp.where(jnp.isfinite(ratio), ratio, 1.0))
+    return jnp.clip(n, 1, MAX_SUBSTEPS).astype(jnp.int32)
+
+
+def _stage_gradients(
+    grads: Tuple[PhiPsiGradients, PhiPsiGradients, PhiPsiGradients], theta: Array
+) -> PhiPsiGradients:
+    """Gradients of Φ and Ψ at t + θH from the quadratic through θ = 0, 1/2, 1.
+
+    The Lagrange weights are exactly (1, 0, 0), (0, 1, 0) and (0, 0, 1) at
+    the nodes, so a single substep sees lawson_rk4's stage values.
+    """
+    w0 = 2.0 * (theta - 0.5) * (theta - 1.0)
+    w1 = 4.0 * theta * (1.0 - theta)
+    w2 = 2.0 * theta * (theta - 0.5)
+    return tuple(w0 * a + w1 * b + w2 * c for a, b, c in zip(*grads))
+
+
+@partial(
+    jax.jit,
+    static_argnames=[
+        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "hermite_chunk"
+    ],
+)
+def _gandalf_step_lawson_rk4_multirate_jit(
+    fields: KRMHDFields,
+    dt: float,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    eta: float,
+    beta_i: float,
+    nu: float,
+    M: int,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    hyper_r: int = 1,
+    hyper_n: int = 1,
+    eta_z: float = 0.0,
+    hyper_rz: int = 1,
+    *,
+    eigenvalues: Array,
+    P: Array,
+    P_inv: Array,
+    substep_courant: float = float("inf"),
+    hermite_chunk: int = 1,
+) -> KRMHDFields:
+    """Jitted scheme="lawson_rk4_multirate", described in krmhd.multirate's docstring.
+
+    Takes _gandalf_step_lawson_rk4_jit's arguments, plus:
+        substep_courant: C·min(Δx, Δy, Δz), a scalar or one value per slice in the
+            order of eigenvalues; slice j takes
+            n_j = ceil(dt·v_j / substep_courant_j) substeps (_substep_counts). The
+            default, inf, gives one substep per slice: the lawson_rk4 step.
+        hermite_chunk: Slices advanced together (static). The slices are sorted by
+            substep count and a chunk takes the substeps of its fastest slice, so a
+            chunk above one buys batching with extra substeps.
+
+    The step always runs in place, like lawson_rk4's in-place path: one g-sized
+    buffer holds g, then the slices, then g^(n+1). The eigensystem must be real
+    and well conditioned, as for lawson_rk4 (compute_streaming_eigensystem).
+    """
+    nl_plus, nl_minus, grads_n = elsasser_nonlinear(
+        fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
+    )
+    grads_half, z_plus_undamped, z_minus_undamped = _elsasser_midpoint(
+        fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
+    )
+
+    if M == 0:
+        g_new = fields.g
+    else:
+        lam = eigenvalues
+        sqrt_beta = jnp.sqrt(beta_i)
+        kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
+        real = jnp.real(fields.z_plus).dtype
+
+        grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
+        grads = (grads_n, grads_half, grads_new)
+        counts = _substep_counts(
+            _slice_courant_speeds(grads[0], sqrt_beta * lam), dt, substep_courant
+        )
+
+        order = jnp.argsort(counts)
+        lam, counts = lam[order], counts[order]
+        P, P_inv = P[:, order], P_inv[order, :]
+
+        if M >= 2:
+            # Hyper-collisions once per macro step, in the back-projection as in lawson_rk4
+            P = P * _collision_factors(M, nu, hyper_n, dt, P.dtype)[:, jnp.newaxis]
+
+        def substeps(h: Array, lam_c: Array, n: Array) -> Array:
+            n_real = n.astype(real)
+            step = dt / n_real
+            slice_speeds = sqrt_beta * lam_c
+            lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
+            E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * step / 2.0)
+
+            def substep(i: Array, h: Array) -> Array:
+                i_real = i.astype(real)
+                stage_grads = (
+                    _stage_gradients(grads, i_real / n_real),
+                    _stage_gradients(grads, (i_real + 0.5) / n_real),
+                    _stage_gradients(grads, (i_real + 1.0) / n_real),
+                )
+                return _lawson_rk4_slices(
+                    h, E_half, slice_speeds, step, stage_grads, kx, ky, dealias_mask, Nz, Ny, Nx
+                )
+
+            return jax.lax.fori_loop(0, n, substep, h)
+
+        chunk = min(hermite_chunk, M + 1)
+
+        def advance(g: Array, j0: Array | int, size: int) -> Array:
+            h = jax.lax.dynamic_slice_in_dim(g, j0, size)
+            n = jax.lax.dynamic_index_in_dim(counts, j0 + size - 1, keepdims=False)
+            h = substeps(h, jax.lax.dynamic_slice_in_dim(lam, j0, size), n)
+            return jax.lax.dynamic_update_slice_in_dim(g, h, j0, axis=0)
+
+        dtype = jnp.result_type(fields.g, P, fields.z_plus, fields.z_minus, kx, ky, kz)
+        g = _apply_moment_matrix_in_place(fields.g.astype(dtype), P_inv)
+        n_full, rem = divmod(M + 1, chunk)
+        g = jax.lax.fori_loop(0, n_full, lambda i, g: advance(g, i * chunk, chunk), g)
+        if rem:
+            g = advance(g, n_full * chunk, rem)
+        g_new = _apply_moment_matrix_in_place(g, P)
+
+    z_plus_new, z_minus_new, g_new = _post_step_dissipation(
+        z_plus_undamped, z_minus_undamped, g_new, dt, kx, ky, kz, dealias_mask, eta,
+        Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
+    )
+    return KRMHDFields(
+        z_plus=z_plus_new, z_minus=z_minus_new, g=g_new, time=fields.time + dt
     )
 
 
@@ -811,10 +981,8 @@ def _gandalf_step_imex222_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -823,6 +991,8 @@ def _gandalf_step_imex222_jit(
     hyper_n: int,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
+    *,
+    Lambda: float,
     closure: str = "zero",
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
@@ -1039,10 +1209,8 @@ def _gandalf_step_imex343_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -1051,6 +1219,8 @@ def _gandalf_step_imex343_jit(
     hyper_n: int,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
+    *,
+    Lambda: float,
     closure: str = "zero",
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
@@ -1263,14 +1433,8 @@ def _validate_step_args(
 
     Shared with the multi-step loop (krmhd.runloop), which checks once per run.
     """
-    for name, order, allowed in (
-        ("hyper_r", hyper_r, (1, 2, 4, 8)),
-        ("hyper_n", hyper_n, (1, 2, 3, 4, 6)),
-        ("hyper_rz", hyper_rz, (1, 2, 4, 8)),
-    ):
-        if order not in allowed:
-            listed = ", ".join(map(str, allowed[:-1]))
-            raise ValueError(f"{name} must be {listed}, or {allowed[-1]} (got {order})")
+    for name, order in (("hyper_r", hyper_r), ("hyper_n", hyper_n), ("hyper_rz", hyper_rz)):
+        check_hyper_order(name, order)
 
     if scheme not in SUPPORTED_SCHEMES:
         raise ValueError(
@@ -1303,12 +1467,10 @@ def _validate_step_args(
         rate = coefficient * dt
         if rate >= MAX_DAMPING_RATE_THRESHOLD:
             raise ValueError(
-                f"{what} overflow risk detected!\n"
-                f"  Parameter: {name}·dt = {coefficient}·{dt} = {rate:.2e}\n"
-                f"  Threshold: Must be < {MAX_DAMPING_RATE_THRESHOLD} to avoid exp() underflow\n"
-                f"  Solution: Reduce {name} to < {MAX_DAMPING_RATE_THRESHOLD / dt:.2e} or reduce dt\n"
-                f"  Note: With normalized dissipation, constraint is {name}·dt < "
-                f"{MAX_DAMPING_RATE_THRESHOLD} (independent of {independent_of}!)"
+                f"{what} rate too high: {name}·dt = {coefficient}·{dt} = {rate:.2e}. The "
+                f"guard is {name}·dt < {MAX_DAMPING_RATE_THRESHOLD}, the rate at the top mode, "
+                f"independent of {independent_of}. Reduce {name} below "
+                f"{MAX_DAMPING_RATE_THRESHOLD / dt:.2e} or reduce dt."
             )
         if rate >= DAMPING_RATE_WARNING_THRESHOLD:
             warnings.warn(
@@ -1327,18 +1489,25 @@ def _validate_step_args(
     validate_mesh(mesh, scheme, state.M, state.grid.Nz)
 
 
+class _LawsonConstants(NamedTuple):
+    eigenvalues: Array
+    P: Array
+    P_inv: Array
+    substep_courant: Array | None
+
+
 def _scheme_constants(
     state: KRMHDState, scheme: str, closure: str, substep_cfl: float | Tuple[float, ...] | Array
-) -> Tuple[Array, ...]:
-    """Per-run constants of the scheme's step kernel, for _scheme_step."""
+) -> _LawsonConstants | None:
     if scheme not in _LAWSON_SCHEMES:
-        return ()
+        return None
     _, eigenvalues, P, P_inv = compute_streaming_eigensystem(state.M, state.Lambda, closure)
-    if scheme == "lawson_rk4":
-        return eigenvalues, P.T, P_inv.T
-    grid = state.grid
-    spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
-    return eigenvalues, P.T, P_inv.T, jnp.asarray(substep_cfl, dtype=float) * spacing
+    substep_courant = None
+    if scheme == "lawson_rk4_multirate":
+        grid = state.grid
+        spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
+        substep_courant = jnp.asarray(substep_cfl, dtype=float) * spacing
+    return _LawsonConstants(eigenvalues, P, P_inv, substep_courant)
 
 
 def _scheme_step(
@@ -1346,9 +1515,8 @@ def _scheme_step(
     fields: KRMHDFields,
     dt: float | Array,
     grid: SpectralGrid3D,
-    consts: Tuple[Array, ...],
+    consts: _LawsonConstants | None,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
     Lambda: float,
@@ -1366,30 +1534,21 @@ def _scheme_step(
     consts: _scheme_constants(state, scheme, closure, substep_cfl).
     """
     args = (
-        fields, dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, eta, v_A, beta_i, nu, Lambda,
-        M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n,
+        fields, dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, eta, beta_i, nu,
+        M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n, eta_z, hyper_rz,
     )
     if scheme == "imex_rk222":
-        return _gandalf_step_imex222_jit(
-            *args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure, mesh=mesh
-        )
+        return _gandalf_step_imex222_jit(*args, Lambda=Lambda, closure=closure, mesh=mesh)
     if scheme == "imex_ars343":
-        return _gandalf_step_imex343_jit(
-            *args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure, mesh=mesh
-        )
-    eigensystem = dict(
-        streaming_eigenvalues=consts[0], streaming_P_T=consts[1], streaming_P_inv_T=consts[2]
-    )
+        return _gandalf_step_imex343_jit(*args, Lambda=Lambda, closure=closure, mesh=mesh)
+    eigensystem = dict(eigenvalues=consts.eigenvalues, P=consts.P, P_inv=consts.P_inv)
     if scheme == "lawson_rk4":
         return _gandalf_step_lawson_rk4_jit(
-            *args, eta_z=eta_z, hyper_rz=hyper_rz, **eigensystem, closure=closure,
-            hermite_chunk=hermite_chunk, mesh=mesh,
+            *args, **eigensystem, hermite_chunk=hermite_chunk, mesh=mesh
         )
-    from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
-
     return _gandalf_step_lawson_rk4_multirate_jit(
-        *args, eta_z=eta_z, hyper_rz=hyper_rz, **eigensystem, closure=closure,
-        substep_courant=consts[3], hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
+        *args, **eigensystem, substep_courant=consts.substep_courant,
+        hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
     )
 
 
@@ -1422,7 +1581,8 @@ def gandalf_step(
             3 to 17 times less damping than imex_rk222 (Issue #200).
         "lawson_rk4": _gandalf_step_lawson_rk4_jit. Integrating factor, midpoint
             RK2 for z±, Lawson-RK4 for g in the slice basis.
-        "lawson_rk4_multirate": krmhd.multirate (Issue #191). lawson_rk4 with
+        "lawson_rk4_multirate": _gandalf_step_lawson_rk4_multirate_jit, described
+            in krmhd.multirate (Issue #191). lawson_rk4 with
             ceil(dt·v_j / (substep_cfl·Δ)) Lawson-RK4 substeps for slice j, Φ and
             Ψ interpolated in time. With one substep per slice it is lawson_rk4.
             z± run at their own Courant limit with midpoint RK2, so it needs
@@ -1490,10 +1650,11 @@ def gandalf_step(
         ValueError: mesh with lawson_rk4_multirate, more than one axis, M = 0,
             or Nz not divisible by its size; an IMEX scheme on a mesh whose share
             of g would need the in-place path (hermite.advance_in_place).
-        ValueError: a Lawson scheme with a complex eigensystem of T, or with
-            cond(P) > 1e3 (compute_streaming_eigensystem).
+        ValueError: a Lawson scheme where T has complex eigenvalues (some
+            0 < Λ < 1) or cond(P) > 1e3 (compute_streaming_eigensystem).
         ValueError: lawson_rk4_multirate with substep_cfl not positive or not a
-            scalar or [M+1], or hermite_chunk < 1.
+            scalar or [M+1].
+        ValueError: hermite_chunk < 1.
     """
     nu_effective = nu if nu is not None else state.nu
 
@@ -1506,18 +1667,11 @@ def gandalf_step(
     if mesh is not None:
         fields = place_on_mesh(fields, mesh)
 
-    if scheme == "lawson_rk4_multirate" and hermite_chunk is not None and hermite_chunk < 1:
+    if hermite_chunk is not None and hermite_chunk < 1:
         raise ValueError(f"hermite_chunk must be >= 1 (got {hermite_chunk})")
     consts = _scheme_constants(state, scheme, closure, substep_cfl)
-    if any(jnp.iscomplexobj(a) for a in consts[:3]):
-        raise ValueError(
-            f"scheme={scheme!r} needs a real eigensystem of the streaming "
-            f"matrix T, but it is complex at Lambda = {state.Lambda} (T has "
-            f"complex eigenvalues for Lambda < 1). Use scheme='imex_rk222' "
-            f"or 'imex_ars343'."
-        )
     new_fields = _scheme_step(
-        scheme, fields, dt, state.grid, consts, eta, v_A, state.beta_i, nu_effective,
+        scheme, fields, dt, state.grid, consts, eta, state.beta_i, nu_effective,
         state.Lambda, state.M, hyper_r, hyper_n, eta_z, hyper_rz, closure, mesh, hermite_chunk,
     )
 
@@ -1866,8 +2020,8 @@ def _exact_slice_timestep(state: KRMHDState, closure: str) -> float | None:
     if lam_complex > 0.0:
         raise ValueError(
             "mode='exact' needs real eigenvalues of the streaming matrix T, "
-            f"but T has complex ones for Lambda = {state.Lambda} (Lambda < 1). "
-            "Use mode='courant'."
+            f"but T has complex ones at Lambda = {state.Lambda}, as it can only for "
+            "0 < Lambda < 1. Use mode='courant'."
         )
     grid = state.grid
     sqrt_beta = math.sqrt(state.beta_i)

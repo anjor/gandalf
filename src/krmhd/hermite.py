@@ -362,12 +362,12 @@ def _streaming_eigensystem(
         P_inv = P.T
     else:
         eigenvalues, P = np.linalg.eig(T)
-        if np.any(np.abs(np.imag(eigenvalues)) > 1e-6):
+        if np.iscomplexobj(eigenvalues):
             raise ValueError(
-                f"Streaming matrix has complex eigenvalues for Lambda={Lambda}. "
-                f"The integrating factor requires real eigenvalues for unitarity. "
-                f"RMHD ordering requires Lambda >= 1. Max |Im(eigenvalue)| = "
-                f"{np.max(np.abs(np.imag(eigenvalues))):.2e}"
+                f"The streaming matrix T has complex eigenvalues at Lambda={Lambda}, M={M} "
+                f"(max |Im| = {np.max(np.abs(np.imag(eigenvalues))):.2e}), as it can only for "
+                f"0 < Lambda < 1. The Lawson schemes ('lawson_rk4', 'lawson_rk4_multirate') "
+                f"step in a real eigenbasis of T. Use scheme='imex_rk222' or 'imex_ars343'."
             )
         cond = np.linalg.cond(P)
         if cond > _MAX_EIGENVECTOR_COND:

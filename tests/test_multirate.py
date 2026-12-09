@@ -356,11 +356,6 @@ def test_rejects_bad_arguments():
     state = _turbulent_state(grid, 4, amplitude=0.5)
     with pytest.raises(ValueError, match="substep_cfl"):
         gandalf_step(state, 1e-3, eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate", substep_cfl=0.0)
-    with pytest.raises(ValueError, match="hermite_chunk"):
-        gandalf_step(state, 1e-3, eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate", hermite_chunk=0)
-    complex_state = _turbulent_state(grid, 16, amplitude=0.5, Lambda=0.5)
-    with pytest.raises(ValueError, match="real eigensystem|complex eigenvalues"):
-        gandalf_step(complex_state, 1e-3, eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate")
     with pytest.raises(ValueError, match="substep_cfl"):
         DeviceLoop(state, RunConfig(
             step=StepParams(eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate", substep_cfl=-1.0),

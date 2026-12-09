@@ -232,7 +232,7 @@ class TestKzDampingValidation:
     def test_eta_z_overflow_raises(self):
         state = self._small_state()
         # eta_z * dt = 50 >= MAX_DAMPING_RATE_THRESHOLD
-        with pytest.raises(ValueError, match="overflow"):
+        with pytest.raises(ValueError, match="rate too high"):
             gandalf_step(state, 0.01, eta=0.0, v_A=1.0, nu=0.0, eta_z=5000.0)
 
     def test_eta_z_moderate_rate_warns(self):

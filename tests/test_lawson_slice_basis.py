@@ -203,16 +203,14 @@ def _eigensystem(M: int, Lambda: float, closure: str):
     return jnp.asarray(evals.real), jnp.asarray(P.real), jnp.asarray(np.linalg.inv(P).real)
 
 
-def _kernel_step(state, dt, eta, nu, hyper_r, hyper_n, eta_z, hyper_rz, closure, eigensystem,
+def _kernel_step(state, dt, eta, nu, hyper_r, hyper_n, eta_z, hyper_rz, closure,
                  hermite_chunk=None):
     grid = state.grid
-    evals, P, P_inv = eigensystem
+    evals, P, P_inv = _eigensystem(state.M, state.Lambda, closure)
     fields = _gandalf_step_lawson_rk4_jit(
         _fields_from_state(state), dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask,
-        eta, 1.0, state.beta_i, nu, state.Lambda, state.M, grid.Nz, grid.Ny, grid.Nx,
-        hyper_r, hyper_n, eta_z=eta_z, hyper_rz=hyper_rz,
-        streaming_eigenvalues=evals, streaming_P_T=P.T, streaming_P_inv_T=P_inv.T,
-        closure=closure, hermite_chunk=hermite_chunk,
+        eta, state.beta_i, nu, state.M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n, eta_z,
+        hyper_rz, eigenvalues=evals, P=P, P_inv=P_inv, hermite_chunk=hermite_chunk,
     )
     return _state_from_fields(fields, state)
 
@@ -254,7 +252,7 @@ def test_reference_advection_matches_gandalf_rhs(M, Lambda, closure):
                                  compute_streaming_matrix(M, Lambda, closure), state.beta_i, grid)
         rhs = _krmhd_rhs_jit(
             _fields_from_state(state), grid.kx, grid.ky, jnp.zeros_like(grid.kz), grid.dealias_mask,
-            0.0, 1.0, state.beta_i, 0.0, Lambda, M, grid.Nz, grid.Ny, grid.Nx, closure=closure,
+            0.0, state.beta_i, Lambda, M, grid.Nz, grid.Ny, grid.Nx, closure=closure,
         ).g
         assert _rel_diff(ref, jnp.moveaxis(rhs, 0, -1)) < 1e-13
 
@@ -266,7 +264,7 @@ def test_slice_step_matches_hermite_basis_reference_float64(M, Lambda, closure, 
         grid = SpectralGrid3D.create(Nx=12, Ny=10, Nz=8)
         state = _random_state(grid, M, Lambda, nu, seed=M)
         kw = dict(STEP, nu=nu, hyper_n=hyper_n, eta_z=eta_z, closure=closure)
-        new = _kernel_step(state, eigensystem=_eigensystem(M, Lambda, closure), **kw)
+        new = _kernel_step(state, **kw)
         ref = _reference_lawson_rk4(state, **kw)
         assert new.g.dtype == jnp.complex128
         assert _rel_diff(new.z_plus, ref.z_plus) < 1e-13
@@ -298,7 +296,7 @@ def test_slice_step_projects_out_of_band_input():
         outside = ~grid.dealias_mask[..., None]
         assert float(jnp.max(jnp.abs(state.g * outside))) > 0.0
         kw = dict(STEP, nu=1.0, hyper_n=6, eta_z=0.0, closure=closure)
-        new = _kernel_step(state, eigensystem=_eigensystem(M, Lambda, closure), **kw)
+        new = _kernel_step(state, **kw)
         ref = _reference_lawson_rk4(state, **kw)
         assert float(jnp.max(jnp.abs(new.g * outside))) == 0.0
         assert _rel_diff(new.g, ref.g) < 1e-12
@@ -318,8 +316,7 @@ def test_slice_step_does_not_depend_on_hermite_chunk(M, Lambda, closure, nu, hyp
         grid = SpectralGrid3D.create(Nx=12, Ny=10, Nz=8)
         state = _random_state(grid, M, Lambda, nu, seed=30 + M)
         kw = dict(STEP, nu=nu, hyper_n=hyper_n, eta_z=eta_z, closure=closure)
-        new = _kernel_step(state, eigensystem=_eigensystem(M, Lambda, closure),
-                           hermite_chunk=hermite_chunk, **kw)
+        new = _kernel_step(state, hermite_chunk=hermite_chunk, **kw)
         ref = _reference_lawson_rk4(state, **kw)
         assert _rel_diff(new.z_plus, ref.z_plus) < 1e-13
         assert _rel_diff(new.g, ref.g) < 1e-12, f"g differs by {_rel_diff(new.g, ref.g):.2e}"
@@ -355,27 +352,31 @@ def test_slice_step_conserves_free_energy_without_dissipation():
         def W(g):
             return float(jnp.sum(p * jnp.sum(w * jnp.abs(g) ** 2, axis=(0, 1, 2))))
 
-        eig = _eigensystem(M, Lambda, closure)
         errs = []
         for dt in (8e-3, 4e-3):
-            new = _kernel_step(state, dt, 0.0, 0.0, 1, 1, 0.0, 1, closure, eig)
+            new = _kernel_step(state, dt, 0.0, 0.0, 1, 1, 0.0, 1, closure)
             errs.append(abs(W(new.g) - W(state.g)) / W(state.g))
         assert errs[0] < 1e-6, errs
         assert 48.0 < errs[0] / errs[1] < 80.0, errs
 
 
-def test_complex_eigensystem_raises():
-    """The slice step uses real FFTs, so a complex eigenbasis must be rejected."""
-    grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
-    M, Lambda = 4, math.sqrt(5.0)
-    state = _random_state(grid, M, Lambda, 1.0, seed=8)
-    evals, P, P_inv = _eigensystem(M, Lambda, "zero")
-    with pytest.raises(ValueError, match="real eigensystem"):
-        _kernel_step(state, 1e-3, 1.0, 1.0, 2, 6, 0.0, 1, "zero",
-                     (evals, P.astype(jnp.complex64), P_inv.astype(jnp.complex64)))
-
-
 LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
+
+
+@pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
+@pytest.mark.parametrize("hermite_chunk", [0, -1])
+def test_lawson_refuses_hermite_chunk_below_one(scheme, hermite_chunk):
+    state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 4, math.sqrt(5.0), 0.0)
+    with pytest.raises(ValueError, match="hermite_chunk must be >= 1"):
+        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme, hermite_chunk=hermite_chunk)
+
+
+@pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
+def test_lawson_refuses_complex_eigenvalues(scheme):
+    state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 16, 0.5, 0.0, seed=8)
+    message = r"complex eigenvalues at Lambda=0\.5.* only for 0 < Lambda < 1"
+    with pytest.raises(ValueError, match=message):
+        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme)
 
 
 @pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
@@ -444,10 +445,8 @@ def test_traced_graph_does_not_grow_with_M():
         def step(fields, M=M, evals=evals, P=P, P_inv=P_inv):
             return _gandalf_step_lawson_rk4_jit(
                 fields, 1e-3, grid.kx, grid.ky, grid.kz, grid.dealias_mask,
-                1.0, 1.0, state.beta_i, 1.0, state.Lambda, M, grid.Nz, grid.Ny, grid.Nx,
-                2, 6, eta_z=0.0, hyper_rz=1, streaming_eigenvalues=evals,
-                streaming_P_T=P.T, streaming_P_inv_T=P_inv.T, closure="zero",
-                hermite_chunk=8,
+                1.0, state.beta_i, 1.0, M, grid.Nz, grid.Ny, grid.Nx, 2, 6,
+                eigenvalues=evals, P=P, P_inv=P_inv, hermite_chunk=8,
             )
 
         jaxpr = jax.make_jaxpr(step)(_fields_from_state(state))
@@ -476,10 +475,8 @@ def test_step_memory_does_not_scale_with_M():
     )
     compiled = _gandalf_step_lawson_rk4_jit.lower(
         fields, 1e-3, S((Nx // 2 + 1,), real), S((Ny,), real), S((Nz,), real),
-        S((Nz, Ny, Nx // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, 1.0, math.sqrt(5.0),
-        M, Nz, Ny, Nx, 2, 6, eta_z=0.0, hyper_rz=1,
-        streaming_eigenvalues=S((M + 1,), real), streaming_P_T=S((M + 1, M + 1), real),
-        streaming_P_inv_T=S((M + 1, M + 1), real), closure="zero",
+        S((Nz, Ny, Nx // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, M, Nz, Ny, Nx, 2, 6,
+        eigenvalues=S((M + 1,), real), P=S((M + 1, M + 1), real), P_inv=S((M + 1, M + 1), real),
     ).compile()
     stats = compiled.memory_analysis()
     peak = (stats.argument_size_in_bytes + stats.output_size_in_bytes
