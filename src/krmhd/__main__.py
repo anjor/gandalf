@@ -21,18 +21,7 @@ from .validation import (
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    """Validate parameters from a config file.
-
-    Parameters
-    ----------
-    args : argparse.Namespace
-        Command line arguments
-
-    Returns
-    -------
-    int
-        Exit code (0 = success, 1 = failure)
-    """
+    """`validate <config.yaml>`: exit 0 if valid, 1 on errors or a missing file."""
     config_path = Path(args.config)
 
     if not config_path.exists():
@@ -42,14 +31,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
     print(f"Validating {config_path}...")
     print("=" * 70)
 
-    # Load config
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
-    # Validate
     result = validate_config_dict(config)
 
-    # Print report
     result.print_report()
 
     print("=" * 70)
@@ -63,18 +49,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_suggest(args: argparse.Namespace) -> int:
-    """Suggest parameters for a given resolution.
-
-    Parameters
-    ----------
-    args : argparse.Namespace
-        Command line arguments
-
-    Returns
-    -------
-    int
-        Exit code (0 = success)
-    """
+    """`suggest --resolution Nx Ny Nz`: print and validate suggested parameters; exit 0."""
     Nx, Ny, Nz = args.resolution
     sim_type = args.type
     cfl = args.cfl
@@ -98,7 +73,6 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         print(f"  n_force_max:     {params['n_force_max']}")
     print(f"  cfl_safety:      {params['cfl_safety']:.2f}")
 
-    # Validate suggested parameters
     print("\n" + "=" * 70)
     print("Validating suggested parameters...")
     print("=" * 70)
@@ -122,18 +96,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Quick parameter check from command line.
-
-    Parameters
-    ----------
-    args : argparse.Namespace
-        Command line arguments
-
-    Returns
-    -------
-    int
-        Exit code (0 = success, 1 = failure)
-    """
+    """`check --dt ... --Nz ...`: validate parameters given on the command line; exit 0 or 1."""
     print("Checking parameters...")
     print("=" * 70)
 
@@ -163,13 +126,6 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    """Main CLI entry point.
-
-    Returns
-    -------
-    int
-        Exit code (0 = success, 1 = failure)
-    """
     parser = argparse.ArgumentParser(
         description="KRMHD parameter validation and suggestion tools",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -205,7 +161,6 @@ For more information, see:
 
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
 
-    # Validate command
     parser_validate = subparsers.add_parser(
         "validate",
         help="Validate parameters from a config file"
@@ -215,7 +170,6 @@ For more information, see:
         help="Path to YAML config file"
     )
 
-    # Suggest command
     parser_suggest = subparsers.add_parser(
         "suggest",
         help="Suggest parameters for a given resolution"
@@ -241,7 +195,6 @@ For more information, see:
         help="Target CFL safety factor (default: 0.3)"
     )
 
-    # Check command
     parser_check = subparsers.add_parser(
         "check",
         help="Quick parameter validation from command line"

@@ -1,30 +1,12 @@
-"""
-KRMHD: Kinetic Reduced Magnetohydrodynamics Spectral Solver
+"""KRMHD: a JAX Fourier-spectral solver for kinetic reduced MHD turbulence.
 
-A spectral code for simulating turbulence in weakly collisional magnetized plasmas
-with kinetic effects such as Landau damping and finite Larmor radius corrections.
-
-The KRMHD model describes the evolution of:
-- Active (Alfvénic) fields: stream function φ and parallel vector potential A∥
-- Kinetic sector: Hermite moments g_m of the ion compressive distribution G±
-
-The compressive/slow-mode observables (δn_e, δB∥) are derived diagnostics of
-the Λ± Hermite hierarchies (thesis; dne_dbpar.cu in the original GANDALF),
-not independently evolved fields.
-
-Key features:
-- Fourier spectral methods with 2/3 dealiasing
-- JAX-based implementation with Metal GPU acceleration
-- Functional programming style for clarity and composability
-- Full type annotations for correctness
-
-Physical processes:
-- Poisson bracket nonlinearities: {f,g} = ẑ·(∇⊥f × ∇⊥g)
-- Parallel ion kinetic effects on slow modes (Landau damping, phase mixing)
-- Spectral energy cascade from injection to dissipation scales
-- Field line following for curved magnetic field geometry
-
-This is a modern Python rewrite of the legacy GANDALF Fortran+CUDA code.
+A Python rewrite of the Fortran+CUDA GANDALF code. The Alfvénic sector (φ, A∥,
+evolved as Elsasser fields z±) drives the cascade through the Poisson bracket
+{f,g} = ẑ·(∇⊥f × ∇⊥g). The kinetic sector, Hermite moments g_m of the ion
+compressive distribution G±, is advected passively and carries Landau damping
+and phase mixing. The slow-mode observables (δn_e, δB∥) are derived from the
+Λ± Hermite hierarchies (thesis; dne_dbpar.cu in the original GANDALF), not
+evolved as fields.
 """
 
 __version__ = "0.9.2"
@@ -123,7 +105,6 @@ from krmhd.validation import (
 
 __all__ = [
     "__version__",
-    # Spectral infrastructure
     "SpectralGrid3D",
     "derivative_x",
     "derivative_y",
@@ -132,11 +113,9 @@ __all__ = [
     "dealias",
     "enforce_hermitian",
     "anti_hermitian_fraction",
-    # Hermite basis for kinetic physics
     "hermite_polynomial",
     "hermite_normalization",
     "hermite_basis_function",
-    # Physics and state
     "KRMHDState",
     "poisson_bracket_3d",
     "physical_to_elsasser",
@@ -148,12 +127,10 @@ __all__ = [
     "initialize_orszag_tang",
     "enforce_hermitian_state",
     "energy",
-    # Time integration
     "krmhd_rhs",
     "gandalf_step",
     "compute_cfl_timestep",
     "slice_advection_radius",
-    # Diagnostics
     "energy_spectrum_1d",
     "energy_spectrum_perpendicular",
     "energy_spectrum_parallel",
@@ -161,14 +138,12 @@ __all__ = [
     "plot_state",
     "plot_energy_history",
     "plot_energy_spectrum",
-    # Forcing
     "gaussian_white_noise_fourier",
     "force_alfven_modes",
     "force_alfven_modes_balanced",
     "force_hermite_moments",
     "force_hermite_moments_specific",
     "compute_energy_injection_rate",
-    # Configuration
     "GridConfig",
     "PhysicsConfig",
     "InitialConditionConfig",
@@ -179,12 +154,10 @@ __all__ = [
     "decaying_turbulence_config",
     "driven_turbulence_config",
     "orszag_tang_config",
-    # I/O
     "save_checkpoint",
     "load_checkpoint",
     "save_timeseries",
     "load_timeseries",
-    # Validation
     "ValidationResult",
     "validate_overflow_safety",
     "validate_cfl_condition",
