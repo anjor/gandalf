@@ -157,7 +157,7 @@ Compiled peak per device from `memory_analysis()` (argument + output + temporari
 | `imex_ars343` | 128³, M = 63 | 10578 (10.2) | 10562 (10.2) | 6597 (12.7) | 3477 (13.4) |
 
 - Against one device all at once, two devices cut the peak per device by 1.5 to 1.7 times and four by 2.6 to 3.1 times. The regrouping adds 1.5 to 4.4 shares: the padded, haloed send buffer, the regrouped moments, and N on both layouts.
-- `imex_ars343` on four devices peaks at 13.4 to 14.7 shares, at or above the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS`. Near the in-place threshold it can run out of memory before the rule asks for the in-place path.
+- `imex_ars343` on four devices peaks at 13.4 to 14.7 shares, above the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS` that the one-device rule assumes. The mesh guard therefore sizes its test by each scheme's own peak, rounded up: 15 shares for `imex_ars343` and 11 for `imex_rk222` (`timestepping._IMEX_MESH_G_BUFFERS`).
 
 ### CPU validation and speed
 
@@ -180,7 +180,7 @@ The four devices run 360 FFTs in all, 1.6 times one device's 222. The replicated
 What a GPU run must still confirm:
 
 - The all-to-all cost on NVLink. Per step, `imex_rk222` sends 4(D−1)/D·(1 + 1/n) of a share, 2(1 + 1/n) times `lawson_rk4`'s exchange (2.2 times at n = 9), and `imex_ars343` sends twice that again. At 256³, M = 64 on four B200s, `lawson_rk4`'s pair took 7.7 ms of a 98 ms step (above).
-- The peak memory per GPU against the table above, and whether 14 shares leaves `imex_ars343` enough room.
+- The peak memory per GPU against the table above, and whether the guard's 15 and 11 shares hold on a GPU.
 - The speed-up. The IMEX step replicates a larger part of its work than `lawson_rk4` (11% against 8% of the FFTs at M = 32) and exchanges more, so it should scale below the B200 tables above (inferred).
 
 ## Running on several GPUs on Modal
