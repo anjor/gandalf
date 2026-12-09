@@ -5,8 +5,7 @@ Tests cover:
 1. Hermite polynomial recurrence relations
 2. Orthogonality with Maxwellian weight: ∫ H_m·H_n·F_0 dv = δ_{mn}·2^m·m!
 3. Normalization constants
-4. Round-trip consistency: distribution → moments → distribution
-5. Edge cases and numerical stability
+4. Edge cases and numerical stability
 
 All tests use high-resolution velocity grids for accurate integration.
 """
@@ -18,12 +17,8 @@ import jax.scipy as jsp
 
 from krmhd.hermite import (
     hermite_polynomial,
-    hermite_polynomials_all,
     hermite_normalization,
     hermite_basis_function,
-    distribution_to_moments,
-    moments_to_distribution,
-    check_orthogonality,
 )
 
 
@@ -174,78 +169,6 @@ def test_hermite_normalization_scaling():
 
 
 # ============================================================================
-# Test: Orthogonality with Maxwellian Weight
-# ============================================================================
-
-
-def test_orthogonality_diagonal(velocity_grid_fine):
-    """Test ∫ ψ_m² dv = 1 for orthonormal Hermite functions."""
-    v = velocity_grid_fine
-    v_th = 1.0
-
-    for m in range(8):
-        result = check_orthogonality(m, m, v, v_th, rtol=1e-3)
-
-        assert result['is_orthogonal'], (
-            f"Orthonormality failed for m=n={m}:\n"
-            f"  Computed: {result['integral']}\n"
-            f"  Expected: {result['expected']}\n"
-            f"  Relative error: {result['relative_error']}"
-        )
-
-
-def test_orthogonality_off_diagonal(velocity_grid_fine):
-    """Test ∫ ψ_m · ψ_n dv = 0 for m ≠ n."""
-    v = velocity_grid_fine
-    v_th = 1.0
-
-    # Test several pairs
-    pairs = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 4), (3, 5)]
-
-    for m, n in pairs:
-        # For off-diagonal, we use absolute tolerance since expected is 0
-        result = check_orthogonality(m, n, v, v_th, rtol=1e-6)
-
-        # Check absolute error is small
-        abs_error = abs(result['integral'])
-        assert abs_error < 1e-5, (
-            f"Orthogonality failed for m={m}, n={n}:\n"
-            f"  Computed: {result['integral']}\n"
-            f"  Expected: 0\n"
-            f"  Absolute error: {abs_error}"
-        )
-
-
-def test_orthogonality_matrix(velocity_grid_standard):
-    """Compute full orthonormality matrix for M=0..6."""
-    v = velocity_grid_standard
-    v_th = 1.0
-    M_max = 6
-
-    ortho_matrix = jnp.zeros((M_max + 1, M_max + 1))
-
-    for m in range(M_max + 1):
-        for n in range(M_max + 1):
-            result = check_orthogonality(m, n, v, v_th)
-            ortho_matrix = ortho_matrix.at[m, n].set(result['integral'])
-
-    # Diagonal should be 1 (orthonormal)
-    for m in range(M_max + 1):
-        expected_diag = 1.0
-        assert jnp.isclose(
-            ortho_matrix[m, m], expected_diag, rtol=1e-3
-        ), f"Diagonal element ({m},{m}) = {ortho_matrix[m, m]}, expected 1.0"
-
-    # Off-diagonal should be near zero
-    for m in range(M_max + 1):
-        for n in range(M_max + 1):
-            if m != n:
-                assert jnp.isclose(
-                    ortho_matrix[m, n], 0.0, atol=1e-4
-                ), f"Off-diagonal element ({m},{n}) = {ortho_matrix[m,n]} not zero"
-
-
-# ============================================================================
 # Test: Basis Functions with Maxwellian Weight
 # ============================================================================
 
@@ -307,239 +230,6 @@ def test_hermite_basis_orthonormality(velocity_grid_fine):
 
 
 # ============================================================================
-# Test: Distribution ↔ Moments Transformations
-# ============================================================================
-
-
-def test_maxwellian_moments(velocity_grid_fine):
-    """Pure Maxwellian should have g_0 = π^(1/4)/√(2π), others = 0."""
-    v = velocity_grid_fine
-    v_th = 1.0
-    M = 10
-
-    # Normalized Maxwellian distribution
-    g_v = jnp.exp(-0.5 * v**2) / jnp.sqrt(2.0 * jnp.pi)
-
-    moments = distribution_to_moments(g_v, v, M, v_th)
-
-    # g_0 should be π^(1/4) / √(2π) ≈ 0.531
-    expected_g0 = jnp.sqrt(jnp.sqrt(jnp.pi)) / jnp.sqrt(2.0 * jnp.pi)
-    assert jnp.isclose(moments[0], expected_g0, rtol=1e-3), (
-        f"g_0 = {moments[0]}, expected {expected_g0}"
-    )
-
-    # All higher moments should be ~0
-    for m in range(1, M + 1):
-        assert jnp.isclose(
-            moments[m], 0.0, atol=1e-5
-        ), f"g_{m} = {moments[m]}, expected 0"
-
-
-def test_shifted_maxwellian_moments(velocity_grid_fine):
-    """Shifted Maxwellian should have non-zero g_1."""
-    v = velocity_grid_fine
-    v_th = 1.0
-    v_drift = 0.5
-    M = 10
-
-    # Shifted Maxwellian: exp(-(v - v_drift)²/2) / √(2π)
-    g_v = jnp.exp(-0.5 * (v - v_drift) ** 2) / jnp.sqrt(2.0 * jnp.pi)
-
-    moments = distribution_to_moments(g_v, v, M, v_th)
-
-    # g_0 should be positive (but not same as centered Maxwellian)
-    assert moments[0] > 0.1, f"g_0 = {moments[0]} should be positive"
-
-    # g_1 should be non-zero (proportional to drift)
-    # For small drift, g_1 should have same sign as drift
-    if v_drift > 0:
-        assert moments[1] > 0.05, f"g_1 = {moments[1]} should be positive for positive drift"
-    else:
-        assert moments[1] < -0.05, f"g_1 = {moments[1]} should be negative for negative drift"
-
-    # Total "energy" in moments should be reasonable
-    moment_norm = jnp.sqrt(jnp.sum(moments**2))
-    assert 0.3 < moment_norm < 1.0, f"Moment norm = {moment_norm} out of expected range"
-
-
-def test_round_trip_consistency(velocity_grid_fine):
-    """Test distribution → moments → distribution recovers original."""
-    v = velocity_grid_fine
-    v_th = 1.0
-    M = 20
-
-    # Test with several distributions
-    test_distributions = [
-        # Pure Maxwellian
-        jnp.exp(-0.5 * v**2) / jnp.sqrt(2.0 * jnp.pi),
-        # Shifted Maxwellian
-        jnp.exp(-0.5 * (v - 0.5) ** 2) / jnp.sqrt(2.0 * jnp.pi),
-        # Broader distribution
-        jnp.exp(-0.125 * v**2) / jnp.sqrt(2.0 * jnp.pi * 4.0),
-    ]
-
-    for i, g_v_original in enumerate(test_distributions):
-        # Forward: distribution → moments
-        moments = distribution_to_moments(g_v_original, v, M, v_th)
-
-        # Backward: moments → distribution
-        g_v_reconstructed = moments_to_distribution(moments, v, v_th, M)
-
-        # Compare
-        max_error = jnp.max(jnp.abs(g_v_original - g_v_reconstructed))
-        rel_error = max_error / jnp.max(jnp.abs(g_v_original))
-
-        assert rel_error < 0.01, (
-            f"Round-trip test {i} failed:\n"
-            f"  Max absolute error: {max_error}\n"
-            f"  Relative error: {rel_error}"
-        )
-
-
-def test_round_trip_convergence_with_M(velocity_grid_standard):
-    """Verify reconstruction improves with increasing M."""
-    v = velocity_grid_standard
-    v_th = 1.0
-
-    # Slightly perturbed Maxwellian
-    g_v_original = jnp.exp(-0.5 * v**2) * (1.0 + 0.1 * jnp.sin(v))
-    g_v_original /= jnp.trapezoid(g_v_original, v)  # Normalize
-
-    # g(v) = even * (1 + odd), so moments of alternating parity contribute in
-    # pairs and the error is a staircase that only drops on every *second* M
-    # (measured: M=3 and M=4 give the same error to 7 digits).  Step M by 2 in
-    # the resolvable range so that every compared step is a real improvement.
-    errors = []
-    M_values = [2, 4, 6, 8, 10, 15, 20, 25]
-
-    for M in M_values:
-        moments = distribution_to_moments(g_v_original, v, M, v_th)
-        g_v_reconstructed = moments_to_distribution(moments, v, v_th, M)
-
-        error = jnp.sqrt(jnp.trapezoid((g_v_original - g_v_reconstructed) ** 2, v))
-        errors.append(float(error))
-
-    # Round-off floor of the round trip.  Each moment is a 1000-point trapezoid
-    # quadrature (~log2(1000) = 10 eps of accumulated relative error) and the
-    # reconstruction sums M+1 basis functions (~sqrt(M) eps), so the round-trip
-    # error cannot fall below a few tens of eps relative to ||g||.  Measured
-    # plateau is 5.1 * eps * ||g|| = 3.2e-7, so 30 eps is a safe upper bound
-    # with ~6x headroom.  Beyond that point the error is pure round-off noise
-    # and its ordering in M is decided by the FFT/BLAS kernels of the specific
-    # jaxlib build -- which is exactly why the old strict-monotonicity check
-    # passed on macOS and on Linux/py3.10 but failed on Linux/py3.12.
-    eps = float(jnp.finfo(v.dtype).eps)
-    g_norm = float(jnp.sqrt(jnp.trapezoid(g_v_original**2, v)))
-    noise_floor = 30.0 * eps * g_norm
-
-    # Truncation error must fall monotonically while it still dominates
-    # round-off.  Every such step here is a factor >= 8 drop, far above noise.
-    for i in range(len(errors) - 1):
-        if errors[i] <= noise_floor:
-            break  # saturated: further differences are round-off, not physics
-        assert errors[i + 1] < errors[i], (
-            f"Error did not improve above the round-off floor "
-            f"({noise_floor:.3e}): M={M_values[i]} error={errors[i]:.6e}, "
-            f"M={M_values[i + 1]} error={errors[i + 1]:.6e}"
-        )
-
-    # Overall convergence must be dramatic, not marginal.
-    assert errors[-1] < errors[0] * 0.5, (
-        f"Error not decreasing sufficiently: "
-        f"M={M_values[0]} error={errors[0]:.6e}, "
-        f"M={M_values[-1]} error={errors[-1]:.6e}"
-    )
-
-    # ...and the converged tail must actually sit at the float32 floor rather
-    # than plateauing at some larger value (which would indicate a real
-    # truncation or normalization bug in the transform pair).
-    assert errors[-1] <= noise_floor, (
-        f"Round-trip error saturated at {errors[-1]:.6e}, above the expected "
-        f"float32 round-off floor {noise_floor:.3e}"
-    )
-
-
-# ============================================================================
-# Test: Batched Operations
-# ============================================================================
-
-
-def test_distribution_to_moments_batched(velocity_grid_standard):
-    """Test batched distribution → moments transformation."""
-    v = velocity_grid_standard
-    v_th = 1.0
-    M = 10
-
-    # Create batch of distributions (shape: [batch_size, Nv])
-    batch_size = 5
-    v_drifts = jnp.linspace(-1.0, 1.0, batch_size)
-
-    # Batched distributions (normalized Maxwellians with different drifts)
-    g_v_batch = jax.vmap(
-        lambda v_drift: jnp.exp(-0.5 * (v - v_drift) ** 2) / jnp.sqrt(2.0 * jnp.pi)
-    )(v_drifts)
-
-    # Compute moments
-    moments_batch = distribution_to_moments(g_v_batch, v, M, v_th)
-
-    assert moments_batch.shape == (
-        batch_size,
-        M + 1,
-    ), f"Expected shape {(batch_size, M+1)}, got {moments_batch.shape}"
-
-    # All g_0 should be positive
-    assert jnp.all(moments_batch[:, 0] > 0.1), "All g_0 should be positive"
-
-    # Middle distribution (zero drift) should have g_0 ≈ π^(1/4) / √(2π)
-    expected_g0_centered = jnp.sqrt(jnp.sqrt(jnp.pi)) / jnp.sqrt(2.0 * jnp.pi)
-    mid_idx = batch_size // 2
-    assert jnp.isclose(
-        moments_batch[mid_idx, 0], expected_g0_centered, rtol=1e-2
-    ), f"Centered g_0 = {moments_batch[mid_idx, 0]}, expected {expected_g0_centered}"
-
-    # g_1 should correlate with drift: positive drift → positive g_1
-    assert moments_batch[0, 1] < 0, "Negative drift should give negative g_1"
-    assert moments_batch[-1, 1] > 0, "Positive drift should give positive g_1"
-    assert jnp.abs(moments_batch[mid_idx, 1]) < 0.05, "Zero drift should give ~zero g_1"
-
-
-def test_moments_to_distribution_batched(velocity_grid_standard):
-    """Test batched moments → distribution reconstruction."""
-    v = velocity_grid_standard
-    v_th = 1.0
-    M = 15
-
-    # Create batch of moment sets
-    batch_size = 3
-    moments_batch = jnp.zeros((batch_size, M + 1))
-
-    # First: pure ψ_0 with g_0 = π^(1/4)/√(2π) → gives Maxwellian
-    expected_g0 = jnp.sqrt(jnp.sqrt(jnp.pi)) / jnp.sqrt(2.0 * jnp.pi)
-    moments_batch = moments_batch.at[0, 0].set(expected_g0)
-
-    # Second: same as first plus some g_1 (drift)
-    moments_batch = moments_batch.at[1, 0].set(expected_g0)
-    moments_batch = moments_batch.at[1, 1].set(0.1)
-
-    # Third: same as first plus some g_2
-    moments_batch = moments_batch.at[2, 0].set(expected_g0)
-    moments_batch = moments_batch.at[2, 2].set(0.1)
-
-    # Reconstruct distributions
-    g_v_batch = moments_to_distribution(moments_batch, v, v_th, M)
-
-    assert g_v_batch.shape == (
-        batch_size,
-        len(v),
-    ), f"Expected shape {(batch_size, len(v))}, got {g_v_batch.shape}"
-
-    # First should be Maxwellian
-    expected_maxwellian = jnp.exp(-0.5 * v**2) / jnp.sqrt(2.0 * jnp.pi)
-    rel_error = jnp.max(jnp.abs(g_v_batch[0] - expected_maxwellian)) / jnp.max(jnp.abs(expected_maxwellian))
-    assert rel_error < 1e-2, f"First distribution not Maxwellian, rel_error = {rel_error}"
-
-
-# ============================================================================
 # Test: Edge Cases and Numerical Stability
 # ============================================================================
 
@@ -579,28 +269,6 @@ def test_zero_velocity():
     assert jnp.isfinite(psi_0[0]), "ψ_0(0) not finite"
 
 
-def test_thermal_velocity_scaling(velocity_grid_standard):
-    """Test that v_th scaling works correctly."""
-    v = velocity_grid_standard
-
-    # Maxwellian with v_th = 2.0
-    v_th = 2.0
-    g_v = jnp.exp(-0.5 * (v / v_th) ** 2) / jnp.sqrt(2.0 * jnp.pi * v_th**2)
-
-    moments = distribution_to_moments(g_v, v, M=15, v_th=v_th)
-
-    # g_0 should be positive and reasonable
-    expected_g0_approx = jnp.sqrt(jnp.sqrt(jnp.pi)) / jnp.sqrt(2.0 * jnp.pi)
-    assert 0.3 < moments[0] < 0.7, f"g_0 = {moments[0]} with v_th={v_th}, expected ~{expected_g0_approx}"
-
-    # Reconstruct
-    g_v_reconstructed = moments_to_distribution(moments, v, v_th=v_th, M=15)
-
-    # Should match original reasonably well
-    rel_error = jnp.max(jnp.abs(g_v - g_v_reconstructed)) / jnp.max(jnp.abs(g_v))
-    assert rel_error < 0.02, f"v_th scaling test failed with rel_error {rel_error}"
-
-
 # ============================================================================
 # Test: JIT Compilation
 # ============================================================================
@@ -610,57 +278,14 @@ def test_jit_compilation():
     """Verify all functions are JIT-compatible."""
     v = jnp.linspace(-5.0, 5.0, 100)
     v_th = 1.0
-    M = 10
 
     # Test each function can be JIT-compiled and executed
     try:
         _ = jax.jit(hermite_polynomial, static_argnames=['m'])(5, v)
         _ = jax.jit(hermite_normalization)(5)
         _ = jax.jit(hermite_basis_function, static_argnames=['m'])(5, v, v_th)
-        _ = jax.jit(hermite_polynomials_all, static_argnames=['M'])(M, v)
-
-        g_v = jnp.exp(-0.5 * v**2) / jnp.sqrt(2.0 * jnp.pi)
-        _ = jax.jit(distribution_to_moments, static_argnames=['M'])(g_v, v, M, v_th)
-
-        moments = jnp.ones(M + 1) * 0.1
-        _ = jax.jit(moments_to_distribution, static_argnames=['M'])(
-            moments, v, v_th, M
-        )
-
-        # Note: check_orthogonality is not JIT-compatible (uses runtime m, n values)
-
     except Exception as e:
         pytest.fail(f"JIT compilation failed: {e}")
-
-
-# ============================================================================
-# Test: Physical Interpretations
-# ============================================================================
-
-
-def test_moment_physical_meaning(velocity_grid_fine):
-    """Verify moments correspond to physical quantities."""
-    v = velocity_grid_fine
-    v_th = 1.0
-
-    # For a Maxwellian centered at v_drift with temperature T_th
-    v_drift = 0.3
-    g_v = jnp.exp(-0.5 * (v - v_drift) ** 2 / v_th**2) / jnp.sqrt(
-        2.0 * jnp.pi * v_th**2
-    )
-
-    moments = distribution_to_moments(g_v, v, M=10, v_th=v_th)
-
-    # g_0 should be positive (shifted Maxwellians have different g_0)
-    assert moments[0] > 0.1, "g_0 should be positive"
-
-    # g_1 should correlate with v_drift (positive drift → positive g_1)
-    if v_drift > 0:
-        assert moments[1] > 0.05, f"g_1 = {moments[1]} should be positive for positive drift"
-
-    # Total moment energy should be reasonable
-    moment_energy = jnp.sum(moments**2)
-    assert 0.1 < moment_energy < 1.0, f"Moment energy = {moment_energy} out of range"
 
 
 # ============================================================================

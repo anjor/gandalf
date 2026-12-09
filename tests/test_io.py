@@ -591,25 +591,6 @@ def test_multiple_checkpoints(state, tmpdir):
     assert np.allclose(loaded_times, times, atol=0.01)
 
 
-def test_timeseries_analysis(energy_history, tmpdir):
-    """Test that loaded timeseries can be analyzed."""
-    filename = tmpdir / "test_timeseries_analysis.h5"
-
-    # Save timeseries
-    save_timeseries(energy_history, str(filename))
-
-    # Load timeseries
-    loaded_history, _ = load_timeseries(str(filename))
-
-    # Test analysis methods
-    mag_frac = loaded_history.magnetic_fraction()
-    assert len(mag_frac) == len(loaded_history.times)
-    assert np.all(mag_frac >= 0) and np.all(mag_frac <= 1)
-
-    dissipation = loaded_history.dissipation_rate()
-    assert len(dissipation) == len(loaded_history.times) - 1  # Finite difference
-
-
 # =============================================================================
 # Edge Cases and Error Handling
 # =============================================================================

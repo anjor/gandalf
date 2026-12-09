@@ -29,8 +29,6 @@ from krmhd.spectral import (
     derivative_y,
     derivative_z,
     laplacian,
-    rfft2_forward,
-    rfft2_inverse,
     rfftn_forward,
     rfftn_inverse,
     dealias,
@@ -243,92 +241,6 @@ jax.tree_util.register_pytree_node(
 )
 
 
-@partial(jax.jit, static_argnums=(4, 5))
-def poisson_bracket_2d(
-    f_fourier: Array,
-    g_fourier: Array,
-    kx: Array,
-    ky: Array,
-    Ny: int,
-    Nx: int,
-    dealias_mask: Array,
-) -> Array:
-    """
-    Compute 2D Poisson bracket {f,g} = ẑ·(∇f × ∇g) = ∂f/∂x · ∂g/∂y - ∂f/∂y · ∂g/∂x.
-
-    This is the fundamental nonlinear operator in KRMHD for perpendicular advection.
-    The computation is performed in spectral space for derivatives, then transformed
-    to real space for multiplication, and back to spectral space with dealiasing.
-
-    Algorithm:
-        1. Compute spectral derivatives: ∂f/∂x, ∂f/∂y, ∂g/∂x, ∂g/∂y
-        2. Transform derivatives to real space
-        3. Compute cross product in real space: ∂f/∂x · ∂g/∂y - ∂f/∂y · ∂g/∂x
-        4. Transform result back to Fourier space
-        5. Apply 2/3 dealiasing to prevent aliasing errors
-
-    Args:
-        f_fourier: Fourier-space field f (shape: [Ny, Nx//2+1])
-        g_fourier: Fourier-space field g (shape: [Ny, Nx//2+1])
-        kx: Wavenumber array in x (shape: [Nx//2+1])
-        ky: Wavenumber array in y (shape: [Ny])
-        Ny: Number of grid points in y direction
-        Nx: Number of grid points in x direction
-        dealias_mask: Boolean mask for 2/3 rule dealiasing (shape: [Ny, Nx//2+1])
-
-    Returns:
-        Fourier-space Poisson bracket {f,g} (shape: [Ny, Nx//2+1])
-
-    Properties:
-        - Anti-symmetric: {f, g} = -{g, f}
-        - Bilinear: {af + bh, g} = a{f,g} + b{h,g}
-        - Vanishes for constants: {f, c} = 0
-        - Conserves L2 norm: ∫ f·{g,h} dx = 0 for periodic boundaries
-
-    Example:
-        >>> grid = SpectralGrid2D.create(Nx=128, Ny=128)
-        >>> # For f = sin(x), g = cos(y): {f,g} = -cos(x)·sin(y)
-        >>> x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-        >>> y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-        >>> X, Y = jnp.meshgrid(x, y, indexing='ij')
-        >>> f = jnp.sin(X).T  # Transpose for [Ny, Nx] ordering
-        >>> g = jnp.cos(Y).T
-        >>> f_k = rfft2_forward(f)
-        >>> g_k = rfft2_forward(g)
-        >>> bracket_k = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        >>> bracket = rfft2_inverse(bracket_k, grid.Ny, grid.Nx)
-        >>> # bracket ≈ -cos(X)·sin(Y)
-
-    Note:
-        The 2/3 dealiasing is CRITICAL for stability. Without it, aliasing errors
-        from the nonlinear product will cause spurious energy growth and eventual
-        numerical instability. The dealiasing zeros all modes with integer
-        mode number |n| > (N-1)//3 in any direction (3|n| >= N).
-    """
-    # 1. Compute derivatives in Fourier space
-    df_dx_fourier = derivative_x(f_fourier, kx)
-    df_dy_fourier = derivative_y(f_fourier, ky)
-    dg_dx_fourier = derivative_x(g_fourier, kx)
-    dg_dy_fourier = derivative_y(g_fourier, ky)
-
-    # 2. Transform to real space for multiplication
-    df_dx = rfft2_inverse(df_dx_fourier, Ny, Nx)
-    df_dy = rfft2_inverse(df_dy_fourier, Ny, Nx)
-    dg_dx = rfft2_inverse(dg_dx_fourier, Ny, Nx)
-    dg_dy = rfft2_inverse(dg_dy_fourier, Ny, Nx)
-
-    # 3. Compute cross product: ẑ·(∇f × ∇g) = ∂f/∂x · ∂g/∂y - ∂f/∂y · ∂g/∂x
-    bracket_real = df_dx * dg_dy - df_dy * dg_dx
-
-    # 4. Transform back to Fourier space
-    bracket_fourier = rfft2_forward(bracket_real)
-
-    # 5. Apply 2/3 dealiasing (CRITICAL!)
-    bracket_fourier = dealias(bracket_fourier, dealias_mask)
-
-    return bracket_fourier
-
-
 @partial(jax.jit, static_argnums=(4, 5, 6))
 def poisson_bracket_3d(
     f_fourier: Array,
@@ -422,130 +334,6 @@ def poisson_bracket_3d(
 
 
 # =============================================================================
-# Hyper-Dissipation Operators
-# =============================================================================
-
-
-@partial(jax.jit, static_argnames=['r'])
-def hyperdiffusion(
-    field: Array,
-    kx: Array,
-    ky: Array,
-    eta: float,
-    r: int = 1,
-) -> Array:
-    """
-    Compute hyper-diffusion operator: -η·k⊥^(2r)·field.
-
-    Hyper-diffusion concentrates dissipation at small scales (high k⊥), maximizing
-    the inertial range for turbulence studies. Standard diffusion (r=1) damps all
-    scales proportionally to k⊥², wasting resolution. Hyper-diffusion with r=4 or
-    r=8 creates a sharp cutoff at high k⊥, allowing wider inertial range.
-
-    Args:
-        field: Field in Fourier space (shape: [..., Ny, Nx//2+1])
-        kx: Wavenumber array in x (shape: [Nx//2+1])
-        ky: Wavenumber array in y (shape: [Ny])
-        eta: Hyper-diffusion coefficient η
-        r: Hyper-diffusion order (default: 1)
-            - r=1: Standard diffusion -ηk⊥²·field (default, backward compatible)
-            - r=2: Moderate hyper-diffusion -ηk⊥⁴·field (recommended for most cases)
-            - r=4: Strong hyper-diffusion -ηk⊥⁸·field (expert use, requires small eta)
-            - r=8: Maximum hyper-diffusion -ηk⊥¹⁶·field (expert use, requires tiny eta)
-
-    Returns:
-        Hyper-diffusion term -η·k⊥^(2r)·field (same shape as input)
-
-    Physics context:
-        For turbulence with forcing at k_force ~ 2-4 and grid extending to k_max ~ Nx/2:
-        - Standard (r=1): Dissipation spreads across all k, affects inertial range
-        - r=2: Good balance between inertial range and numerical stability (recommended)
-        - r=4: Strong concentration at high k, requires careful eta tuning (expert use)
-        - r=8: Very sharp cutoff, requires very small eta, difficult to tune (expert use)
-
-        Energy dissipation rate: dE/dt = -2η·k⊥^(2r)·E for mode at k⊥
-
-    Example:
-        >>> grid = SpectralGrid3D.create(Nx=128, Ny=128, Nz=64)
-        >>> field_k = jnp.ones((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=complex)
-        >>> # Standard dissipation
-        >>> dissipation_standard = hyperdiffusion(field_k, grid.kx, grid.ky, eta=0.01, r=1)
-        >>> # Hyper-dissipation (r=8)
-        >>> dissipation_hyper = hyperdiffusion(field_k, grid.kx, grid.ky, eta=0.01, r=8)
-        >>> # dissipation_hyper is negligible at low k, dominates at high k
-
-    Note:
-        When r > 1, the hyper-diffusion coefficient η should typically be reduced
-        compared to standard diffusion to avoid over-damping. Rule of thumb:
-        η_hyper ~ η_standard / k_max^(2(r-1))
-
-        **Numerical precision limits (r=8):** For r=8 with typical grids (k_max ~ 64),
-        k_max^16 ≈ 10^28. This requires η ~ 10^-27 to keep eta·k_max^16·dt < 50.
-        At such tiny values, dissipation becomes negligible due to float64 precision
-        limits (~10^-16). **Practical maximum: r=2 for typical grids (128^3 to 512^3).**
-        Use r=4 or r=8 only for small grids (k_max < 16) or as expert configurations.
-
-        **Dealiasing:** The hyperdiffusion operator is linear, so it does NOT require
-        dealiasing. However, if the result is subsequently used in nonlinear operations
-        (e.g., Poisson brackets, multiplications), those operations MUST be dealiased
-        to prevent aliasing errors from contaminating the simulation.
-
-    Reference:
-        - Thesis §2.5.2: Hyper-dissipation for inertial range studies
-        - Frisch (1995) "Turbulence": Hyperviscosity discussion
-    """
-    # Build k⊥² = kx² + ky²
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    # Compute k⊥^(2r) and multiply by -η
-    # Note: For r=1, this is -η·k⊥² (standard Laplacian)
-    k_perp_2r = k_perp_squared ** r
-    hyperdiffusion_term = -eta * k_perp_2r * field
-
-    return hyperdiffusion_term
-
-
-@partial(jax.jit, static_argnames=['r'])
-def hyperresistivity(
-    field: Array,
-    kx: Array,
-    ky: Array,
-    eta: float,
-    r: int = 1,
-) -> Array:
-    """
-    Compute hyper-resistivity operator: -η·k⊥^(2r)·field.
-
-    This is an alias for hyperdiffusion() with clearer naming for magnetic fields.
-    Hyper-resistivity provides scale-selective damping of magnetic field fluctuations.
-
-    Args:
-        field: Magnetic field component in Fourier space (shape: [..., Ny, Nx//2+1])
-        kx: Wavenumber array in x (shape: [Nx//2+1])
-        ky: Wavenumber array in y (shape: [Ny])
-        eta: Hyper-resistivity coefficient η
-        r: Hyper-resistivity order (default: 1)
-            - r=1: Standard resistivity -ηk⊥²·B (default, backward compatible)
-            - r=2: Moderate hyper-resistivity -ηk⊥⁴·B (recommended for most cases)
-            - r=4: Strong hyper-resistivity -ηk⊥⁸·B (expert use, requires small eta)
-            - r=8: Maximum hyper-resistivity -ηk⊥¹⁶·B (expert use, requires tiny eta)
-
-    Returns:
-        Hyper-resistivity term -η·k⊥^(2r)·field (same shape as input)
-
-    Example:
-        >>> z_plus_dissipation = hyperresistivity(z_plus, grid.kx, grid.ky, eta=0.01, r=8)
-
-    Note:
-        This is identical to hyperdiffusion() but provides clearer naming when
-        applied to magnetic fields (z±, A∥, B∥).
-    """
-    return hyperdiffusion(field, kx, ky, eta, r)
-
-
-# =============================================================================
 # Elsasser Variable Conversions
 # =============================================================================
 
@@ -573,7 +361,7 @@ def physical_to_elsasser(phi: Array, A_parallel: Array) -> tuple[Array, Array]:
 
     Properties:
         - Linearity: The transformation is linear
-        - Invertibility: Can recover (φ, A∥) via elsasser_to_physical()
+        - Invertibility: KRMHDState.phi and KRMHDState.A_parallel recover (φ, A∥)
         - Wave interpretation: z⁺ and z⁻ represent independent wave modes
         - Energy: E_total = (1/4)∫(|∇z⁺|² + |∇z⁻|²)dx
 
@@ -604,64 +392,6 @@ def physical_to_elsasser(phi: Array, A_parallel: Array) -> tuple[Array, Array]:
     z_plus = phi + A_parallel
     z_minus = phi - A_parallel
     return z_plus, z_minus
-
-
-@jax.jit
-def elsasser_to_physical(z_plus: Array, z_minus: Array) -> tuple[Array, Array]:
-    """
-    Convert from Elsasser variables (z⁺, z⁻) to physical variables (φ, A∥).
-
-    This is the inverse transformation of physical_to_elsasser(), recovering
-    the stream function φ and parallel vector potential A∥ from the Elsasser
-    wave variables.
-
-    Args:
-        z_plus: Elsasser z⁺ variable in Fourier space (shape: [..., Ny, Nx//2+1])
-            Alfvén wave packet propagating toward -z
-        z_minus: Elsasser z⁻ variable in Fourier space (same shape as z_plus)
-            Alfvén wave packet propagating toward +z
-
-    Returns:
-        Tuple of (phi, A_parallel) in Fourier space with same shape as inputs
-
-    Relationships:
-        - φ = (z⁺ + z⁻) / 2    (stream function, generates v⊥)
-        - A∥ = (z⁺ - z⁻) / 2   (parallel vector potential, generates B⊥)
-
-    Properties:
-        - Linearity: The transformation is linear
-        - Invertibility: Round-trip via physical_to_elsasser() is exact
-        - Perpendicular fields:
-          - v⊥ = ẑ × ∇φ = ẑ × ∇[(z⁺ + z⁻)/2]
-          - B⊥ = ẑ × ∇A∥ = ẑ × ∇[(z⁺ - z⁻)/2]
-
-    Example:
-        >>> grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=64)
-        >>> z_plus = jnp.ones((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=complex)
-        >>> z_minus = jnp.zeros_like(z_plus)
-        >>> phi, A_parallel = elsasser_to_physical(z_plus, z_minus)
-        >>> # phi = 0.5, A_parallel = 0.5 (single Elsasser mode → equal φ and A∥)
-
-    Round-trip example:
-        >>> phi_orig = jnp.ones((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=complex)
-        >>> A_orig = jnp.zeros_like(phi_orig)
-        >>> z_p, z_m = physical_to_elsasser(phi_orig, A_orig)
-        >>> phi_back, A_back = elsasser_to_physical(z_p, z_m)
-        >>> assert jnp.allclose(phi_orig, phi_back)
-        >>> assert jnp.allclose(A_orig, A_back)
-
-    Use cases:
-        - Convert Elsasser state back to physical fields for diagnostics
-        - Initialize fields in physical space, then convert to Elsasser
-        - Compute derived quantities (energy, spectra) that use φ and A∥
-    """
-    # Defensive check: ensure shapes match
-    assert z_plus.shape == z_minus.shape, \
-        f"Shape mismatch: z_plus {z_plus.shape} != z_minus {z_minus.shape}"
-
-    phi = (z_plus + z_minus) / 2.0
-    A_parallel = (z_plus - z_minus) / 2.0
-    return phi, A_parallel
 
 
 # =============================================================================

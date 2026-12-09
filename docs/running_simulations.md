@@ -348,7 +348,7 @@ Energy history for post-processing:
 ```python
 from krmhd.io import load_timeseries
 history = load_timeseries("output/energy_history.h5")
-# history.times, history.total_energy, history.magnetic_fraction, etc.
+# history.times, history.E_total, history.E_magnetic, history.E_kinetic
 ```
 
 ### 5. Turbulence Diagnostics (HDF5)

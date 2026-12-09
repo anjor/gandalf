@@ -9,13 +9,7 @@ Run with: pytest tests/test_performance.py -v -s
 
 Baseline performance (M1 Pro, macOS 13.5, JAX 0.4.20 with Metal):
 
-2D Poisson Bracket:
-- 64²:  ~0.11 ms/call, ~9100 calls/sec
-- 128²: ~0.21 ms/call, ~4700 calls/sec
-- 256²: ~0.85 ms/call, ~1170 calls/sec
-- 512²: ~3.15 ms/call, ~317 calls/sec
-
-3D Poisson Bracket (primary):
+3D Poisson Bracket:
 - 32³:  ~0.57 ms/call, ~1770 calls/sec
 - 64³:  ~3.46 ms/call, ~289 calls/sec
 - 128³: ~28.2 ms/call, ~35.5 calls/sec
@@ -43,35 +37,13 @@ import jax
 import jax.numpy as jnp
 from typing import Tuple
 
-from krmhd.spectral import SpectralGrid2D, SpectralGrid3D, rfft2_forward, rfftn_forward
-from krmhd.physics import poisson_bracket_2d, poisson_bracket_3d
+from krmhd.spectral import SpectralGrid3D, rfftn_forward
+from krmhd.physics import poisson_bracket_3d
 
 
 # ============================================================================
 # Utility Functions
 # ============================================================================
-
-
-def create_random_field_2d(grid: SpectralGrid2D, seed: int = 42) -> jnp.ndarray:
-    """
-    Create random 2D field in Fourier space with proper reality condition.
-
-    Args:
-        grid: SpectralGrid2D instance
-        seed: Random seed for reproducibility
-
-    Returns:
-        Complex array [Ny, Nx//2+1] satisfying f(-k) = f*(k)
-    """
-    key = jax.random.PRNGKey(seed)
-
-    # Create random real-space field
-    field_real = jax.random.normal(key, shape=(grid.Ny, grid.Nx))
-
-    # Transform to Fourier space (automatically satisfies reality condition)
-    field_fourier = rfft2_forward(field_real)
-
-    return field_fourier
 
 
 def create_random_field_3d(grid: SpectralGrid3D, seed: int = 42) -> jnp.ndarray:
@@ -155,87 +127,6 @@ def format_timing_results(
         f"Memory per field:  {memory_mb:8.1f} MB\n"
         f"{'='*70}\n"
     )
-
-
-# ============================================================================
-# 2D Poisson Bracket Benchmarks
-# ============================================================================
-
-
-class TestPoissonBracket2DPerformance:
-    """Performance benchmarks for 2D Poisson bracket operator."""
-
-    @pytest.mark.benchmark
-    @pytest.mark.parametrize("N", [64, 128, 256, 512])
-    def test_poisson_bracket_2d_scaling(self, N: int):
-        """
-        Benchmark 2D Poisson bracket at multiple resolutions.
-
-        Tests: 64², 128², 256², 512²
-
-        Measures:
-        - JIT compilation time (first call)
-        - Runtime per call (after warmup)
-        - Throughput (brackets/second)
-        - Memory usage per field
-        """
-        # Create grid
-        grid = SpectralGrid2D.create(Nx=N, Ny=N, Lx=2*jnp.pi, Ly=2*jnp.pi)
-
-        # Create random test fields
-        f_fourier = create_random_field_2d(grid, seed=42)
-        g_fourier = create_random_field_2d(grid, seed=43)
-
-        # Memory estimate: two input fields only (minimum, excludes intermediate arrays)
-        memory_mb = 2 * f_fourier.nbytes / 1e6
-
-        # Warmup: trigger JIT compilation
-        t_compile = warmup_jit(
-            poisson_bracket_2d,
-            f_fourier,
-            g_fourier,
-            grid.kx,
-            grid.ky,
-            grid.Ny,
-            grid.Nx,
-            grid.dealias_mask
-        )
-
-        # Correctness validation: verify result is valid
-        result = poisson_bracket_2d(f_fourier, g_fourier, grid.kx, grid.ky,
-                                     grid.Ny, grid.Nx, grid.dealias_mask)
-        assert not jnp.any(jnp.isnan(result)), "Poisson bracket produced NaN"
-        assert not jnp.any(jnp.isinf(result)), "Poisson bracket produced Inf"
-        assert result.shape == f_fourier.shape, f"Shape mismatch: {result.shape} != {f_fourier.shape}"
-
-        # Time compiled calls
-        time_per_call, throughput = time_function(
-            poisson_bracket_2d,
-            f_fourier,
-            g_fourier,
-            grid.kx,
-            grid.ky,
-            grid.Ny,
-            grid.Nx,
-            grid.dealias_mask,
-            n_calls=10
-        )
-
-        # Print results (visible with pytest -s)
-        results = format_timing_results(
-            f"{N}² (2D)",
-            t_compile,
-            time_per_call,
-            throughput,
-            memory_mb
-        )
-        print(results)
-
-        # Basic sanity checks (not strict performance requirements)
-        # Thresholds are intentionally permissive (~100× baseline) for cross-platform compatibility
-        assert t_compile < 30.0, f"Compilation took too long: {t_compile:.2f}s"
-        assert time_per_call < 10.0, f"Runtime too slow: {time_per_call:.2f}s"
-        assert throughput > 0.1, f"Throughput too low: {throughput:.2f} calls/sec"
 
 
 # ============================================================================
@@ -498,11 +389,6 @@ if __name__ == "__main__":
     print("KRMHD Poisson Bracket Performance Benchmarks")
     print("="*70)
     print("\nRunning all benchmarks...\n")
-
-    # Run 2D benchmarks
-    test_2d = TestPoissonBracket2DPerformance()
-    for N in [64, 128, 256]:
-        test_2d.test_poisson_bracket_2d_scaling(N)
 
     # Run 3D benchmarks
     test_3d = TestPoissonBracket3DPerformance()

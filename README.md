@@ -1156,20 +1156,15 @@ The code includes validation against:
 
 ### Completed ✅
 - **Project infrastructure** (Issue #1): UV package management, dependencies, testing framework
-- **Spectral methods** (Issues #2, #19): Full 2D/3D spectral grids with FFT operations
+- **Spectral methods** (Issues #2, #19): Full 3D spectral grids with FFT operations
   - Real-space ↔ Fourier-space transforms (rfftn for memory efficiency)
   - Spatial derivatives (∂/∂x, ∂/∂y, ∂/∂z) and Laplacian operators
   - 2/3 dealiasing for nonlinear terms
-  - Lazy evaluation with caching via SpectralField2D/3D
-- **Poisson solver** (Issue #3): Spectral solver for ∇²φ = ω
-  - 2D and 3D implementations with perpendicular/full options
-  - Proper k=0 mode handling
 - **Hermite basis** (Issue #21): Infrastructure for kinetic physics
   - Orthonormal Hermite functions (quantum harmonic oscillator eigenstates)
-  - Moment projection and distribution reconstruction
   - Foundation for Landau closures
 - **Poisson brackets** (Issue #4): Nonlinear advection operator
-  - poisson_bracket_2d() and poisson_bracket_3d() with spectral derivatives
+  - poisson_bracket_3d() with spectral derivatives
   - 2/3 dealiasing applied, JIT-compiled
 - **KRMHD equations** (Issues #5-6): Full Elsasser formulation
   - KRMHDState with z± Elsasser variables

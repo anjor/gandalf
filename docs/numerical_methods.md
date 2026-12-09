@@ -351,9 +351,7 @@ def poisson_solve_3d(omega_hat, grid):
 **In KRMHD:** Elsasser formulation eliminates need for Poisson solve in timestepping. But diagnostics (computing φ from z±) use it:
 
 ```python
-from krmhd.physics import elsasser_to_physical
-
-phi, A_parallel = elsasser_to_physical(z_plus, z_minus)
+phi, A_parallel = state.phi, state.A_parallel
 # Uses φ = (z⁺ + z⁻)/2 and A∥ = (z⁺ - z⁻)/2 (no Poisson solve!)
 ```
 

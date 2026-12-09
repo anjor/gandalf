@@ -32,10 +32,7 @@ __author__ = "anjor"
 __email__ = "anjor@umd.edu"
 
 from krmhd.spectral import (
-    SpectralGrid2D,
     SpectralGrid3D,
-    SpectralField2D,
-    SpectralField3D,
     derivative_x,
     derivative_y,
     derivative_z,
@@ -47,20 +44,14 @@ from krmhd.spectral import (
 
 from krmhd.hermite import (
     hermite_polynomial,
-    hermite_polynomials_all,
     hermite_normalization,
     hermite_basis_function,
-    distribution_to_moments,
-    moments_to_distribution,
-    check_orthogonality,
 )
 
 from krmhd.physics import (
     KRMHDState,
-    poisson_bracket_2d,
     poisson_bracket_3d,
     physical_to_elsasser,
-    elsasser_to_physical,
     z_plus_rhs,
     z_minus_rhs,
     initialize_hermite_moments,
@@ -82,13 +73,10 @@ from krmhd.diagnostics import (
     energy_spectrum_1d,
     energy_spectrum_perpendicular,
     energy_spectrum_parallel,
-    energy_spectrum_2d,
-    compute_dissipation_rate,
     EnergyHistory,
     plot_state,
     plot_energy_history,
     plot_energy_spectrum,
-    plot_energy_spectrum_2d,
 )
 
 from krmhd.forcing import (
@@ -136,10 +124,7 @@ from krmhd.validation import (
 __all__ = [
     "__version__",
     # Spectral infrastructure
-    "SpectralGrid2D",
     "SpectralGrid3D",
-    "SpectralField2D",
-    "SpectralField3D",
     "derivative_x",
     "derivative_y",
     "derivative_z",
@@ -149,18 +134,12 @@ __all__ = [
     "anti_hermitian_fraction",
     # Hermite basis for kinetic physics
     "hermite_polynomial",
-    "hermite_polynomials_all",
     "hermite_normalization",
     "hermite_basis_function",
-    "distribution_to_moments",
-    "moments_to_distribution",
-    "check_orthogonality",
     # Physics and state
     "KRMHDState",
-    "poisson_bracket_2d",
     "poisson_bracket_3d",
     "physical_to_elsasser",
-    "elsasser_to_physical",
     "z_plus_rhs",
     "z_minus_rhs",
     "initialize_hermite_moments",
@@ -178,7 +157,6 @@ __all__ = [
     "energy_spectrum_1d",
     "energy_spectrum_perpendicular",
     "energy_spectrum_parallel",
-    "compute_dissipation_rate",
     "EnergyHistory",
     "plot_state",
     "plot_energy_history",
