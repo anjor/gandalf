@@ -363,7 +363,7 @@ def _gandalf_step_lawson_rk4_jit(
       Use an IMEX scheme there, or Λ ≠ 1.
 
     At M = 1 the step integrates the T of the zero closure, (Tg)_1 = T[1,0]·g_0,
-    as _krmhd_rhs_jit and the IMEX schemes do (Issue #193).
+    as physics.g_rhs and the IMEX schemes do (Issue #193).
 
     v_A is unused. Lambda and closure enter only through the eigensystem:
     streaming_eigenvalues, streaming_P_T = P.T and streaming_P_inv_T = P⁻¹.T, from
@@ -574,7 +574,7 @@ def _lawson_rk4_step(
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
-    grads_half, z_plus_new, z_minus_new = _elsasser_midpoint(
+    grads_half, z_plus_undamped, z_minus_undamped = _elsasser_midpoint(
         fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
     )
 
@@ -591,7 +591,7 @@ def _lawson_rk4_step(
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
-        grads_new = phi_psi_gradients(z_plus_new, z_minus_new, kx, ky, Nz, Ny, Nx)
+        grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
 
         def rk4(h: Array, lam_c: Array) -> Array:
             """One Lawson-RK4 step of the slices h [C, Nz, Ny, Nx//2+1] with
@@ -686,12 +686,9 @@ def _lawson_rk4_step(
         if pad:
             g_new = g_new[: M + 1]
 
-    z_plus_new = z_plus_new * damping
-    z_minus_new = z_minus_new * damping
-
     return KRMHDFields(
-        z_plus=z_plus_new,
-        z_minus=z_minus_new,
+        z_plus=z_plus_undamped * damping,
+        z_minus=z_minus_undamped * damping,
         g=g_new,
         time=fields.time + dt,
     )
@@ -707,9 +704,35 @@ _LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
 _IMEX_GAMMA: float = (2.0 - math.sqrt(2.0)) / 2.0
 _IMEX_DELTA: float = 1.0 - 1.0 / (2.0 * _IMEX_GAMMA)
 
-# nu on the IMEX paths' _krmhd_rhs_jit calls. _krmhd_rhs_jit ignores nu (g_rhs
-# has no collisions); the name records that collisions live in L.
-_NU_IN_IMPLICIT_OPERATOR: float = 0.0
+
+def _hermite_advection(
+    g: Array,
+    z_plus: Array,
+    z_minus: Array,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    beta_i: float,
+    Lambda: float,
+    M: int,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    closure: str,
+    grads: PhiPsiGradients | None = None,
+) -> Array:
+    """N(g) = -{Φ, g} - √β_i·{Ψ, T g}: the Hermite term the IMEX schemes treat explicitly.
+
+    It is physics.g_rhs at k_z = 0, since streaming √β_i·∂z(T g), which with the
+    collisions forms the implicit L, is g_rhs's only k_z term. Zero at M = 0.
+    """
+    if M == 0:
+        return jnp.zeros_like(g)
+    return g_rhs(
+        g, z_plus, z_minus, kx, ky, jnp.zeros_like(kz), dealias_mask, beta_i, Lambda,
+        Nz, Ny, Nx, closure=closure, grads=grads,
+    )
 
 
 @partial(
@@ -786,16 +809,13 @@ def _gandalf_step_imex222_jit(
     N_2 into it group by group, so N_2 never exists whole. On an A100 the step
     then holds 4.6 copies of g (arguments, output and temporaries) instead of 7.0.
     """
-    kz_zero = jnp.zeros_like(kz)
-
-    def nonlinear(stage_fields: KRMHDFields) -> KRMHDFields:
-        return _krmhd_rhs_jit(
-            stage_fields, kx, ky, kz_zero, dealias_mask, 0.0, v_A, beta_i,
-            _NU_IN_IMPLICIT_OPERATOR, Lambda, M, Nz, Ny, Nx, closure=closure,
-        )
-
-    nl_0 = nonlinear(fields)
-    N_1 = nl_0.g
+    nl_plus, nl_minus, grads_n = elsasser_nonlinear(
+        fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
+    )
+    N_1 = _hermite_advection(
+        fields.g, fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda, M,
+        Nz, Ny, Nx, closure, grads_n,
+    )
 
     factor = imex_factor(kz, dt, _IMEX_GAMMA, beta_i, nu, Lambda, M, hyper_n, closure)
     rhs_1 = fields.g + (dt * _IMEX_GAMMA) * N_1
@@ -805,18 +825,12 @@ def _gandalf_step_imex222_jit(
     g_1 = imex_solve(factor, rhs_1)
 
     _, z_plus_new, z_minus_new = _elsasser_midpoint(
-        fields.z_plus, fields.z_minus, nl_0.z_plus, nl_0.z_minus, dt, kx, ky, kz,
+        fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz,
         dealias_mask, Nz, Ny, Nx,
     )
 
     z_plus_gamma, z_minus_gamma = _lawson_euler(
-        fields.z_plus, fields.z_minus, nl_0.z_plus, nl_0.z_minus, kz, dt * _IMEX_GAMMA
-    )
-    fields_gamma = KRMHDFields(
-        z_plus=z_plus_gamma,
-        z_minus=z_minus_gamma,
-        g=g_1,
-        time=fields.time + _IMEX_GAMMA * dt,
+        fields.z_plus, fields.z_minus, nl_plus, nl_minus, kz, dt * _IMEX_GAMMA
     )
 
     # Explicit L*g^(1): a three-point stencil in m
@@ -826,12 +840,15 @@ def _gandalf_step_imex222_jit(
         # Same terms in the same order, N_2 added group by group (Issue #186).
         # M = 0 (N = 0) takes the branch below.
         rhs_2 = g_rhs(
-            g_1, fields_gamma.z_plus, fields_gamma.z_minus, kx, ky, kz_zero, dealias_mask,
+            g_1, z_plus_gamma, z_minus_gamma, kx, ky, jnp.zeros_like(kz), dealias_mask,
             beta_i, Lambda, Nz, Ny, Nx, closure=closure,
             acc=rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1, scale=dt * (1.0 - _IMEX_DELTA),
         )
     else:
-        N_2 = nonlinear(fields_gamma).g
+        N_2 = _hermite_advection(
+            g_1, z_plus_gamma, z_minus_gamma, kx, ky, kz, dealias_mask, beta_i, Lambda, M,
+            Nz, Ny, Nx, closure,
+        )
         rhs_2 = rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1 + (dt * (1.0 - _IMEX_DELTA)) * N_2
     g_new = imex_solve(factor, rhs_2)
 
@@ -954,8 +971,7 @@ def _gandalf_step_imex343_jit(
     so every g stage samples z± at its own stage time. The z± trajectory is not
     the midpoint RK2 one of the other schemes.
 
-    Each stage makes one _krmhd_rhs_jit call with kz = 0 and η = 0, which gives
-    NL± and N together: four per step, with three solves (imex_rk222 makes two
+    Each stage evaluates NL± and N, sharing ∇Φ and ∇Ψ: four per step, with three solves (imex_rk222 makes two
     Hermite RHS evaluations and two solves).
 
     Stability: the explicit part has RK4's stability polynomial
@@ -973,15 +989,16 @@ def _gandalf_step_imex343_jit(
     gam = _ARS343_GAMMA
     c3 = _ARS343_C3
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
-    kz_zero = jnp.zeros_like(kz)
 
-    def nonlinear(stage_fields: KRMHDFields) -> Tuple[Array, Array, Array]:
-        """Nonlinear RHS (NL⁺, NL⁻, N_g) at one stage; kz = 0 strips the linear terms."""
-        rhs = _krmhd_rhs_jit(
-            stage_fields, kx, ky, kz_zero, dealias_mask, 0.0, v_A, beta_i,
-            _NU_IN_IMPLICIT_OPERATOR, Lambda, M, Nz, Ny, Nx, closure=closure,
+    def nonlinear(z_plus: Array, z_minus: Array, g: Array) -> Tuple[Array, Array, Array]:
+        """(NL⁺, NL⁻, N) at one stage."""
+        nl_plus, nl_minus, grads = elsasser_nonlinear(
+            z_plus, z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
         )
-        return rhs.z_plus, rhs.z_minus, rhs.g
+        return nl_plus, nl_minus, _hermite_advection(
+            g, z_plus, z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda, M, Nz, Ny, Nx,
+            closure, grads,
+        )
 
     def propagator(s: float) -> Tuple[Array, Array]:
         """Elsasser linear propagators e^(±ikz·s·dt) over the fraction s of the step."""
@@ -997,16 +1014,14 @@ def _gandalf_step_imex343_jit(
     factor = imex_factor(kz, dt, gam, beta_i, nu, Lambda, M, hyper_n, closure)
 
     # Stage 1 (c = 0): Z₁ = zⁿ, G₁ = gⁿ.
-    nlp_1, nlm_1, N_1 = nonlinear(fields)
+    nlp_1, nlm_1, N_1 = nonlinear(zp_n, zm_n, g_n)
 
     # Stage 2 (c = γ).
     zp_2, zm_2 = _lawson_euler(zp_n, zm_n, nlp_1, nlm_1, kz, dt * gam)
     rhs_2 = g_n + (dt * gam) * N_1
     G_2 = imex_solve(factor, rhs_2)
     dtLG_2 = (G_2 - rhs_2) / gam
-    nlp_2, nlm_2, N_2 = nonlinear(
-        KRMHDFields(z_plus=zp_2, z_minus=zm_2, g=G_2, time=fields.time + gam * dt)
-    )
+    nlp_2, nlm_2, N_2 = nonlinear(zp_2, zm_2, G_2)
 
     # Stage 3 (c = c₃).
     zp_3 = ep_c3 * (zp_n + (dt * _ARS343_A31) * nlp_1) + (dt * _ARS343_A32) * ep_half * nlp_2
@@ -1019,9 +1034,7 @@ def _gandalf_step_imex343_jit(
     )
     G_3 = imex_solve(factor, rhs_3)
     dtLG_3 = (G_3 - rhs_3) / gam
-    nlp_3, nlm_3, N_3 = nonlinear(
-        KRMHDFields(z_plus=zp_3, z_minus=zm_3, g=G_3, time=fields.time + c3 * dt)
-    )
+    nlp_3, nlm_3, N_3 = nonlinear(zp_3, zm_3, G_3)
 
     # Stage 4 (c = 1).
     zp_4 = (
@@ -1043,9 +1056,7 @@ def _gandalf_step_imex343_jit(
         + (dt * _ARS343_A43) * N_3
     )
     G_4 = imex_solve(factor, rhs_4)
-    nlp_4, nlm_4, N_4 = nonlinear(
-        KRMHDFields(z_plus=zp_4, z_minus=zm_4, g=G_4, time=fields.time + dt)
-    )
+    nlp_4, nlm_4, N_4 = nonlinear(zp_4, zm_4, G_4)
 
     # Final update with b̂ = (0, b₁, b₂, γ).
     z_plus_new = ep_one * zp_n + dt * (

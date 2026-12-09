@@ -236,7 +236,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
-    grads_half, z_plus_new, z_minus_new = _elsasser_midpoint(
+    grads_half, z_plus_undamped, z_minus_undamped = _elsasser_midpoint(
         fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
     )
 
@@ -250,7 +250,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
         real = jnp.real(fields.z_plus).dtype
 
-        grads_new = phi_psi_gradients(z_plus_new, z_minus_new, kx, ky, Nz, Ny, Nx)
+        grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
         grads = (grads_n, grads_half, grads_new)
         counts = _substep_counts(
             _slice_courant_speeds(grads[0], sqrt_beta * lam), dt, substep_courant
@@ -311,10 +311,9 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             g = advance(g, n_full * chunk, rem)
         g_new = _apply_moment_matrix_in_place(g, P)
 
-    # Resistive and k_z damping of z± and g, and the 2/3 mask on g, once per
-    # macro step; the Hermite stages above sample the undamped z^(n+1).
+    # Resistive and k_z damping of z± and g, and the 2/3 mask on g, once per macro step.
     z_plus_new, z_minus_new, g_new = _post_step_dissipation(
-        z_plus_new, z_minus_new, g_new, dt, kx, ky, kz, dealias_mask, eta,
+        z_plus_undamped, z_minus_undamped, g_new, dt, kx, ky, kz, dealias_mask, eta,
         Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
     )
     return KRMHDFields(
