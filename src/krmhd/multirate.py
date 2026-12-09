@@ -1,57 +1,35 @@
-"""
-Multirate Lawson-RK4 over the phase-velocity slices (Issue #191, item 1).
+"""Multirate Lawson-RK4 over the phase-velocity slices (Issue #191, item 1).
 
-scheme="lawson_rk4" advances every slice of the Hermite hierarchy with one
-step, sized for the fastest slice. Slice j is a passive scalar advected by
-Φ + √β_i λ_j Ψ (_slice_advection_rhs), and the largest |λ_j| grows like
-√(2M), so most slices move much slower than the one that sets dt.
-scheme="lawson_rk4_multirate" lets each slice take its own step:
+Slice j of the Hermite hierarchy is a passive scalar advected by
+Φ + √β_i λ_j Ψ (_slice_advection_rhs), and max|λ_j| grows like √(2M), so under
+lawson_rk4 most slices move much slower than the one that sets dt. One macro
+step H of scheme="lawson_rk4_multirate":
 
-- z± advance with the macro step H by lawson_rk4's own Lawson midpoint RK2
-  (_elsasser_midpoint), giving z± at t, at t + H/2 (the Euler predictor) and
-  at t + H.
+- z± advance by H with lawson_rk4's Lawson midpoint RK2 (_elsasser_midpoint),
+  giving z± at t, t + H/2 (the Euler predictor) and t + H.
 - Slice j takes n_j Lawson-RK4 substeps of H/n_j, with
       n_j = ceil(H·v_j / (C·Δ)),  v_j = max over space of |∇⊥(Φ + √β_i λ_j Ψ)|
-  at time t, Δ = min(Δx, Δy, Δz) and C the substep Courant number. This is
-  compute_cfl_timestep's Courant rule applied slice by slice. The slices
-  with the same n_j form one rate class.
-- Φ and Ψ at the substep stage times come from the quadratic through the
-  three z± states of the macro step, evaluated on the real-space gradients.
-- Collisions, resistive and k_z damping act once per macro step, as in
-  lawson_rk4.
+  at time t, Δ = min(Δx, Δy, Δz) and C the substep Courant number:
+  compute_cfl_timestep's Courant rule slice by slice. Slices with the same n_j
+  form one rate class.
+- Φ and Ψ at the substep stage times come from the quadratic in time through
+  the three z± states, applied to their real-space gradients (no FFTs).
+- Collisions, resistive and k_z damping act once per macro step, as in lawson_rk4.
 
-Order. In lawson_rk4 the Hermite stages see z± at t, at the predictor and at
-t + H. The predictor is off by O(H²), so each Hermite step makes an O(H³)
-error and the coupled scheme is second order, like z± itself. The quadratic
-interpolant is off by the predictor's O(H²) (weighted by 4θ(1 - θ) ≤ 1) plus
-its own O(H³), so the multirate scheme keeps second order. For a flow that
-does not change in time it is exact, and each slice is then integrated by
-RK4 at fourth order. A linear interpolant would also keep second order, but
-only the quadratic reproduces lawson_rk4's stage values: at n_j = 1 its
-weights are exactly 0 and 1, and the step is lawson_rk4's to round-off.
+docs/multirate_slices_study.md ("The scheme") derives the following and
+measures stability, order, conservation and cost. The scheme is second order,
+like z±, and at n_j = 1 it is lawson_rk4's step to round-off, which a linear
+interpolant would not give. Interpolating z± also interpolates the Alfvén phase
+exp(±i k_z t), with relative error below 0.008·(k_z H)³: at most 0.2% at C = 0.3.
+C ≤ 0.955 keeps every substep inside RK4's limit h_j·ρ_j ≤ 2√2 for a frozen
+flow. H must still satisfy the Elsasser and v_A terms of
+compute_cfl_timestep(mode="multirate"): z± use midpoint RK2, which needs
+dissipation at its own Courant limit, as in imex_rk222.
 
-Interpolating in real space costs no FFTs. It interpolates the Alfvén phase
-exp(±i k_z t) of the high-k_z modes too, with a relative error below
-0.008·(k_z H)³. A macro step within the v_A Courant limit has
-k_z,max·H ≤ 2πC/3, so the error is at most 0.2% at C = 0.3, at k_z,max.
-
-Stability. The interpolated Φ and Ψ are real band-limited fields, so each
-substep's advection operator is skew-adjoint and RK4 is stable for
-h_j·ρ_j ≤ 2√2 (compute_cfl_timestep). The Courant rule bounds ρ_j by
-k⊥,max·v_j and k⊥,max·Δ ≤ 2√2·π/3, so C ≤ 0.955 keeps every substep inside the
-RK4 limit for a frozen flow. The macro step H must still satisfy the Elsasser
-and v_A terms of the Courant estimate (compute_cfl_timestep(mode="multirate")):
-z± use midpoint RK2, which needs dissipation at its own Courant limit, as in
-imex_rk222. docs/multirate_slices_study.md measures stability, order,
-conservation and cost.
-
-Exact radii. The Courant rule is loose: in developed turbulence the radius
-ρ_j of every slice is about 1.5·v_j/Δ, half the worst case k⊥,max·v_j.
-compute_cfl_timestep(mode="exact") uses ρ of the fastest slice. Its multirate
-counterpart is exact_substep_cfl, which turns each slice's own radius into a
-per-slice Courant number C_j, so that h_j·ρ_j ≤ cfl_safety·2√2 at the state it
-is computed on. Between calls n_j follows v_j step by step, and C_j keeps the
-ratio ρ_j/v_j of the last call.
+The Courant rule is loose: in developed turbulence every ρ_j is about
+1.5·v_j/Δ, half the worst case k⊥,max·v_j. exact_substep_cfl turns each
+slice's own radius into a Courant number C_j, the multirate form of
+compute_cfl_timestep(mode="exact").
 """
 
 import math
@@ -77,9 +55,9 @@ from krmhd.timestepping import (
     slice_advection_radius,
 )
 
-# Cap on the substeps of one slice in one macro step. A macro step within the
-# Elsasser Courant limit needs at most about 1 + √β_i·max|λ_j| (about 11 at
-# β_i = 1, M = 64); the cap only bounds the loop when the fields blow up.
+# Cap on one slice's substeps in a macro step. Within the Elsasser Courant limit
+# a slice needs at most about 1 + √β_i·max|λ_j| (about 12 at β_i = 1, M = 64);
+# the cap only bounds the loop when the fields blow up.
 MAX_SUBSTEPS = 4096
 
 # Relative slack on the Courant rule, so that round-off in v_j does not add a
@@ -125,19 +103,11 @@ def multirate_substeps(
     Ny: int,
     Nx: int,
 ) -> Array:
-    """Substeps n_j that scheme="lawson_rk4_multirate" gives each slice in a step of dt.
+    """Substeps n_j ([S], int32) that lawson_rk4_multirate gives each slice in a step of dt.
 
-    Args:
-        z_plus, z_minus: Elsasser fields at the start of the step [Nz, Ny, Nx//2+1]
-        slice_speeds: √β_i λ_j, one per slice [S]
-        dt: Macro step
-        substep_courant: C·min(Δx, Δy, Δz), the largest h_j·v_j of a substep
-        kx, ky: Wavenumber arrays
-        Nz, Ny, Nx: Grid dimensions (static)
-
-    Returns:
-        n_j [S] (int32). Σ_j n_j is the step's count of slice updates;
-        lawson_rk4 at the same dt makes S.
+    z± are at the start of the step, slice_speeds = √β_i λ_j ([S]) and
+    substep_courant = C·min(Δx, Δy, Δz), the largest h_j·v_j of a substep. Σ_j n_j
+    is the step's count of slice updates; lawson_rk4 at the same dt makes S.
     """
     grads = phi_psi_gradients(z_plus, z_minus, kx, ky, Nz, Ny, Nx)
     return _substep_counts(_slice_courant_speeds(grads, slice_speeds), dt, substep_courant)
@@ -148,19 +118,23 @@ def exact_substep_cfl(
 ) -> np.ndarray:
     """Per-slice Courant numbers C_j from the exact radius of every slice.
 
-    C_j = cfl_safety·2√2·v_j / (ρ_j·Δ), with ρ_j from slice_advection_radius
-    and v_j = max|∇⊥(Φ + √β_i λ_j Ψ)| on `state`. Passed as
-    gandalf_step(substep_cfl=C) or StepParams(substep_cfl=tuple(C)), it gives
-    h_j·ρ_j ≤ cfl_safety·2√2 for every slice on `state`: the multirate form of
-    compute_cfl_timestep(mode="exact"). The entries follow the eigenvalues of
+    C_j = cfl_safety·2√2·v_j / (ρ_j·Δ), with ρ_j from slice_advection_radius and
+    v_j = max|∇⊥(Φ + √β_i λ_j Ψ)| on `state`. Passed as gandalf_step(substep_cfl=C)
+    or StepParams(substep_cfl=tuple(C)), it gives h_j·ρ_j ≤ cfl_safety·2√2 for
+    every slice on `state`: the multirate form of compute_cfl_timestep(mode="exact").
+    The entries follow the eigenvalues of
     compute_streaming_eigensystem(state.M, state.Lambda, closure).
 
-    A slice whose Lanczos iteration does not converge, or whose v_j is zero,
-    gets the rigorous Courant number cfl_safety·2√2/(k⊥,max·Δ) instead, with
-    a warning for the former.
+    A slice whose Lanczos iteration does not converge (with a warning), or whose ρ_j
+    or v_j is zero, gets the rigorous Courant number cfl_safety·2√2/(k⊥,max·Δ).
+    Between calls n_j follows v_j, and C_j keeps the ρ_j/v_j of `state`.
 
-    Cost: one Lanczos run over all M + 1 slices, about 20-40 steps of 6 FFTs
-    per slice. Call it every few hundred steps, as P1 recomputes its dt.
+    Cost: one Lanczos run over all M + 1 slices, about 20-40 steps of 6 FFTs per
+    slice. Call it every few hundred steps, as P1 (docs/multirate_slices_study.md)
+    recomputes its dt.
+
+    Raises:
+        ValueError: If cfl_safety is outside (0, 1], or T's eigenvalues are complex.
     """
     if not 0 < cfl_safety <= 1:
         raise ValueError(f"cfl_safety must be in (0, 1], got {cfl_safety}")
@@ -240,25 +214,23 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     substep_courant: float = float("inf"),
     hermite_chunk: int = 1,
 ) -> KRMHDFields:
-    """
-    JIT-compiled multirate step (scheme="lawson_rk4_multirate"); see the module docstring.
+    """Jitted multirate step (scheme="lawson_rk4_multirate"); see the module docstring.
 
-    Takes the arguments of _gandalf_step_lawson_rk4_jit, plus:
-        substep_courant: C·min(Δx, Δy, Δz), a scalar or one value per slice
-            in the order of streaming_eigenvalues. Slice j takes
-            n_j = ceil(dt·v_j / substep_courant_j) substeps (_substep_counts).
-            The default, inf, gives one substep per slice: the lawson_rk4 step.
-        hermite_chunk: Slices advanced together (static, default 1). The
-            slices are sorted by speed, and a chunk takes the substeps of its
-            fastest slice, so a chunk larger than one buys batching with
-            extra substeps.
+    Takes _gandalf_step_lawson_rk4_jit's arguments, plus:
+        substep_courant: C·min(Δx, Δy, Δz), a scalar or one value per slice in the
+            order of streaming_eigenvalues; slice j takes
+            n_j = ceil(dt·v_j / substep_courant_j) substeps (_substep_counts). The
+            default, inf, gives one substep per slice: the lawson_rk4 step.
+        hermite_chunk: Slices advanced together (static). The slices are sorted by
+            substep count and a chunk takes the substeps of its fastest slice, so a
+            chunk above one buys batching with extra substeps.
 
-    The step runs in place like lawson_rk4's in-place path: one g-sized buffer
-    holds g, then the slices, then g^(n+1).
+    The step always runs in place, like lawson_rk4's in-place path: one g-sized
+    buffer holds g, then the slices, then g^(n+1). The eigensystem must be real
+    and well conditioned, as for lawson_rk4 (compute_streaming_eigensystem).
 
-    The eigensystem must meet lawson_rk4's conditions: real and well
-    conditioned. At Λ = 1 with odd M, T is defective and
-    compute_streaming_eigensystem raises a ValueError (Issue #192).
+    Raises:
+        ValueError: If the eigensystem is complex.
     """
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
@@ -289,8 +261,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             _slice_courant_speeds(grads[0], sqrt_beta * lam), dt, substep_courant
         )
 
-        # Sort the slices by substeps, so that a chunk holds slices of one rate
-        # class. Reordering the eigenpairs leaves T = P·diag(λ)·P⁻¹ unchanged.
+        # Sorted by substeps, a chunk holds one rate class; T = P·diag(λ)·P⁻¹ is unchanged.
         order = jnp.argsort(counts)
         lam, counts = lam[order], counts[order]
         P, P_inv = P[:, order], P_inv[order, :]
@@ -313,8 +284,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
                 )
 
             def substep(i: Array, h: Array) -> Array:
-                # The Lawson-RK4 stages of _lawson_rk4_step, with
-                # Φ and Ψ at t + (i, i + 1/2, i + 1)·dt/n.
+                # _lawson_rk4_step's stages, Φ and Ψ at t + (i, i + 1/2, i + 1)·dt/n.
                 i_real = i.astype(real)
                 grads_start = _stage_gradients(grads, i_real / n_real)
                 grads_mid = _stage_gradients(grads, (i_real + 0.5) / n_real)
