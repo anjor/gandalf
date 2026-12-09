@@ -35,19 +35,16 @@ class KRMHDState(BaseModel):
     z_plus = φ + A∥ and z_minus = φ - A∥ are [Nz, Ny, Nx//2+1] in Fourier space,
     with linear parts ∂ξ±/∂t = ±∂z ξ±: ξ⁺ propagates toward -z, ξ⁻ toward +z
     (elsasser_rhs). g is [Nz, Ny, Nx//2+1, M+1], g_0..g_M on physicists' Hermite
-    polynomials H_m(v∥/v_th) with Maxwellian weight exp(-v∥²/v_th²); the
-    timestepper moves the moment axis first for g_rhs. Fields satisfy
-    f(-k) = f*(k) (see enforce_hermitian_state); ∇·B = 0 holds by construction.
+    polynomials H_m(v∥/v_th) with Maxwellian weight exp(-v∥²/v_th²). Fields
+    satisfy f(-k) = f*(k) (see enforce_hermitian_state).
 
     beta_i = 8πn_iT_i/B₀², v_th = √(2T_i/m_i). nu is the hyper-collision
-    coefficient: the timestepper damps g_m (m ≥ 2) by exp(-ν·(m/M)^n·dt).
+    coefficient: g_m (m ≥ 2) is damped at the rate ν·(m/M)^n (gandalf_step).
     Lambda is the Λ of the streaming matrix (g_rhs).
 
     δn_e and δB∥ are not evolved: they are diagnostics of the Λ± Hermite
     hierarchies (thesis; dne_dbpar.cu in the original GANDALF), not yet
     implemented here.
-
-    References: Elsasser (1950) Phys. Rev. 79:183; Boldyrev (2006) PRL 96:115002.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -109,9 +106,7 @@ G_RHS_IN_PLACE_GROUP = 8
 
 
 def _krmhd_state_flatten(state: KRMHDState):
-    """Pytree children: z_plus, z_minus, g, grid (itself a pytree).
-
-    Aux data: M, beta_i, v_th, nu, Lambda, time. Aux data is static, so a new
+    """Aux data: M, beta_i, v_th, nu, Lambda, time. Aux data is static, so a new
     value of any of them retraces a jitted function of the state.
     """
     children = (state.z_plus, state.z_minus, state.g, state.grid)
@@ -120,7 +115,6 @@ def _krmhd_state_flatten(state: KRMHDState):
 
 
 def _krmhd_state_unflatten(aux_data, children):
-    """Rebuild the state from its pytree parts, passing the arrays through as-is."""
     M, beta_i, v_th, nu, Lambda, time = aux_data
     z_plus, z_minus, g, grid = children
     return KRMHDState(
@@ -157,9 +151,8 @@ def poisson_bracket_3d(
 ) -> Array:
     """{f, g} = ẑ·(∇f × ∇g) = ∂x f·∂y g - ∂y f·∂x g on every z-plane, 2/3-dealiased.
 
-    4 inverse FFTs and 1 forward. Antisymmetric and bilinear; on a periodic
-    domain ∫ f·{f, g} dx = 0. The dealiasing is required for stability. f, g,
-    dealias_mask and the result are [Nz, Ny, Nx//2+1].
+    4 inverse FFTs and 1 forward. f, g, dealias_mask and the result are
+    [Nz, Ny, Nx//2+1].
     """
     df_dx_fourier = derivative_x(f_fourier, kx)
     df_dy_fourier = derivative_y(f_fourier, ky)
@@ -184,8 +177,7 @@ def poisson_bracket_3d(
 def physical_to_elsasser(phi: Array, A_parallel: Array) -> tuple[Array, Array]:
     """ξ⁺ = φ + A∥, ξ⁻ = φ - A∥; KRMHDState.phi and KRMHDState.A_parallel invert it.
 
-    Inputs of any equal shape. ξ± diagonalize the linear Alfvén dynamics
-    (elsasser_rhs), and E = ¼∫(|∇⊥ξ⁺|² + |∇⊥ξ⁻|²)dx (energy).
+    Inputs of any equal shape.
 
     Raises:
         AssertionError: if the shapes differ.
@@ -201,11 +193,11 @@ def physical_to_elsasser(phi: Array, A_parallel: Array) -> tuple[Array, Array]:
 def enforce_hermitian_state(state: KRMHDState) -> KRMHDState:
     """Project ξ± and every g_m onto Hermitian kx=0 (and even-Nx Nyquist) planes.
 
-    spectral.enforce_hermitian makes f(kx, -ky, -kz) = f*(kx, ky, kz) there; φ
-    and A∥ follow. Real-space fields are unchanged, since irfftn already drops
-    the anti-Hermitian part: this corrects what Fourier-space diagnostics see.
-    Use it on states written before the forcing fix (Issues #156, #165) or after
-    setting Fourier entries directly. Scalars are unchanged.
+    spectral.enforce_hermitian makes f(kx, -ky, -kz) = f*(kx, ky, kz) there.
+    Real-space fields are unchanged, since irfftn already drops the
+    anti-Hermitian part: this corrects what Fourier-space diagnostics see. Use it
+    on states written before the forcing fix (Issues #156, #165) or after setting
+    Fourier entries directly.
     """
     Nx = state.grid.Nx
     return KRMHDState(
@@ -354,10 +346,7 @@ def z_minus_rhs(
     Ny: int,
     Nx: int,
 ) -> Array:
-    """∂ξ⁻/∂t = ½k⊥⁻²[{ξ⁻, -k⊥²ξ⁺} + {ξ⁺, -k⊥²ξ⁻} + k⊥²{ξ⁻, ξ⁺}] - ∂∥ξ⁻ + η∇²ξ⁻.
-
-    z_plus_rhs with ξ⁺ and ξ⁻ swapped and the parallel gradient's sign flipped.
-    """
+    """∂ξ⁻/∂t = ½k⊥⁻²[{ξ⁻, -k⊥²ξ⁺} + {ξ⁺, -k⊥²ξ⁻} + k⊥²{ξ⁻, ξ⁺}] - ∂∥ξ⁻ + η∇²ξ⁻."""
     return elsasser_rhs(z_plus, z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx)[1]
 
 @partial(jax.jit, static_argnames=("Nz", "Ny", "Nx", "closure"))
@@ -390,9 +379,8 @@ def g_rhs(
         (T g)ₘ = √((m+1)/2)·gₘ₊₁ + √(m/2)·gₘ₋₁       (m ≥ 2)
     The closure supplies the unretained gₘ₊₁ at m = M: 0 ("zero") or gₘ₋₁
     ("symmetric", M ≥ 2). It enters both the streaming term and the {Ψ, ·}
-    field-line part of ∇∥. At M = 1 the zero closure gives
-    (T g)₁ = (1 - 1/Λ)/√2·g₀ (Issue #193). Collisions are not included; the
-    timestepper applies them.
+    field-line part of ∇∥. Collisions are not included; the timestepper applies
+    them.
 
     g is moment-major [M+1, Nz, Ny, Nx//2+1]. grads, if given, is
     phi_psi_gradients(z_plus, z_minus, ...), as elsasser_nonlinear returns it.
@@ -520,12 +508,11 @@ def initialize_hermite_moments(
     perturbation_amplitude: float = 0.0,
     seed: int = 42,
 ) -> Array:
-    """Hermite moments [Nz, Ny, Nx//2+1, M+1] (complex64): zero, or noise in g_1.
+    """Hermite moments [Nz, Ny, Nx//2+1, M+1], zero or noise in g_1.
 
-    g_0 is the density moment δn/n and g_1 the parallel velocity u∥. g_1 is the
-    rfftn of real-space Gaussian noise of standard deviation
-    perturbation_amplitude, projected onto the 2/3 band. Amplitude 0 gives the
-    Maxwellian equilibrium g = 0. The noise is drawn and selected with jnp.where
+    complex64, or complex128 under jax_enable_x64. g_1 is the rfftn of
+    real-space Gaussian noise of standard deviation perturbation_amplitude,
+    projected onto the 2/3 band. The noise is drawn and selected with jnp.where
     whatever the amplitude, so the function vmaps over perturbation_amplitude
     and seed (Issue #83). v_th is unused.
     """
@@ -567,8 +554,7 @@ def initialize_alfven_wave(
 
     The mode sits at the grid wavenumber nearest (kx_mode, ky_mode, kz_mode);
     these are wavenumbers, not mode numbers. φ and A∥ in quadrature give
-    |ξ̂⁺| = |ξ̂⁻|: equal counter-propagating Alfvén waves, each with ω = k∥v_A.
-    g is initialize_hermite_moments with g_1 noise of 0.01·amplitude.
+    |ξ̂⁺| = |ξ̂⁻|. g is initialize_hermite_moments with g_1 noise of 0.01·amplitude.
 
     A mode on the kx=0 (or Nyquist) plane is stored together with its conjugate
     partner (kx, -ky, -kz), so it has the real-space amplitude and energy of a
@@ -584,10 +570,6 @@ def initialize_alfven_wave(
     phi = phi.at[ikz, iky, ikx].set(amplitude * 1.0j)
     A_parallel = A_parallel.at[ikz, iky, ikx].set(amplitude * 1.0)
 
-    # On the kx=0 (and even-Nx Nyquist) plane the partner (kx, -ky, -kz) of an
-    # entry a is stored, so set it to a* too (Issue #165): 2·enforce_hermitian(f)
-    # is the rfftn of the wave (2|a|/N)·cos(k·x + arg a) a kx > 0 entry gives. A
-    # self-conjugate entry becomes 2·Re(a), since only the cosine survives there.
     on_paired_plane = (ikx == 0) | ((grid.Nx % 2 == 0) & (ikx == grid.Nx // 2))
     phi = jnp.where(on_paired_plane, 2.0 * enforce_hermitian(phi, grid.Nx), phi)
     A_parallel = jnp.where(
@@ -691,7 +673,6 @@ def initialize_random_spectrum(
 
     z_plus, z_minus = physical_to_elsasser(phi, A_parallel)
 
-    # fold_in gives g a seed independent of the phase draws.
     g_key = jax.random.fold_in(jax.random.PRNGKey(seed), 1)
     g_seed = int(jax.random.randint(g_key, (), 0, 2**31 - 1))
     g = initialize_hermite_moments(
@@ -720,16 +701,13 @@ def energy(state: KRMHDState) -> Dict[str, float]:
         E_kin = ½·Σ_k k⊥²|φ̂|²/(Nx·Ny),   E_mag = ½·Σ_k k⊥²|Â∥|²/(Nx·Ny)
         E_total = E_kin + E_mag = ¼·Σ_k k⊥²(|ξ̂⁺|² + |ξ̂⁻|²)/(Nx·Ny)
 
-    summed over every kz plane, with φ̂, Â∥ the unnormalized rfftn. Each kx > 0
-    plane counts twice for its missing negative kx, except the Nyquist plane,
-    which is found as kx == Nx//2 and so only when Lx = 2π. This is the original
-    GANDALF's normalization, not the volume integral of the real-space field:
-    initialize_orszag_tang gives E_total = 4 (thesis Fig. 3.1).
+    summed over every kz plane, with φ̂, Â∥ the unnormalized rfftn. This is the
+    original GANDALF's normalization, not the volume integral of the real-space
+    field: initialize_orszag_tang gives E_total = 4 (thesis Fig. 3.1) at
+    Lx = Ly = 2π and Nx = Ny.
 
     It leaves out every Hermite moment; for kinetic runs use
-    diagnostics.hermite_moment_energy, since a steady fluid sector does not
-    imply a steady kinetic one. δB∥ is not evolved (see KRMHDState), so there
-    is no compressive term.
+    diagnostics.hermite_moment_energy.
     """
     grid = state.grid
 
@@ -783,14 +761,12 @@ def initialize_orszag_tang(
         ξ⁺ = -2cos(kx·x) + cos(2kx·x),   ξ⁻ = -2cos(kx·x) - cos(2kx·x) - 4cos(ky·y)
 
     with kx = 2π/Lx and ky = 2π/Ly. The Fourier coefficients are the original
-    GANDALF's (init_func.cu:111-141) times Nx, because cuFFT's inverse is
-    unnormalized and JAX's divides by N. energy() then gives E_total = 4
-    (thesis Fig. 3.1) when Nx = Ny, while the real-space fields are the ones
-    above divided by Ny·Nz. B0 is unused: A∥ has the thesis amplitude.
+    GANDALF's (init_func.cu:111-141) times Nx, so energy() gives E_total = 4
+    (thesis Fig. 3.1) when Nx = Ny and Lx = Ly = 2π; the real-space fields are
+    the ones above divided by Ny·Nz. B0 is unused: A∥ has the thesis amplitude.
 
-    g = 0, the fluid limit; M = 0 with eta = nu = 0 is the exact energy
-    conservation benchmark. Nz = 2 is the smallest grid. The modes are not
-    dealiased; they lie inside the 2/3 band once Nx ≥ 8 and Ny ≥ 4.
+    g = 0, the fluid limit. The modes are not dealiased; they lie inside the 2/3
+    band once Nx ≥ 8 and Ny ≥ 4.
 
     Reference: Orszag & Tang (1979) J. Fluid Mech. 90:129.
     """

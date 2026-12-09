@@ -18,9 +18,9 @@ step H of scheme="lawson_rk4_multirate":
 
 docs/multirate_slices_study.md ("The scheme") derives the following and
 measures stability, order, conservation and cost. The scheme is second order,
-like z±, and at n_j = 1 it is lawson_rk4's step to round-off, which a linear
-interpolant would not give. Interpolating z± also interpolates the Alfvén phase
-exp(±i k_z t), with relative error below 0.008·(k_z H)³: at most 0.2% at C = 0.3.
+like z±, and at n_j = 1 it is lawson_rk4's step to round-off. Interpolating z±
+also interpolates the Alfvén phase exp(±i k_z t), with relative error below
+0.008·(k_z H)³: at most 0.2% at C = 0.3.
 C ≤ 0.955 keeps every substep inside RK4's limit h_j·ρ_j ≤ 2√2 for a frozen
 flow. H must still satisfy the Elsasser and v_A terms of
 compute_cfl_timestep(mode="multirate"): z± use midpoint RK2, which needs
@@ -56,9 +56,6 @@ from krmhd.timestepping import (
     slice_advection_radius,
 )
 
-# Cap on one slice's substeps in a macro step. Within the Elsasser Courant limit
-# a slice needs at most about 1 + √β_i·max|λ_j| (about 12 at β_i = 1, M = 64);
-# the cap only bounds the loop when the fields blow up.
 MAX_SUBSTEPS = 4096
 
 # Relative slack on the Courant rule, so that round-off in v_j does not add a
@@ -256,7 +253,6 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             _slice_courant_speeds(grads[0], sqrt_beta * lam), dt, substep_courant
         )
 
-        # Sorted by substeps, a chunk holds one rate class; T = P·diag(λ)·P⁻¹ is unchanged.
         order = jnp.argsort(counts)
         lam, counts = lam[order], counts[order]
         P, P_inv = P[:, order], P_inv[order, :]
@@ -279,7 +275,6 @@ def _gandalf_step_lawson_rk4_multirate_jit(
                 )
 
             def substep(i: Array, h: Array) -> Array:
-                # _lawson_rk4_step's stages, Φ and Ψ at t + (i, i + 1/2, i + 1)·dt/n.
                 i_real = i.astype(real)
                 grads_start = _stage_gradients(grads, i_real / n_real)
                 grads_mid = _stage_gradients(grads, (i_real + 0.5) / n_real)
@@ -311,7 +306,6 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             g = advance(g, n_full * chunk, rem)
         g_new = _apply_moment_matrix_in_place(g, P)
 
-    # Resistive and k_z damping of z± and g, and the 2/3 mask on g, once per macro step.
     z_plus_new, z_minus_new, g_new = _post_step_dissipation(
         z_plus_undamped, z_minus_undamped, g_new, dt, kx, ky, kz, dealias_mask, eta,
         Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,

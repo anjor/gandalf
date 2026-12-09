@@ -184,12 +184,11 @@ HERMITE_CLOSURES: tuple[str, ...] = ("zero", "symmetric")
 
 # In place (Issue #186), the lawson_rk4 slice step, physics.g_rhs and imex_solve
 # work on a slice, eight moments or a k_z plane at a time, so their temporaries
-# do not grow with M. It is slower on a GPU (A100, 128³, M = 128: imex_rk222
-# 0.93 s/step against 0.25 s, lawson_rk4 0.37 s against 0.32 s), so:
+# do not grow with M. It is slower on a GPU, so:
 # - None: on a device that reports its memory, in place when
-#   ALL_AT_ONCE_G_BUFFERS g-sized buffers exceed its limit; on the CPU, above
-#   CPU_IN_PLACE_ENTRIES entries, where in place is as fast or faster.
-# - An int: in place above that many entries on any device (tests force 0 or 2**62).
+#   ALL_AT_ONCE_G_BUFFERS g-sized buffers exceed its limit; otherwise above
+#   CPU_IN_PLACE_ENTRIES entries.
+# - An int: in place above that many entries on any device.
 # jit reads it at trace time: set it before the first step or call jax.clear_caches().
 HERMITE_IN_PLACE_ENTRIES: Optional[int] = None
 
@@ -318,16 +317,13 @@ def compute_streaming_eigensystem(
 ) -> tuple[Array, Array, Array, Array]:
     """(T, λ, P, P⁻¹) with T = P·diag(λ)·P⁻¹, for the Lawson schemes.
 
-    The Lawson schemes step in T's eigenbasis. Symmetric T uses eigh (P⁻¹ = Pᵀ),
-    any other T eig. The JAX arrays are in the default float precision of the
-    call (float32, or float64 under jax_enable_x64); the cache is keyed on it
-    (Issue #194).
+    The JAX arrays are in the default float precision of the call (float32, or
+    float64 under jax_enable_x64); the cache is keyed on it (Issue #194).
 
     Raises:
         ValueError: If T has complex eigenvalues (as for some 0 < Λ < 1; Λ < 0
             gives real ones), or if cond(P) > _MAX_EIGENVECTOR_COND, as at Λ = 1
-            with odd M, where T is defective (Issue #192). Both Lawson schemes
-            then refuse to step.
+            with odd M, where T is defective (Issue #192).
     """
     return _streaming_eigensystem(M, Lambda, closure, jnp.result_type(float))
 
@@ -367,14 +363,12 @@ def _streaming_eigensystem(
     return jnp.array(T), jnp.array(eigenvalues), jnp.array(P), jnp.array(P_inv)
 
 
-# (M, hyper_n) take a handful of values; the bound guards against sweeps.
 @lru_cache(maxsize=32)
 def _damping_diag(M: int, hyper_n: int) -> "np.ndarray":
     """Hyper-collision rates normalized to 1 at m = M, a read-only float64 (M+1,) array.
 
     Entry m is -(m/M)^hyper_n for m ≥ 2 and 0 for m = 0, 1 (particle number and
-    momentum conserved). The IMEX D is diag(ν·_damping_diag), the rate the Lawson
-    path applies as exp(-ν·(m/M)^n·dt).
+    momentum conserved).
     """
     m = np.arange(M + 1, dtype=np.float64)
     if M >= 2:
@@ -482,8 +476,7 @@ def imex_factor(
     default, complex128 under JAX's x64 mode (no separate switch for the solve).
     In complex64 at M = 128 the relative forward error of imex_solve is below
     2e-7 for √β_i·k_z·dt ≤ 1 and below 7e-7 up to √β_i·k_z·dt = 30, for both
-    closures and Λ ∈ {1, ±√5, 0.5}. The batched dense LU it replaced reached
-    2.2e-6 there (Issue #140).
+    closures and Λ ∈ {1, ±√5, 0.5}.
     """
     upper, lower = _streaming_diagonals(M, Lambda, closure, kz.dtype)
     dt_gamma = dt * gamma
@@ -510,9 +503,8 @@ def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
     """Solve (I - γ·dt·L)·x = rhs at every Fourier point, with factors from imex_factor.
 
     rhs is moment-major, (M+1, Nz, Ny, Nx//2+1); x has its shape and the dtype
-    rhs promotes to with the factors. Both O(M) sweeps run over m, each step
-    reading one contiguous (Nz, Ny, Nx//2+1) slab. When advance_in_place(rhs)
-    (Issue #186), the solve runs one k_z plane at a time and overwrites rhs.
+    rhs promotes to with the factors. When advance_in_place(rhs) (Issue #186),
+    the solve runs one k_z plane at a time and overwrites rhs.
     """
     if advance_in_place(rhs):
 

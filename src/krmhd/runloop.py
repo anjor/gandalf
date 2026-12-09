@@ -1,6 +1,5 @@
 """Device-resident multi-step run loop (Issue #188).
 
-gandalf_step returns to the host every step, so a driver waits on each one.
 DeviceLoop runs many steps in one jitted lax.fori_loop. Each step adds forcing
 drawn on the device from the carried PRNG key, runs the jitted kernel
 gandalf_step calls, folds the step into the Accounting hook's accumulator, and
@@ -370,8 +369,7 @@ class DeviceLoop:
             nu=nu,
         )
         self._acc0 = () if config.accounting is None else config.accounting.init
-        self._snapshot_g: Optional[Array] = None  # loop.state's g until the next advance()
-        # Wavenumbers, eigensystem and dt in z±'s real dtype (module docstring, Precision).
+        self._snapshot_g: Optional[Array] = None
         real = jnp.finfo(state.z_plus.dtype).dtype
         self._grid = _cast_floats(state.grid, real)
         self._meta = dict(
