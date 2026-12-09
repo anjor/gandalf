@@ -210,6 +210,16 @@ def vary_like(y: Any, x: Any) -> Any:
     return jax.lax.pvary(y, vma) if vma else y
 
 
+def scratch_like(x: Array, dtype: Any = None) -> Array:
+    """A buffer shaped like x, of dtype (x's by default), for a loop to overwrite whole.
+
+    It is 0·x rather than zeros. XLA merges equal zero buffers into one, copies
+    it for each loop that writes it and may make those copies early, so four
+    in-place g_rhs calls in one step held four zero copies of g at once.
+    """
+    return (0 * x).astype(dtype or x.dtype)
+
+
 def advance_in_place(g: Any, buffers: int = ALL_AT_ONCE_G_BUFFERS, extra_bytes: int = 0) -> bool:
     """Whether g (an array, tracer or jax.ShapeDtypeStruct) is advanced in place.
 

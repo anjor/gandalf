@@ -26,7 +26,7 @@ from krmhd.spectral import (
     irfftn_batched,
     _rfft_paired_planes,
 )
-from krmhd.hermite import advance_in_place, compute_streaming_matrix, vary_like
+from krmhd.hermite import advance_in_place, compute_streaming_matrix, scratch_like, vary_like
 
 
 class KRMHDState(BaseModel):
@@ -487,7 +487,7 @@ def g_rhs(
         zero = vary_like(jnp.zeros_like(dphi_dx), g)  # gradient of g₋₁
         dtype = jnp.result_type(g, z_plus, z_minus, kx, ky, kz)  # as the batched path
         if acc is None:
-            start = vary_like(jnp.zeros(g.shape, dtype), g)
+            start = scratch_like(g, dtype)
         else:  # the dtype of acc + scale·∂g/∂t, as below
             start = acc.astype(jnp.result_type(acc, scale, dtype))
         carry = (start, ((zero, zero), gradient(g[0])))
