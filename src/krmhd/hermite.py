@@ -489,7 +489,7 @@ def imex_factor(
         q = a_mm + a2_coupling_m / q_next
         return q, q
 
-    q_M = jnp.broadcast_to(diagonal[M], a.shape)
+    q_M = jnp.full_like(a, diagonal[M])  # varies over a mesh as a does
     _, q_below = jax.lax.scan(pivot, q_M, (diagonal[:M], a2_coupling), reverse=True)
     q = jnp.concatenate([q_below, q_M[None]])  # (M+1, Nz)
 
