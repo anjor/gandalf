@@ -51,6 +51,7 @@ from krmhd.timestepping import (
     _collision_factors,
     _elsasser_midpoint,
     _post_step_dissipation,
+    _real_eigenbasis,
     _slice_advection_rhs,
     slice_advection_radius,
 )
@@ -242,15 +243,9 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     if M == 0:
         g_new = fields.g
     else:
-        P = streaming_P_T.T
-        P_inv = streaming_P_inv_T.T
-        lam = streaming_eigenvalues
-        if any(jnp.iscomplexobj(a) for a in (lam, P, P_inv)):
-            raise ValueError(
-                "scheme='lawson_rk4_multirate' needs a real eigensystem of the "
-                "streaming matrix T, but it is complex (T has complex eigenvalues "
-                "for Lambda < 1). Use scheme='imex_rk222' or 'imex_ars343'."
-            )
+        lam, P, P_inv = _real_eigenbasis(
+            "lawson_rk4_multirate", streaming_eigenvalues, streaming_P_T, streaming_P_inv_T
+        )
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
         real = jnp.real(fields.z_plus).dtype

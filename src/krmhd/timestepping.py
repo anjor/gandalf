@@ -393,6 +393,20 @@ def _gandalf_step_lawson_rk4_jit(
     )(*args)
 
 
+def _real_eigenbasis(
+    scheme: str, eigenvalues: Array, P_T: Array, P_inv_T: Array
+) -> Tuple[Array, Array, Array]:
+    """(λ, P, P⁻¹) from a Lawson kernel's P.T, P⁻¹.T; ValueError at trace time unless real."""
+    P, P_inv = P_T.T, P_inv_T.T
+    if any(jnp.iscomplexobj(a) for a in (eigenvalues, P, P_inv)):
+        raise ValueError(
+            f"scheme={scheme!r} needs a real eigensystem of the streaming "
+            "matrix T, but it is complex (T has complex eigenvalues for "
+            "Lambda < 1). Use scheme='imex_rk222' or 'imex_ars343'."
+        )
+    return eigenvalues, P, P_inv
+
+
 def _collision_factors(M: int, nu: float, hyper_n: int, dt: float, dtype) -> Array:
     """Hyper-collision factors exp(-ν·(m/M)^n·dt) for m ≥ 2 and 1 for m = 0, 1; shape [M+1], needs M ≥ 2.
 
@@ -571,18 +585,9 @@ def _lawson_rk4_step(
         # Static branch. Pure fluid: the Hermite RHS is zero.
         g_new = fields.g * uniform_damping
     else:
-        P = streaming_P_T.T
-        P_inv = streaming_P_inv_T.T
-        if any(
-            jnp.iscomplexobj(a) for a in (streaming_eigenvalues, P, P_inv)
-        ):
-            # Dtypes are static, so this check runs at trace time.
-            raise ValueError(
-                "scheme='lawson_rk4' needs a real eigensystem of the streaming "
-                "matrix T, but it is complex (T has complex eigenvalues for "
-                "Lambda < 1). Use scheme='imex_rk222' or 'imex_ars343'."
-            )
-        lam = streaming_eigenvalues  # real, checked above
+        lam, P, P_inv = _real_eigenbasis(
+            "lawson_rk4", streaming_eigenvalues, streaming_P_T, streaming_P_inv_T
+        )
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
