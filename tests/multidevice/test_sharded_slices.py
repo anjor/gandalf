@@ -166,9 +166,8 @@ def test_sharded_step_makes_two_all_to_alls(n_devices, M, hermite_chunk):
         _, lam, P, P_inv = compute_streaming_eigensystem(M, state.Lambda, "zero")
         hlo = _gandalf_step_lawson_rk4_jit.lower(
             place_on_mesh(_fields_from_state(state), mesh), 3e-3, grid.kx, grid.ky, grid.kz,
-            grid.dealias_mask, 2.0, 1.0, state.beta_i, 1.0, state.Lambda, M, grid.Nz, grid.Ny,
-            grid.Nx, 2, 2, streaming_eigenvalues=lam, streaming_P_T=P.T,
-            streaming_P_inv_T=P_inv.T, hermite_chunk=hermite_chunk, mesh=mesh,
+            grid.dealias_mask, 2.0, state.beta_i, 1.0, M, grid.Nz, grid.Ny, grid.Nx, 2, 2,
+            eigenvalues=lam, P=P, P_inv=P_inv, hermite_chunk=hermite_chunk, mesh=mesh,
         ).compile().as_text()
         assert _collectives(hlo) == ["all-to-all", "all-to-all"]
 

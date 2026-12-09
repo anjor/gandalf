@@ -2691,8 +2691,8 @@ def test_imex_step_memory(scheme, bound):
     )
     compiled = step.lower(
         fields, 1e-3, S((Nx // 2 + 1,), real), S((Ny,), real), S((Nz,), real),
-        S((Nz, Ny, Nx // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, 1.0, math.sqrt(5.0),
-        M, Nz, Ny, Nx, 2, 3, eta_z=0.0, hyper_rz=1, closure="zero",
+        S((Nz, Ny, Nx // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, M, Nz, Ny, Nx, 2, 3,
+        Lambda=math.sqrt(5.0),
     ).compile()
     stats = compiled.memory_analysis()
     peak = (stats.argument_size_in_bytes + stats.output_size_in_bytes
@@ -2724,17 +2724,16 @@ def test_split_inverse_ffts_keep_the_step_peak(scheme, hermite_in_place, monkeyp
         g=S((M + 1, N, N, N // 2 + 1), cplx), time=S((), real),
     )
     args = (fields, 1e-3, S((N // 2 + 1,), real), S((N,), real), S((N,), real),
-            S((N, N, N // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, 1.0, math.sqrt(5.0), M, N, N, N, 2, 6)
+            S((N, N, N // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, M, N, N, N, 2, 6)
     if scheme == "lawson_rk4":
         step, kw = _gandalf_step_lawson_rk4_jit, dict(
-            streaming_eigenvalues=S((M + 1,), real), streaming_P_T=S((M + 1, M + 1), real),
-            streaming_P_inv_T=S((M + 1, M + 1), real))
+            eigenvalues=S((M + 1,), real), P=S((M + 1, M + 1), real), P_inv=S((M + 1, M + 1), real))
     else:
-        step, kw = _gandalf_step_imex222_jit, {}
+        step, kw = _gandalf_step_imex222_jit, dict(Lambda=math.sqrt(5.0))
 
     def peak() -> int:
         jax.clear_caches()
-        stats = step.lower(*args, eta_z=0.0, hyper_rz=1, closure="zero", **kw).compile().memory_analysis()
+        stats = step.lower(*args, **kw).compile().memory_analysis()
         return (stats.argument_size_in_bytes + stats.output_size_in_bytes
                 + stats.temp_size_in_bytes - stats.alias_size_in_bytes)
 

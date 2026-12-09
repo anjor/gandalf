@@ -164,9 +164,7 @@ def _krmhd_rhs_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
-    nu: float,
     Lambda: float,
     M: int,
     Nz: int,
@@ -217,9 +215,7 @@ def krmhd_rhs(
         grid.kz,
         grid.dealias_mask,
         eta,
-        v_A,
         state.beta_i,
-        state.nu,
         state.Lambda,
         state.M,
         grid.Nz,
@@ -304,8 +300,7 @@ def _slice_advection_rhs(
 @partial(
     jax.jit,
     static_argnames=[
-        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure", "hermite_chunk",
-        "mesh",
+        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "hermite_chunk", "mesh",
     ],
 )
 def _gandalf_step_lawson_rk4_jit(
@@ -316,10 +311,8 @@ def _gandalf_step_lawson_rk4_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -328,10 +321,10 @@ def _gandalf_step_lawson_rk4_jit(
     hyper_n: int = 1,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
-    streaming_eigenvalues: Array = None,
-    streaming_P_T: Array = None,
-    streaming_P_inv_T: Array = None,
-    closure: str = "zero",
+    *,
+    eigenvalues: Array,
+    P: Array,
+    P_inv: Array,
     hermite_chunk: int | None = None,
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
@@ -374,8 +367,7 @@ def _gandalf_step_lawson_rk4_jit(
       and compute_streaming_eigensystem raises for cond(P) > 1e3 (Issue #192).
       Use an IMEX scheme there, or Λ ≠ 1.
 
-    streaming_eigenvalues, streaming_P_T = P.T and streaming_P_inv_T = P⁻¹.T come
-    from compute_streaming_eigensystem.
+    eigenvalues, P and P_inv: λ, P and P⁻¹ from compute_streaming_eigensystem.
     hermite_chunk (static): slices advanced together in place. None: one at a
     time when hermite.advance_in_place(g), all at once otherwise. Results agree
     to round-off.
@@ -389,8 +381,7 @@ def _gandalf_step_lawson_rk4_jit(
         hyper_rz=hyper_rz, hermite_chunk=hermite_chunk, mesh=mesh,
     )
     return _on_mesh(
-        step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z,
-        streaming_eigenvalues, streaming_P_T, streaming_P_inv_T,
+        step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z, eigenvalues, P, P_inv
     )
 
 
@@ -537,9 +528,9 @@ def _lawson_rk4_step(
     beta_i: float,
     nu: float,
     eta_z: float,
-    streaming_eigenvalues: Array,
-    streaming_P_T: Array,
-    streaming_P_inv_T: Array,
+    lam: Array,
+    P: Array,
+    P_inv: Array,
     *,
     M: int,
     Nz: int,
@@ -575,7 +566,6 @@ def _lawson_rk4_step(
     if M == 0:
         g_new = fields.g * uniform_damping
     else:
-        lam, P, P_inv = streaming_eigenvalues, streaming_P_T.T, streaming_P_inv_T.T
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
@@ -795,10 +785,8 @@ def _gandalf_step_imex222_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -807,6 +795,8 @@ def _gandalf_step_imex222_jit(
     hyper_n: int,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
+    *,
+    Lambda: float,
     closure: str = "zero",
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
@@ -1023,10 +1013,8 @@ def _gandalf_step_imex343_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -1035,6 +1023,8 @@ def _gandalf_step_imex343_jit(
     hyper_n: int,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
+    *,
+    Lambda: float,
     closure: str = "zero",
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
@@ -1311,18 +1301,29 @@ def _validate_step_args(
     validate_mesh(mesh, scheme, state.M, state.grid.Nz)
 
 
+class _LawsonConstants(NamedTuple):
+    """Per-run arrays of a Lawson kernel: T's eigensystem and, for lawson_rk4_multirate,
+    substep_courant."""
+
+    eigenvalues: Array
+    P: Array
+    P_inv: Array
+    substep_courant: Array | None
+
+
 def _scheme_constants(
     state: KRMHDState, scheme: str, closure: str, substep_cfl: float | Tuple[float, ...] | Array
-) -> Tuple[Array, ...]:
-    """Per-run constants of the scheme's step kernel, for _scheme_step."""
+) -> _LawsonConstants | None:
+    """Per-run constants of the scheme's step kernel, for _scheme_step; None for IMEX."""
     if scheme not in _LAWSON_SCHEMES:
-        return ()
+        return None
     _, eigenvalues, P, P_inv = compute_streaming_eigensystem(state.M, state.Lambda, closure)
-    if scheme == "lawson_rk4":
-        return eigenvalues, P.T, P_inv.T
-    grid = state.grid
-    spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
-    return eigenvalues, P.T, P_inv.T, jnp.asarray(substep_cfl, dtype=float) * spacing
+    substep_courant = None
+    if scheme == "lawson_rk4_multirate":
+        grid = state.grid
+        spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
+        substep_courant = jnp.asarray(substep_cfl, dtype=float) * spacing
+    return _LawsonConstants(eigenvalues, P, P_inv, substep_courant)
 
 
 def _scheme_step(
@@ -1330,9 +1331,8 @@ def _scheme_step(
     fields: KRMHDFields,
     dt: float | Array,
     grid: SpectralGrid3D,
-    consts: Tuple[Array, ...],
+    consts: _LawsonConstants | None,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
     Lambda: float,
@@ -1350,30 +1350,23 @@ def _scheme_step(
     consts: _scheme_constants(state, scheme, closure, substep_cfl).
     """
     args = (
-        fields, dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, eta, v_A, beta_i, nu, Lambda,
-        M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n,
+        fields, dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, eta, beta_i, nu,
+        M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n, eta_z, hyper_rz,
     )
     if scheme == "imex_rk222":
-        return _gandalf_step_imex222_jit(
-            *args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure, mesh=mesh
-        )
+        return _gandalf_step_imex222_jit(*args, Lambda=Lambda, closure=closure, mesh=mesh)
     if scheme == "imex_ars343":
-        return _gandalf_step_imex343_jit(
-            *args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure, mesh=mesh
-        )
-    eigensystem = dict(
-        streaming_eigenvalues=consts[0], streaming_P_T=consts[1], streaming_P_inv_T=consts[2]
-    )
+        return _gandalf_step_imex343_jit(*args, Lambda=Lambda, closure=closure, mesh=mesh)
+    eigensystem = dict(eigenvalues=consts.eigenvalues, P=consts.P, P_inv=consts.P_inv)
     if scheme == "lawson_rk4":
         return _gandalf_step_lawson_rk4_jit(
-            *args, eta_z=eta_z, hyper_rz=hyper_rz, **eigensystem, closure=closure,
-            hermite_chunk=hermite_chunk, mesh=mesh,
+            *args, **eigensystem, hermite_chunk=hermite_chunk, mesh=mesh
         )
     from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
 
     return _gandalf_step_lawson_rk4_multirate_jit(
-        *args, eta_z=eta_z, hyper_rz=hyper_rz, **eigensystem, closure=closure,
-        substep_courant=consts[3], hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
+        *args, **eigensystem, substep_courant=consts.substep_courant,
+        hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
     )
 
 
@@ -1494,7 +1487,7 @@ def gandalf_step(
         raise ValueError(f"hermite_chunk must be >= 1 (got {hermite_chunk})")
     consts = _scheme_constants(state, scheme, closure, substep_cfl)
     new_fields = _scheme_step(
-        scheme, fields, dt, state.grid, consts, eta, v_A, state.beta_i, nu_effective,
+        scheme, fields, dt, state.grid, consts, eta, state.beta_i, nu_effective,
         state.Lambda, state.M, hyper_r, hyper_n, eta_z, hyper_rz, closure, mesh, hermite_chunk,
     )
 

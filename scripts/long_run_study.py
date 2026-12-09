@@ -159,9 +159,9 @@ def force(z_plus, z_minus, key, grid: SpectralGrid3D, cfg: Cfg):
 def step(fields: KRMHDFields, grid: SpectralGrid3D, cfg: Cfg) -> KRMHDFields:
     """gandalf_step(scheme="imex_rk222", nu=0, v_A=1): the kernel it calls."""
     return _gandalf_step_imex222_jit(
-        fields, cfg.dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, cfg.eta, 1.0, cfg.beta_i,
-        0.0, cfg.Lambda, cfg.M, grid.Nz, grid.Ny, grid.Nx, cfg.hyper_r, cfg.hyper_n,
-        eta_z=cfg.eta_z, hyper_rz=1, closure="zero",
+        fields, cfg.dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, cfg.eta, cfg.beta_i,
+        0.0, cfg.M, grid.Nz, grid.Ny, grid.Nx, cfg.hyper_r, cfg.hyper_n, cfg.eta_z,
+        Lambda=cfg.Lambda,
     )
 
 

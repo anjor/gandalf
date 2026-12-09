@@ -179,7 +179,7 @@ def _stage_gradients(
 @partial(
     jax.jit,
     static_argnames=[
-        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure", "hermite_chunk"
+        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "hermite_chunk"
     ],
 )
 def _gandalf_step_lawson_rk4_multirate_jit(
@@ -190,10 +190,8 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     kz: Array,
     dealias_mask: Array,
     eta: float,
-    v_A: float,
     beta_i: float,
     nu: float,
-    Lambda: float,
     M: int,
     Nz: int,
     Ny: int,
@@ -202,10 +200,10 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     hyper_n: int = 1,
     eta_z: float = 0.0,
     hyper_rz: int = 1,
-    streaming_eigenvalues: Array = None,
-    streaming_P_T: Array = None,
-    streaming_P_inv_T: Array = None,
-    closure: str = "zero",
+    *,
+    eigenvalues: Array,
+    P: Array,
+    P_inv: Array,
     substep_courant: float = float("inf"),
     hermite_chunk: int = 1,
 ) -> KRMHDFields:
@@ -213,7 +211,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
 
     Takes _gandalf_step_lawson_rk4_jit's arguments, plus:
         substep_courant: C·min(Δx, Δy, Δz), a scalar or one value per slice in the
-            order of streaming_eigenvalues; slice j takes
+            order of eigenvalues; slice j takes
             n_j = ceil(dt·v_j / substep_courant_j) substeps (_substep_counts). The
             default, inf, gives one substep per slice: the lawson_rk4 step.
         hermite_chunk: Slices advanced together (static). The slices are sorted by
@@ -234,7 +232,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     if M == 0:
         g_new = fields.g
     else:
-        lam, P, P_inv = streaming_eigenvalues, streaming_P_T.T, streaming_P_inv_T.T
+        lam = eigenvalues
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
         real = jnp.real(fields.z_plus).dtype
