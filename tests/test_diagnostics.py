@@ -1369,8 +1369,7 @@ class TestHermiteFlux:
         )
 
         args = (state.z_plus, state.z_minus, grid.kx, grid.ky, grid.kz, grid.dealias_mask)
-        dg_dt = g_rhs(g, *args, beta_i, Lambda, N, N, N, closure=closure)
-        rhs = [dg_dt[..., m] for m in range(M + 1)]
+        rhs = list(g_rhs(jnp.moveaxis(g, -1, 0), *args, beta_i, Lambda, N, N, N, closure=closure))
 
         # rfft weights: kx>0 counted twice, kx=0 (and Nyquist) once
         w = jnp.full(N // 2 + 1, 2.0).at[0].set(1.0).at[-1].set(1.0)[None, None, :]

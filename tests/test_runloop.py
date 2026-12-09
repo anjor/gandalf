@@ -252,7 +252,7 @@ def test_accounting_sees_step_inputs():
             injected + jnp.sum(jnp.abs(forced_zp) ** 2 - jnp.abs(before.z_plus) ** 2),
             n_dt + dt,
             after.time,
-            g0_before + jnp.sum(jnp.abs(before.g[..., 0] + increment.hermite) ** 2),
+            g0_before + jnp.sum(jnp.abs(before.g[0] + increment.hermite) ** 2),
         )
 
     zero = jnp.zeros(())

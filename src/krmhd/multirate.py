@@ -69,7 +69,7 @@ from krmhd.physics import KRMHDState
 from krmhd.timestepping import (
     RK4_IMAGINARY_AXIS_LIMIT,
     KRMHDFields,
-    _apply_moment_matrix,
+    _apply_moment_matrix_in_place,
     _collision_factors,
     _elsasser_midpoint,
     _perp_gradients,
@@ -339,18 +339,18 @@ def _gandalf_step_lawson_rk4_multirate_jit(
         chunk = min(hermite_chunk, M + 1)
 
         def advance(g: Array, j0: Array | int, size: int) -> Array:
-            h = jnp.moveaxis(jax.lax.dynamic_slice_in_dim(g, j0, size, axis=3), 3, 0)
+            h = jax.lax.dynamic_slice_in_dim(g, j0, size)
             n = jax.lax.dynamic_index_in_dim(counts, j0 + size - 1, keepdims=False)
             h = substeps(h, jax.lax.dynamic_slice_in_dim(lam, j0, size), n)
-            return jax.lax.dynamic_update_slice_in_dim(g, jnp.moveaxis(h, 0, 3), j0, axis=3)
+            return jax.lax.dynamic_update_slice_in_dim(g, h, j0, axis=0)
 
         dtype = jnp.result_type(fields.g, P, fields.z_plus, fields.z_minus, kx, ky, kz)
-        g = _apply_moment_matrix(fields.g.astype(dtype), P_inv)
+        g = _apply_moment_matrix_in_place(fields.g.astype(dtype), P_inv)
         n_full, rem = divmod(M + 1, chunk)
         g = jax.lax.fori_loop(0, n_full, lambda i, g: advance(g, i * chunk, chunk), g)
         if rem:
             g = advance(g, n_full * chunk, rem)
-        g_new = _apply_moment_matrix(g, P)
+        g_new = _apply_moment_matrix_in_place(g, P)
 
     # Resistive and k_z damping of z± and g, and the 2/3 mask on g, once per
     # macro step; the Hermite stages above sample the undamped z^(n+1).

@@ -319,13 +319,13 @@ class TestClosurePhysicsValidation:
         beta_i = 1.0
 
         # Set only g[2] = 1, all neighbors zero → no streaming coupling into g_2
-        g_m2 = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1), dtype=jnp.complex64)
-        g_m2 = g_m2.at[4, 5, 6, 2].set(1.0 + 0.0j)
+        g_m2 = jnp.zeros((M + 1, grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
+        g_m2 = g_m2.at[2, 4, 5, 6].set(1.0 + 0.0j)
 
         rhs_m2 = g_rhs(
             g_m2, z_plus, z_minus, grid.kx, grid.ky, grid.kz,
             grid.dealias_mask, beta_i, 1.5, grid.Nz, grid.Ny, grid.Nx
-        )[..., 2]
+        )[2]
 
         # With no neighbors and no z±, RHS should be zero (no collision term)
         assert jnp.allclose(rhs_m2[4, 5, 6], 0.0, atol=1e-6), \
@@ -533,20 +533,21 @@ class TestSelectableClosure:
         M = 5
         state = initialize_random_spectrum(grid, M=M, amplitude=0.5, seed=3)
         key_re, key_im = jax.random.split(jax.random.PRNGKey(7))
-        g = (jax.random.normal(key_re, state.g.shape)
-             + 1j * jax.random.normal(key_im, state.g.shape)).astype(jnp.complex64)
-        g = g * grid.dealias_mask[..., None]
-        g_ext = jnp.concatenate([g, g[..., M - 1:M]], axis=-1)
+        shape = (M + 1,) + state.z_plus.shape
+        g = (jax.random.normal(key_re, shape)
+             + 1j * jax.random.normal(key_im, shape)).astype(jnp.complex64)
+        g = g * grid.dealias_mask
+        g_ext = jnp.concatenate([g, g[M - 1:M]])
         args = (state.z_plus, state.z_minus, grid.kx, grid.ky, grid.kz, grid.dealias_mask, 1.0, 1.5,
                 grid.Nz, grid.Ny, grid.Nx)
 
         rhs_sym = g_rhs(g, *args, closure="symmetric")
-        rhs_ext = g_rhs(g_ext, *args)[..., : M + 1]
+        rhs_ext = g_rhs(g_ext, *args)[: M + 1]
         rhs_zero = g_rhs(g, *args)
 
-        scale = float(jnp.max(jnp.abs(rhs_ext[..., M])))
+        scale = float(jnp.max(jnp.abs(rhs_ext[M])))
         assert float(jnp.max(jnp.abs(rhs_sym - rhs_ext))) < 1e-5 * scale
-        assert float(jnp.max(jnp.abs(rhs_sym[..., M] - rhs_zero[..., M]))) > 1e-2 * scale
+        assert float(jnp.max(jnp.abs(rhs_sym[M] - rhs_zero[M]))) > 1e-2 * scale
 
     @pytest.mark.parametrize("closure", ["zero", "symmetric"])
     def test_lawson_pure_streaming_matches_expm(self, closure):

@@ -197,7 +197,7 @@ def test_device_loop_on_mesh_matches_one_device():
         M = 6
         accounting = Accounting(
             init=jnp.zeros(M + 1),
-            update=lambda acc, before, after, inc, dt: acc + jnp.sum(jnp.abs(after.g) ** 2, axis=(0, 1, 2)),
+            update=lambda acc, before, after, inc, dt: acc + jnp.sum(jnp.abs(after.g) ** 2, axis=(1, 2, 3)),
         )
         results = []
         for mesh in (None, _mesh(4)):
