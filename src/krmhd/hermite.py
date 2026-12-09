@@ -342,8 +342,6 @@ def compute_streaming_eigensystem(
     The JAX arrays are in the default float precision of the call (float32, or
     float64 under jax_enable_x64); the cache is keyed on it (Issue #194).
 
-    The arrays are real: this is the one check the Lawson kernels rely on.
-
     Raises:
         ValueError: If T has complex eigenvalues (as for some 0 < Λ < 1; Λ < 0
             gives real ones), or if cond(P) > _MAX_EIGENVECTOR_COND, as at Λ = 1

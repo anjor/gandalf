@@ -373,7 +373,6 @@ def test_lawson_refuses_hermite_chunk_below_one(scheme, hermite_chunk):
 
 @pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
 def test_lawson_refuses_complex_eigenvalues(scheme):
-    """At Λ = 0.5, M = 16, T has complex eigenvalues; the error says where they occur."""
     state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 16, 0.5, 0.0, seed=8)
     message = r"complex eigenvalues at Lambda=0\.5.* only for 0 < Lambda < 1"
     with pytest.raises(ValueError, match=message):

@@ -52,7 +52,6 @@ HermiteClosure = Literal["zero", "symmetric"]
 MAX_DAMPING_RATE_THRESHOLD = 50.0
 DAMPING_RATE_WARNING_THRESHOLD = 20.0
 
-# The allowed exponents of (k⊥²/k⊥²_max)^r, (kz²/kz²_max)^rz and (m/M)^n.
 HYPER_ORDERS = {"hyper_r": (1, 2, 4, 8), "hyper_n": (1, 2, 3, 4, 6), "hyper_rz": (1, 2, 4, 8)}
 
 
@@ -370,8 +369,7 @@ def _gandalf_step_lawson_rk4_jit(
 
     The eigensystem must be
     - real, so that each slice is the transform of a real field (the real FFTs
-      of _slice_advection_rhs). T has complex eigenvalues at some 0 < Λ < 1,
-      where compute_streaming_eigensystem raises.
+      of _slice_advection_rhs).
     - well conditioned: the step loses about cond(P)·eps. cond(P) ≈ 1.4 at
       Λ = √5 for every M ≤ 768. For odd M it grows like (Λ - 1)^(-1/2) as Λ → 1
       (about 10 at Λ = 1.01, 100 at Λ = 1.0001). At Λ = 1 with odd M, T is
@@ -379,7 +377,6 @@ def _gandalf_step_lawson_rk4_jit(
       and compute_streaming_eigensystem raises for cond(P) > 1e3 (Issue #192).
       Use an IMEX scheme there, or Λ ≠ 1.
 
-    eigenvalues, P and P_inv: λ, P and P⁻¹ from compute_streaming_eigensystem.
     hermite_chunk (static): slices advanced together in place. None: one at a
     time when hermite.advance_in_place(g), all at once otherwise. Results agree
     to round-off.
@@ -629,8 +626,6 @@ def _lawson_rk4_step(
         grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
 
         def rk4(h: Array, lam_c: Array) -> Array:
-            """h^(n+1) with the uniform damping, for slices h [C, Nz, Ny, Nx//2+1]
-            with eigenvalues lam_c [C]."""
             lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
             E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * dt / 2.0)
             acc = _lawson_rk4_slices(
@@ -826,7 +821,6 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             P = P * _collision_factors(M, nu, hyper_n, dt, P.dtype)[:, jnp.newaxis]
 
         def substeps(h: Array, lam_c: Array, n: Array) -> Array:
-            """n Lawson-RK4 substeps of dt/n for slices h [C, Nz, Ny, Nx//2+1]."""
             n_real = n.astype(real)
             step = dt / n_real
             slice_speeds = sqrt_beta * lam_c
@@ -1496,9 +1490,6 @@ def _validate_step_args(
 
 
 class _LawsonConstants(NamedTuple):
-    """Per-run arrays of a Lawson kernel: T's eigensystem and, for lawson_rk4_multirate,
-    substep_courant."""
-
     eigenvalues: Array
     P: Array
     P_inv: Array
@@ -1508,7 +1499,6 @@ class _LawsonConstants(NamedTuple):
 def _scheme_constants(
     state: KRMHDState, scheme: str, closure: str, substep_cfl: float | Tuple[float, ...] | Array
 ) -> _LawsonConstants | None:
-    """Per-run constants of the scheme's step kernel, for _scheme_step; None for IMEX."""
     if scheme not in _LAWSON_SCHEMES:
         return None
     _, eigenvalues, P, P_inv = compute_streaming_eigensystem(state.M, state.Lambda, closure)

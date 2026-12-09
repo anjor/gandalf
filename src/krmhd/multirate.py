@@ -30,9 +30,6 @@ The Courant rule is loose: in developed turbulence every ρ_j is about
 1.5·v_j/Δ, half the worst case k⊥,max·v_j. exact_substep_cfl turns each
 slice's own radius into a Courant number C_j, the multirate form of
 compute_cfl_timestep(mode="exact").
-
-The step itself is timestepping._gandalf_step_lawson_rk4_multirate_jit, next
-to the other schemes' kernels.
 """
 
 import math

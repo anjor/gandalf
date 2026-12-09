@@ -990,7 +990,6 @@ class TestHyperdissipationValidation:
         assert jnp.isfinite(result.g).all()
 
     def test_hypercollision_overflow_error(self):
-        """nu·dt ≥ 50 raises ValueError."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
         # NORMALIZED constraint: ν·dt < 50 (independent of M, n, or resolution!)
@@ -1000,8 +999,6 @@ class TestHyperdissipationValidation:
         state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
         state.nu = nu_overflow
 
-        # Scheme is pinned to "lawson_rk4": the IMEX path folds collisions
-        # into an implicit solve and skips this guard; see TestIMEX222.
         with pytest.raises(ValueError, match="Hyper-collision rate too high: nu·dt = 600"):
             gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, hyper_n=4, scheme="lawson_rk4")
 
@@ -1028,7 +1025,6 @@ class TestHyperdissipationValidation:
             assert "Hyper-collision damping rate is high" in str(w[0].message)
 
     def test_hyperresistivity_overflow_error(self):
-        """eta·dt ≥ 50 raises ValueError."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
         state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
 
