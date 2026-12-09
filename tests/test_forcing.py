@@ -26,7 +26,6 @@ from krmhd.spectral import enforce_hermitian, rfftn_inverse
 from krmhd.forcing import (
     gaussian_white_noise_fourier_perp_lowkz,
     gandalf_forcing_fourier,
-    _enforce_rfft_hermitian,
 )
 
 
@@ -198,7 +197,7 @@ class TestGaussianWhiteNoise:
         rng = np.random.default_rng(0)
         shape = (Nz, Ny, Nx // 2 + 1)
         f = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
-        g = _enforce_rfft_hermitian(f, Nx)
+        g = enforce_hermitian(f, Nx)
         assert _anti_hermitian_fraction(g, Nx) < 1e-12
         # Interior kx planes are untouched
         assert jnp.array_equal(g[:, :, 1:-1], f[:, :, 1:-1])
@@ -209,7 +208,7 @@ class TestGaussianWhiteNoise:
         rng = np.random.default_rng(1)
         shape = (N, N, N // 2 + 1)
         f = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
-        g = _enforce_rfft_hermitian(f, N)
+        g = enforce_hermitian(f, N)
         p_real = float(jnp.sum(f[:, :, 0].real ** 2))
         p_proj = float(jnp.sum(jnp.abs(g[:, :, 0]) ** 2))
         assert abs(p_proj / p_real - 1.0) < 0.05

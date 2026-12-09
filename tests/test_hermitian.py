@@ -191,14 +191,6 @@ def test_enforce_hermitian_state_keeps_real_space_and_scalars():
         assert getattr(clean, name) == getattr(dirty, name)
 
 
-def test_forcing_alias_is_spectral_helper():
-    """forcing keeps its private name, bound to the shared implementation."""
-    from krmhd import forcing, spectral
-
-    assert forcing._enforce_rfft_hermitian is spectral.enforce_hermitian
-    assert forcing._rfft_partner is spectral._rfft_partner
-
-
 # =============================================================================
 # Built-in initializers
 # =============================================================================

@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from krmhd.physics import KRMHDState, energy
-from krmhd.spectral import SpectralGrid3D, enforce_hermitian, _rfft_partner  # noqa: F401
+from krmhd.spectral import SpectralGrid3D, enforce_hermitian
 
 
 def _mode_to_wavenumber(n: int, L: float) -> float:
@@ -30,8 +30,6 @@ def _mode_to_wavenumber(n: int, L: float) -> float:
         raise ValueError(f"Mode number must be positive, got n={n}")
     return 2.0 * jnp.pi * n / L
 
-
-_enforce_rfft_hermitian = enforce_hermitian
 
 
 @partial(jax.jit, static_argnums=(10,))
@@ -55,7 +53,6 @@ def _gaussian_white_noise_fourier_perp_lowkz_jit(
     """
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
 
     k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
 
@@ -68,7 +65,7 @@ def _gaussian_white_noise_fourier_perp_lowkz_jit(
 
     forced_field = noise * mask.astype(noise.dtype)
 
-    forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
+    forced_field = enforce_hermitian(forced_field, Nx_full)
 
     forced_field = forced_field.at[0, 0, 0].set(0.0 + 0.0j)
     return forced_field
@@ -109,7 +106,7 @@ def _gaussian_white_noise_fourier_jit(
 
     forced_field = forced_field.at[0, 0, 0].set(0.0 + 0.0j)
 
-    forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
+    forced_field = enforce_hermitian(forced_field, Nx_full)
 
     return forced_field
 
@@ -151,7 +148,7 @@ def _gandalf_forcing_fourier_jit(
     # Phase in [0, 2π]; the original draws π(2r - 1) ∈ [-π, π], the same distribution.
     forced_field = amplitude * jnp.exp(1j * random_phase)
 
-    forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
+    forced_field = enforce_hermitian(forced_field, Nx_full)
 
     return forced_field
 
@@ -640,7 +637,7 @@ def _gandalf_forcing_specific_jit(
 
     # Self-conjugate modes (partner == mode) must be real; projection fixes them
     # and leaves every properly paired entry unchanged.
-    return _enforce_rfft_hermitian(forced_field, Nx_full)
+    return enforce_hermitian(forced_field, Nx_full)
 
 
 def force_alfven_modes_specific(
@@ -769,7 +766,6 @@ def force_hermite_moments(
     max_nz and include_nz0 must be None with band="shell".
     Returns (new_state, new_key).
     """
-    from typing import Tuple as TupleType
 
     if amplitude <= 0:
         raise ValueError(f"amplitude must be positive, got {amplitude}")
@@ -842,7 +838,6 @@ def force_hermite_moments_specific(
     collisions; the expected spectrum is E_m ~ m^(-1/2). dE/dt ∝ amplitude²/dt²
     (see module docstring). Returns (new_state, new_key).
     """
-    from typing import Tuple as TupleType
 
     if amplitude <= 0:
         raise ValueError(f"amplitude must be positive, got {amplitude}")
