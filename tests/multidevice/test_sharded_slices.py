@@ -1,5 +1,6 @@
 """
-Lawson-RK4 with its Hermite slices sharded over several devices (Issue #191).
+g sharded over several devices: Lawson-RK4's Hermite slices (Issue #191) and
+the IMEX schemes' k_z planes.
 
 These tests need four devices. tests/test_multidevice.py runs them in a
 subprocess with four virtual CPU devices
@@ -24,6 +25,7 @@ import pytest
 from jax.experimental import enable_x64
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+from krmhd import hermite
 from krmhd.forcing import WhiteNoiseBand
 from krmhd.hermite import compute_streaming_eigensystem
 from krmhd.physics import KRMHDState, enforce_hermitian_state
@@ -235,7 +237,7 @@ def test_device_loop_on_mesh_makes_two_all_to_alls_per_step():
 
 
 @pytest.mark.parametrize("kw,match", [
-    (dict(scheme="imex_rk222"), "lawson_rk4"),
+    (dict(scheme="lawson_rk4_multirate"), "mesh needs scheme"),
     (dict(M=0), "M >= 1"),
     (dict(Nz=6), "divisible"),
     (dict(two_axes=True), "one axis"),
@@ -251,3 +253,110 @@ def test_mesh_rejects_what_it_cannot_shard(kw, match):
     with pytest.raises(ValueError, match=match):
         DeviceLoop(state, RunConfig(step=StepParams(eta=2.0, v_A=1.0, scheme=step["scheme"],
                                                     mesh=mesh), dt=CflDt()))
+
+
+# (scheme, devices, M, closure): M + 1 divisible by the device count or not, fewer
+# moments than devices (M = 1 and 2 on 4), both closures.
+IMEX_CASES = [
+    ("imex_rk222", 2, 1, "zero"),
+    ("imex_rk222", 4, 2, "symmetric"),
+    ("imex_rk222", 4, 7, "zero"),
+    ("imex_rk222", 2, 15, "symmetric"),
+    ("imex_ars343", 4, 1, "zero"),
+    ("imex_ars343", 2, 7, "symmetric"),
+    ("imex_ars343", 4, 15, "zero"),
+]
+
+
+def _imex_step(scheme: str, M: int, closure: str = "zero") -> dict:
+    return dict(dt=2e-3, eta=2.0, v_A=1.0, nu=1.0 if M >= 2 else 0.0, hyper_r=2, hyper_n=6,
+                eta_z=0.5, hyper_rz=2, scheme=scheme, closure=closure)
+
+
+@pytest.mark.parametrize("scheme,n_devices,M,closure", IMEX_CASES)
+def test_imex_sharded_step_matches_one_device(scheme, n_devices, M, closure):
+    """Three float64 IMEX steps on a mesh equal three on one device to round-off,
+    and g comes back split along k_z."""
+    with enable_x64():
+        grid = SpectralGrid3D.create(Nx=16, Ny=12, Nz=8)
+        kw = _imex_step(scheme, M, closure)
+        one = many = _random_state(grid, M, kw["nu"], seed=10 * n_devices + M)
+        for _ in range(3):
+            one = gandalf_step(one, **kw)
+            many = gandalf_step(many, mesh=_mesh(n_devices), **kw)
+        assert many.time == one.time
+        for name in ("z_plus", "z_minus", "g"):
+            err = _rel_diff(getattr(many, name), getattr(one, name))
+            assert err < 1e-13, f"{name} differs by {err:.2e}"
+        assert {s.data.shape for s in many.g.addressable_shards} == {(8 // n_devices, 12, 9, M + 1)}
+
+
+@pytest.mark.parametrize("threshold,fits", [(2000, True), (1000, False)])
+def test_imex_mesh_in_place_threshold(threshold, fits):
+    """M = 7 on four devices: each share of g has 1728 entries, and the moments a
+    device regroups for the advection 3456. Above the share the step still matches
+    one device, g_rhs running the regrouped moments in place; below it the step
+    has no in-place path and raises."""
+    with enable_x64():
+        grid = SpectralGrid3D.create(Nx=16, Ny=12, Nz=8)
+        kw = _imex_step("imex_rk222", 7)
+        state = _random_state(grid, 7, 1.0, seed=11)
+        one = gandalf_step(state, **kw)
+        try:
+            hermite.HERMITE_IN_PLACE_ENTRIES = threshold
+            jax.clear_caches()
+            if fits:
+                many = gandalf_step(state, mesh=_mesh(4), **kw)
+                assert _rel_diff(many.g, one.g) < 1e-13
+            else:
+                with pytest.raises(ValueError, match="in-place"):
+                    gandalf_step(state, mesh=_mesh(4), **kw)
+        finally:
+            hermite.HERMITE_IN_PLACE_ENTRIES = None
+            jax.clear_caches()
+
+
+def _imex_loop_config(scheme, mesh) -> RunConfig:
+    return RunConfig(
+        step=StepParams(eta=2.0, v_A=1.0, nu=1.0, hyper_r=2, hyper_n=6, scheme=scheme,
+                        closure="symmetric", eta_z=0.5, hyper_rz=2, mesh=mesh),
+        dt=CflDt(cfl_safety=0.3),
+        forcing=Forcing(alfven=WhiteNoiseBand(0.5, 1, 2), hermite=WhiteNoiseBand(0.5, 1, 2),
+                        moments=(0, 2)),
+    )
+
+
+@pytest.mark.parametrize("scheme", ["imex_rk222", "imex_ars343"])
+def test_imex_device_loop_on_mesh_matches_one_device(scheme):
+    """A forced DeviceLoop with an adaptive dt, on a mesh, matches one device to
+    round-off across advance() calls."""
+    with enable_x64():
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        results = []
+        for mesh in (None, _mesh(4)):
+            loop = DeviceLoop(_random_state(grid, 6, 1.0, seed=12), _imex_loop_config(scheme, mesh),
+                              key=jax.random.PRNGKey(3))
+            loop.advance(4)
+            loop.advance(3)
+            results.append((loop.state, float(loop.dt)))
+        (one, dt_one), (many, dt_many) = results
+        assert dt_many == pytest.approx(dt_one, rel=1e-13)
+        for name in ("z_plus", "z_minus", "g"):
+            assert _rel_diff(getattr(many, name), getattr(one, name)) < 1e-13
+
+
+@pytest.mark.parametrize("scheme,n_all_to_all", [("imex_rk222", 4), ("imex_ars343", 8)])
+def test_imex_device_loop_on_mesh_communicates_only_for_the_advection(scheme, n_all_to_all):
+    """Each evaluation of the explicit advection regroups g by moments and back;
+    the forced, adaptive-dt loop body adds no other collective."""
+    with enable_x64():
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        loop = DeviceLoop(_random_state(grid, 4, 1.0, seed=13), _imex_loop_config(scheme, _mesh(4)),
+                          key=jax.random.PRNGKey(4))
+        leaves, treedef = jax.tree.flatten(loop._grid)
+        hlo = jax.jit(
+            lambda carry, acc, n, grid_leaves, consts: _advance_impl(
+                carry, acc, n, jax.tree.unflatten(treedef, grid_leaves), consts, loop._plan
+            )
+        ).lower(loop._carry, loop._acc0, jnp.asarray(5, jnp.int32), leaves, loop._consts)
+        assert _collectives(hlo.compile().as_text()) == ["all-to-all"] * n_all_to_all

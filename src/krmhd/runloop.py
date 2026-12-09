@@ -20,10 +20,11 @@ Precision: the step runs in the precision of the state's z±, so under
 jax_enable_x64 a complex64 state steps in float32 while the accounting hook can
 upcast and sum in float64 (docs/precision_float32_study.md, Issue #191).
 
-Several devices: StepParams(mesh=...) shards the lawson_rk4 slices as
-gandalf_step(mesh=...) does (Issue #191, docs/multi_gpu_slices.md). g is split
-along k_z; everything else, and the forcing draws, are on every device. The
-accounting hook sees the whole g; XLA adds the reductions over its split axis.
+Several devices: StepParams(mesh=...) splits g as gandalf_step(mesh=...) does,
+for lawson_rk4 and the IMEX schemes (Issue #191, docs/multi_gpu_slices.md). g
+is split along k_z; everything else, and the forcing draws, are on every
+device. The accounting hook sees the whole g; XLA adds the reductions over its
+split axis.
 """
 
 import warnings

@@ -32,6 +32,7 @@ from krmhd.physics import (
     elsasser_rhs,
     g_rhs,
     phi_psi_gradients,
+    streaming_coefficients,
 )
 from krmhd.hermite import (
     advance_in_place,
@@ -100,18 +101,40 @@ def place_on_mesh(fields: KRMHDFields, mesh: Mesh) -> KRMHDFields:
     )
 
 
+MESH_SCHEMES = ("lawson_rk4", "imex_rk222", "imex_ars343")
+
+
 def validate_mesh(mesh: Mesh | None, scheme: str, M: int, Nz: int) -> None:
-    """Raise ValueError unless a step can shard its Hermite slices over mesh."""
+    """Raise ValueError unless a step can shard g over mesh."""
     if mesh is None:
         return
-    if scheme != "lawson_rk4":
-        raise ValueError(f"mesh needs scheme='lawson_rk4' (got {scheme!r})")
+    if scheme not in MESH_SCHEMES:
+        raise ValueError(f"mesh needs scheme in {MESH_SCHEMES} (got {scheme!r})")
     if len(mesh.axis_names) != 1:
         raise ValueError(f"mesh must have one axis (got {mesh.axis_names})")
     if M < 1:
-        raise ValueError(f"mesh shards the M + 1 Hermite slices, so it needs M >= 1 (got M={M})")
+        raise ValueError(f"mesh shards the M + 1 Hermite moments, so it needs M >= 1 (got M={M})")
     if Nz % mesh.size:
         raise ValueError(f"mesh needs Nz divisible by its {mesh.size} devices (got Nz={Nz})")
+
+
+def _on_mesh(step, mesh: Mesh | None, fields: KRMHDFields, *args) -> KRMHDFields:
+    """step(fields, *args) on one device, or inside shard_map over mesh with
+    fields laid out as _mesh_specs and every other argument whole."""
+    if mesh is None:
+        return step(fields, *args)
+    specs = _mesh_specs(mesh)
+    return _shard_map(
+        step, mesh=mesh, in_specs=(specs,) + (PartitionSpec(),) * len(args), out_specs=specs
+    )(fields, *args)
+
+
+def _own_planes(x: Array, mesh: Mesh | None) -> Array:
+    """This device's k_z planes (axis 0) of a whole array: x itself on one device."""
+    if mesh is None:
+        return x
+    n = x.shape[0] // mesh.size
+    return jax.lax.dynamic_slice_in_dim(x, jax.lax.axis_index(mesh.axis_names[0]) * n, n)
 
 
 def _state_from_fields(fields: KRMHDFields, state_template: KRMHDState) -> KRMHDState:
@@ -365,16 +388,10 @@ def _gandalf_step_lawson_rk4_jit(
         _lawson_rk4_step, M=M, Nz=Nz, Ny=Ny, Nx=Nx, hyper_r=hyper_r, hyper_n=hyper_n,
         hyper_rz=hyper_rz, hermite_chunk=hermite_chunk, mesh=mesh,
     )
-    args = (
-        fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z,
+    return _on_mesh(
+        step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z,
         streaming_eigenvalues, streaming_P_T, streaming_P_inv_T,
     )
-    if mesh is None:
-        return step(*args)
-    specs = _mesh_specs(mesh)
-    return _shard_map(
-        step, mesh=mesh, in_specs=(specs,) + (PartitionSpec(),) * (len(args) - 1), out_specs=specs
-    )(*args)
 
 
 def _real_eigenbasis(
@@ -460,10 +477,14 @@ def _post_step_dissipation(
     hyper_r: int,
     eta_z: float,
     hyper_rz: int,
+    mesh: Mesh | None = None,
 ) -> Tuple[Array, Array, Array]:
-    """_damping_factor on z± and every g_m, and the defensive 2/3 mask on g."""
+    """_damping_factor on z± and every g_m, and the defensive 2/3 mask on g.
+
+    On a mesh, z± are whole and g is this device's k_z planes.
+    """
     damping = _damping_factor(dt, kx, ky, kz, eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz)
-    return z_plus * damping, z_minus * damping, g * (damping * dealias_mask)
+    return z_plus * damping, z_minus * damping, g * _own_planes(damping * dealias_mask, mesh)
 
 
 def _lawson_euler(
@@ -699,23 +720,65 @@ def _hermite_advection(
     Nx: int,
     closure: str,
     grads: PhiPsiGradients | None = None,
+    mesh: Mesh | None = None,
 ) -> Array:
     """N(g) = -{Φ, g} - √β_i·{Ψ, T g}: the Hermite term the IMEX schemes treat explicitly.
 
     g_rhs at k_z = 0: streaming is its only k_z term. A switch in g_rhs that skips
     streaming instead raised imex_ars343's compiled peak by two g-sized buffers.
+
+    On a mesh of D devices, g is this device's k_z planes, but a bracket needs
+    every k_z plane of a moment. One all-to-all gives device d all k_z planes of
+    moments d·n - 1 to d·n + n, its own n = ⌈(M+1)/D⌉ and a neighbour on each
+    side for T g (zero moments pad M + 1 to D·n and stand in for g_(-1)). It
+    takes N of its own moments, and a second all-to-all returns N on its k_z
+    planes.
     """
     if M == 0:
         return jnp.zeros_like(g)
-    return g_rhs(
-        g, z_plus, z_minus, kx, ky, jnp.zeros_like(kz), dealias_mask, beta_i, Lambda,
-        Nz, Ny, Nx, closure=closure, grads=grads,
+    kz_zero = jnp.zeros_like(kz)
+    if mesh is None:
+        return g_rhs(
+            g, z_plus, z_minus, kx, ky, kz_zero, dealias_mask, beta_i, Lambda,
+            Nz, Ny, Nx, closure=closure, grads=grads,
+        )
+    axis, D = mesh.axis_names[0], mesh.size
+    n = -(-(M + 1) // D)
+    pad = ((1, n * D - M), (0, 0), (0, 0), (0, 0))
+    window = jnp.arange(D)[:, jnp.newaxis] * n + jnp.arange(n + 2)
+    sent = jnp.pad(g, pad)[window]  # [D, n + 2, Nz/D, Ny, Nx//2+1]
+    moments = jax.lax.all_to_all(sent, axis, 0, 2, tiled=True)[0]
+    first = jax.lax.axis_index(axis) * n
+    rows = tuple(
+        jax.lax.dynamic_slice_in_dim(jnp.pad(t, pad[0]), first, n + 2)
+        for t in streaming_coefficients(M, Lambda, closure, jnp.finfo(g.dtype).dtype)
     )
+    N = g_rhs(
+        moments, z_plus, z_minus, kx, ky, kz_zero, dealias_mask, beta_i, Lambda,
+        Nz, Ny, Nx, closure=closure, grads=grads, streaming_rows=rows,
+    )[1:-1]
+    return jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1]
+
+
+def _imex_mesh_all_at_once(scheme: str, g: Array, mesh: Mesh | None) -> None:
+    """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path.
+
+    On a mesh the IMEX schemes run all at once. Their in-place path would save
+    little there: the regrouping of g by moments needs its own g-sized buffers.
+    At 64³, M = 31 on two CPU devices the compiled peak per device was 8.5 shares
+    of g with the solve and g_rhs in place against 9.1 all at once.
+    """
+    if mesh is not None and advance_in_place(g):
+        raise ValueError(
+            f"scheme={scheme!r} on a mesh runs all at once, but this device's share of g "
+            f"{tuple(g.shape)} needs the in-place path (hermite.advance_in_place). Use more "
+            f"devices, or scheme='lawson_rk4', whose mesh path runs each share in place."
+        )
 
 
 @partial(
     jax.jit,
-    static_argnames=["Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure"],
+    static_argnames=["Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure", "mesh"],
 )
 def _gandalf_step_imex222_jit(
     fields: KRMHDFields,
@@ -738,6 +801,7 @@ def _gandalf_step_imex222_jit(
     eta_z: float = 0.0,
     hyper_rz: int = 1,
     closure: str = "zero",
+    mesh: Mesh | None = None,
 ) -> KRMHDFields:
     """Jitted scheme="imex_rk222": ARS(2,2,2) for g (Ascher, Ruuth, Spiteri 1997; Issue #137), midpoint RK2 for z±.
 
@@ -782,16 +846,54 @@ def _gandalf_step_imex222_jit(
     The stage-B right-hand side absorbs N_1 before N_2 is computed, and g_rhs adds
     N_2 into it group by group, so N_2 never exists whole. On an A100 the step
     then holds 4.6 copies of g (arguments, output and temporaries) instead of 7.0.
+
+    mesh (static): one-axis Mesh to split g over along k_z, z± replicated, in
+    and out, as lawson_rk4 does (validate_mesh). The implicit solves and the
+    damping are local to each device's k_z planes; each evaluation of N
+    regroups g by moments and back (_hermite_advection), two all-to-alls.
     """
+    step = partial(
+        _imex222_step, M=M, Nz=Nz, Ny=Ny, Nx=Nx, hyper_r=hyper_r, hyper_n=hyper_n, hyper_rz=hyper_rz,
+        closure=closure, mesh=mesh,
+    )
+    return _on_mesh(step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, Lambda, eta_z)
+
+
+def _imex222_step(
+    fields: KRMHDFields,
+    dt: float,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    eta: float,
+    beta_i: float,
+    nu: float,
+    Lambda: float,
+    eta_z: float,
+    *,
+    M: int,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    hyper_r: int,
+    hyper_n: int,
+    hyper_rz: int,
+    closure: str,
+    mesh: Mesh | None,
+) -> KRMHDFields:
+    """The step of _gandalf_step_imex222_jit (see there), on one device or on one device of a mesh."""
+    _imex_mesh_all_at_once("imex_rk222", fields.g, mesh)
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
     N_1 = _hermite_advection(
         fields.g, fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda, M,
-        Nz, Ny, Nx, closure, grads_n,
+        Nz, Ny, Nx, closure, grads_n, mesh,
     )
 
-    factor = imex_factor(kz, dt, _IMEX_GAMMA, beta_i, nu, Lambda, M, hyper_n, closure)
+    kz_g = _own_planes(kz, mesh)
+    factor = imex_factor(kz_g, dt, _IMEX_GAMMA, beta_i, nu, Lambda, M, hyper_n, closure)
     rhs_1 = fields.g + (dt * _IMEX_GAMMA) * N_1
     # The g^n and N_1 terms of the stage-B right-hand side, formed now so
     # that N_1 is dead before N_2 exists (Issue #186).
@@ -808,7 +910,7 @@ def _gandalf_step_imex222_jit(
     )
 
     # Explicit L*g^(1): a three-point stencil in m
-    L_g1 = apply_implicit_operator(g_1, kz, beta_i, nu, Lambda, M, hyper_n, closure)
+    L_g1 = apply_implicit_operator(g_1, kz_g, beta_i, nu, Lambda, M, hyper_n, closure)
 
     if advance_in_place(fields.g) and M > 0:
         rhs_2 = g_rhs(
@@ -819,14 +921,14 @@ def _gandalf_step_imex222_jit(
     else:
         N_2 = _hermite_advection(
             g_1, z_plus_gamma, z_minus_gamma, kx, ky, kz, dealias_mask, beta_i, Lambda, M,
-            Nz, Ny, Nx, closure,
+            Nz, Ny, Nx, closure, mesh=mesh,
         )
         rhs_2 = rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1 + (dt * (1.0 - _IMEX_DELTA)) * N_2
     g_new = imex_solve(factor, rhs_2)
 
     z_plus_new, z_minus_new, g_new = _post_step_dissipation(
         z_plus_new, z_minus_new, g_new, dt, kx, ky, kz, dealias_mask,
-        eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
+        eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz, mesh,
     )
 
     return KRMHDFields(
@@ -892,7 +994,7 @@ _ARS343_A41: float = 1.0 - _ARS343_A42 - _ARS343_A43
 
 @partial(
     jax.jit,
-    static_argnames=["Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure"],
+    static_argnames=["Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "closure", "mesh"],
 )
 def _gandalf_step_imex343_jit(
     fields: KRMHDFields,
@@ -915,6 +1017,7 @@ def _gandalf_step_imex343_jit(
     eta_z: float = 0.0,
     hyper_rz: int = 1,
     closure: str = "zero",
+    mesh: Mesh | None = None,
 ) -> KRMHDFields:
     """Jitted scheme="imex_ars343": ARS(3,4,3) for g and, in Lawson form, for z± (Ascher, Ruuth, Spiteri 1997, §2.7; Issue #166).
 
@@ -956,7 +1059,44 @@ def _gandalf_step_imex343_jit(
 
     Order: third for the coupled (z±, g) system with η = η_z = 0. The damping
     (_post_step_dissipation) is the first-order split of imex_rk222.
+
+    mesh (static): one-axis Mesh to split g over along k_z, z± replicated, in
+    and out, as lawson_rk4 does (validate_mesh). The implicit solves and the
+    damping are local to each device's k_z planes; each evaluation of N
+    regroups g by moments and back (_hermite_advection), two all-to-alls.
     """
+    step = partial(
+        _imex343_step, M=M, Nz=Nz, Ny=Ny, Nx=Nx, hyper_r=hyper_r, hyper_n=hyper_n, hyper_rz=hyper_rz,
+        closure=closure, mesh=mesh,
+    )
+    return _on_mesh(step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, Lambda, eta_z)
+
+
+def _imex343_step(
+    fields: KRMHDFields,
+    dt: float,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    eta: float,
+    beta_i: float,
+    nu: float,
+    Lambda: float,
+    eta_z: float,
+    *,
+    M: int,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    hyper_r: int,
+    hyper_n: int,
+    hyper_rz: int,
+    closure: str,
+    mesh: Mesh | None,
+) -> KRMHDFields:
+    """The step of _gandalf_step_imex343_jit (see there), on one device or on one device of a mesh."""
+    _imex_mesh_all_at_once("imex_ars343", fields.g, mesh)
     gam = _ARS343_GAMMA
     c3 = _ARS343_C3
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
@@ -968,7 +1108,7 @@ def _gandalf_step_imex343_jit(
         )
         return nl_plus, nl_minus, _hermite_advection(
             g, z_plus, z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda, M, Nz, Ny, Nx,
-            closure, grads,
+            closure, grads, mesh,
         )
 
     def propagator(s: float) -> Tuple[Array, Array]:
@@ -982,7 +1122,7 @@ def _gandalf_step_imex343_jit(
     ep_one, em_one = propagator(1.0)
 
     zp_n, zm_n, g_n = fields.z_plus, fields.z_minus, fields.g
-    factor = imex_factor(kz, dt, gam, beta_i, nu, Lambda, M, hyper_n, closure)
+    factor = imex_factor(_own_planes(kz, mesh), dt, gam, beta_i, nu, Lambda, M, hyper_n, closure)
 
     # Stage 1 (c = 0): Z₁ = zⁿ, G₁ = gⁿ.
     nlp_1, nlm_1, N_1 = nonlinear(zp_n, zm_n, g_n)
@@ -1045,7 +1185,7 @@ def _gandalf_step_imex343_jit(
 
     z_plus_new, z_minus_new, g_new = _post_step_dissipation(
         z_plus_new, z_minus_new, g_new, dt, kx, ky, kz, dealias_mask,
-        eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
+        eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz, mesh,
     )
 
     return KRMHDFields(
@@ -1181,9 +1321,13 @@ def _scheme_step(
         M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n,
     )
     if scheme == "imex_rk222":
-        return _gandalf_step_imex222_jit(*args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure)
+        return _gandalf_step_imex222_jit(
+            *args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure, mesh=mesh
+        )
     if scheme == "imex_ars343":
-        return _gandalf_step_imex343_jit(*args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure)
+        return _gandalf_step_imex343_jit(
+            *args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure, mesh=mesh
+        )
     eigensystem = dict(
         streaming_eigenvalues=consts[0], streaming_P_T=consts[1], streaming_P_inv_T=consts[2]
     )
@@ -1228,8 +1372,7 @@ def gandalf_step(
             dissipation on k_z = 0 for |dt·ρ| ≤ 2√2; once g streams it needs
             3 to 17 times less damping than imex_rk222 (Issue #200).
         "lawson_rk4": _gandalf_step_lawson_rk4_jit. Integrating factor, midpoint
-            RK2 for z±, Lawson-RK4 for g in the slice basis. The only scheme
-            that takes mesh.
+            RK2 for z±, Lawson-RK4 for g in the slice basis.
         "lawson_rk4_multirate": krmhd.multirate (Issue #191). lawson_rk4 with
             ceil(dt·v_j / (substep_cfl·Δ)) Lawson-RK4 substeps for slice j, Φ and
             Ψ interpolated in time. With one substep per slice it is lawson_rk4.
@@ -1269,11 +1412,14 @@ def gandalf_step(
             the device), all at once otherwise; lawson_rk4_multirate takes one at
             a time. Results agree to round-off.
         mesh: One-axis jax.sharding.Mesh, e.g. Mesh(jax.devices(), ("slices",)),
-            over which lawson_rk4 shards its slices (Issue #191). The returned g
-            is split along k_z and z± replicated; a one-device state is placed so
-            first. Each step makes two all-to-alls of g's size, and results match
-            one device to round-off. hermite_chunk and the in-place test apply to
-            each device's share. See docs/multi_gpu_slices.md.
+            over which lawson_rk4, imex_rk222 and imex_ars343 split g (Issue
+            #191). The returned g is split along k_z and z± replicated; a
+            one-device state is placed so first. Results match one device to
+            round-off. lawson_rk4 makes two all-to-alls of g's size per step,
+            and hermite_chunk and the in-place test apply to each device's
+            share. The IMEX schemes make two per evaluation of the advection
+            (four per step for imex_rk222, eight for imex_ars343) and run all
+            at once. See docs/multi_gpu_slices.md.
         substep_cfl: Courant number C of the lawson_rk4_multirate slice substeps
             (ignored otherwise): slice j takes the fewest substeps whose length
             h_j satisfies h_j·max|∇⊥(Φ + √β_i λ_j Ψ)| ≤ C·min(Δx, Δy, Δz).
@@ -1292,8 +1438,9 @@ def gandalf_step(
             r and n. From 20 a RuntimeWarning is issued instead.
         ValueError: eta_z > 0 with (Nz-1)//3 < 1: no nonzero kz inside the 2/3
             boundary (the original guarded dampz with Nz > 1).
-        ValueError: mesh with another scheme, more than one axis, M = 0, or Nz
-            not divisible by its size.
+        ValueError: mesh with lawson_rk4_multirate, more than one axis, M = 0,
+            or Nz not divisible by its size; an IMEX scheme on a mesh whose share
+            of g would need the in-place path (hermite.advance_in_place).
         ValueError: a Lawson scheme with a complex eigensystem of T, or with
             cond(P) > 1e3 (compute_streaming_eigensystem).
         ValueError: lawson_rk4_multirate with substep_cfl not positive or not a
