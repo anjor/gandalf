@@ -432,7 +432,6 @@ class TestKRMHDState:
         assert jnp.allclose(high_k, 0.0, atol=1e-6), "g_1 perturbation should be dealiased"
 
     def test_initialize_alfven_wave_follows_x64(self):
-        """Under x64 the Elsasser fields start complex128, like g."""
         with enable_x64():
             state = initialize_alfven_wave(SpectralGrid3D.create(Nx=16, Ny=16, Nz=8), M=2)
             assert state.z_plus.dtype == state.z_minus.dtype == state.g.dtype == jnp.complex128
@@ -668,7 +667,6 @@ class TestKRMHDState:
         assert E["total"] == 0.0
 
     def test_energy_matches_real_space_parseval_on_any_box(self):
-        """energy() is the full-FFT sum of the real-space fields at Lx ≠ 2π, the kx Nyquist plane counted once."""
         grid = SpectralGrid3D.create(Nx=16, Ny=8, Nz=4, Lx=1.0, Ly=3.0, Lz=1.0)
         rng = np.random.default_rng(0)
         shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1)
@@ -1588,7 +1586,6 @@ class TestKRMHDStatePytree:
     """Test suite for JAX pytree registration of KRMHDState."""
 
     def test_krmhd_state_tree_flatten_unflatten(self):
-        """Flattening and unflattening a KRMHDState gives back the same state."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(grid=grid, kx=1.0, kz=2.0, amplitude=0.1, M=5, nu=0.01)
         state.time = 0.75
@@ -1602,7 +1599,6 @@ class TestKRMHDStatePytree:
             assert jnp.array_equal(getattr(rebuilt, name), getattr(state, name))
 
     def test_jit_over_a_state_traces_once_across_times(self):
-        """time is a leaf: a jitted function of the state does not retrace as time advances."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
         state = initialize_alfven_wave(grid=grid, M=2, amplitude=0.1)
         traces = []

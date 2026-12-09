@@ -14,7 +14,7 @@ energy_spectrum_parallel is per kz mode: Σ E = E_total.
 References: Boldyrev (2006) PRL 96:115002; Schekochihin et al. (2009) ApJS 182:310.
 """
 
-from typing import Optional, Tuple, Dict, List
+from typing import Dict, List, Literal, Optional, Tuple
 from dataclasses import dataclass, field
 from functools import partial
 import warnings
@@ -42,8 +42,7 @@ B_MAGNITUDE_MIN = 1e-8
 FIELD_LINE_SAFETY_FACTOR = 10
 
 
-def _energy_density(state: KRMHDState, part: str = "total") -> Array:
-    """rfft-weighted ½k⊥²|f̂|² per mode, f = φ ("kinetic"), A∥ ("magnetic") or both ("total")."""
+def _energy_density(state: KRMHDState, part: Literal["kinetic", "magnetic", "total"] = "total") -> Array:
     grid = state.grid
     k_perp_squared = grid.kx[jnp.newaxis, jnp.newaxis, :]**2 + grid.ky[jnp.newaxis, :, jnp.newaxis]**2
     phi = (state.z_plus + state.z_minus) / 2.0
@@ -60,7 +59,6 @@ def _energy_density(state: KRMHDState, part: str = "total") -> Array:
 def _binned_density(
     energy_density: Array, k: Array, k_max: Array, n_bins: int, grid: SpectralGrid3D
 ) -> Tuple[Array, Array]:
-    """(bin centres, Σ energy per bin / (N⊥·Δk)) on n_bins uniform bins of k from 0 to k_max."""
     k_bins = jnp.linspace(0, k_max, n_bins + 1)
     k_centers = 0.5 * (k_bins[:-1] + k_bins[1:])
     k_indices = jnp.digitize(jnp.broadcast_to(k, energy_density.shape).flatten(), k_bins) - 1
@@ -323,8 +321,7 @@ def spectral_pad_and_ifft(
     band-limited field. Values are rescaled by padding_factor³ so the field keeps its
     amplitude. The kx Nyquist plane becomes an interior plane of the padded grid,
     where irfftn counts it twice, so it is halved: the fine grid matches irfftn of the
-    field at the original points. Output is [Nz·p, Ny·p, Nx·p]: p³ times the memory
-    and FFT cost.
+    field at the original points. Output is [Nz·p, Ny·p, Nx·p].
 
     Raises:
         ValueError: Nx, Ny or Nz < 4.
@@ -903,7 +900,6 @@ def hermite_flux(state: KRMHDState) -> Array:
 
 
 def _rfft_weighted_sum(field_squared: Array) -> Array:
-    """Sum [Nz, Ny, Nx//2+1, ...] over the first three axes, kx = 0 and Nyquist once and other kx twice."""
     return (
         jnp.sum(field_squared[:, :, 0], axis=(0, 1))
         + 2.0 * jnp.sum(field_squared[:, :, 1:-1], axis=(0, 1, 2))
@@ -917,7 +913,7 @@ def hermite_moment_energy(state: KRMHDState, account_for_rfft: bool = True) -> A
     This is not the conserved free energy. For finite Λ, T[1,0] carries the (1 - 1/Λ)
     factor, so Σₘ Eₘ is not conserved by streaming; use hermite_free_energy for
     budgets. account_for_rfft=False skips the rfft weights (kx = 0 and Nyquist once,
-    other kx twice). A converged truncation has E_M ≪ E_0.
+    other kx twice).
     """
     g_squared = jnp.abs(state.g) ** 2
     return _rfft_weighted_sum(g_squared) if account_for_rfft else jnp.sum(g_squared, axis=(0, 1, 2))

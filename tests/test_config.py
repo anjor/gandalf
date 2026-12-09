@@ -180,8 +180,6 @@ class TestPhysicsConfig:
 
 
 class TestInitialConditionConfig:
-    """Tests for the initial-condition configs, one model per type."""
-
     def test_default_random_spectrum(self):
         """Test default random spectrum IC."""
         config = SimulationConfig().initial_condition
@@ -190,7 +188,6 @@ class TestInitialConditionConfig:
         assert config.M == 20
 
     def test_mapping_is_keyed_on_type(self):
-        """A mapping loads as the model its type names; without a type it is a random spectrum."""
         ic = SimulationConfig(initial_condition={"type": "alfven_wave", "k_wave": [1, 0, 2]}).initial_condition
         assert isinstance(ic, AlfvenWaveIC) and ic.k_wave == [1.0, 0.0, 2.0]
         assert isinstance(SimulationConfig(initial_condition={"M": 4}).initial_condition, RandomSpectrumIC)
@@ -210,7 +207,7 @@ class TestInitialConditionConfig:
     def test_k_wave_validation(self):
         """Test k_wave must have 3 components."""
         with pytest.raises(Exception):
-            AlfvenWaveIC(k_wave=[1.0, 2.0])  # Only 2 components
+            AlfvenWaveIC(k_wave=[1.0, 2.0])
 
 
 class TestForcingConfig:

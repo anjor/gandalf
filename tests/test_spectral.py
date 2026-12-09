@@ -117,7 +117,6 @@ class TestDealiasMaskAliasFree:
 
     @pytest.mark.parametrize("N", [1, 2, 5, 7, 24])
     def test_keep_mask_matches_fftfreq_mode_numbers(self, N):
-        """Odd N included: one point keeps its only mode, n = 0."""
         from krmhd.spectral import _dealias_keep_1d
 
         n = np.rint(np.fft.fftfreq(N) * N)

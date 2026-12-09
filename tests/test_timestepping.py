@@ -622,7 +622,6 @@ class TestAlfvenWavePropagation:
         total_time = dt * n_steps
 
         # Calculate expected dissipation for dominant mode (kx=1, ky=0)
-        # For Alfvén wave initialized with kx=1.0, ky=0.0:
         kx_dominant = 2.0 * jnp.pi / grid.Lx  # = 1.0
         ky_dominant = 0.0
         k_perp_squared = kx_dominant**2 + ky_dominant**2

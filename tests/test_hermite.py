@@ -297,7 +297,6 @@ class TestStreamingMatrix:
     """Test Hermite streaming matrix construction and eigendecomposition."""
 
     def test_editing_the_returned_matrix_cannot_change_later_calls(self):
-        """The matrix is cached: a caller's in-place edit must not reach the next caller."""
         from krmhd.hermite import compute_streaming_matrix
 
         T = compute_streaming_matrix(4, 2.0)
@@ -667,7 +666,6 @@ class TestAdvanceInPlace:
     @pytest.mark.parametrize("hermite_in_place, expected", [(True, True), (False, False)],
                              indirect=["hermite_in_place"])
     def test_an_entry_count_forces_the_path_on_any_device(self, monkeypatch, hermite_in_place, expected):
-        """The threshold wins over a device whose own rule picks the other path (Issue #216)."""
         hermite = self._with_device(monkeypatch, self._Device("gpu", 60 * 2**30 if expected else 2**10))
         g = jnp.zeros((4, 4, 3, 9), jnp.complex64)
         assert hermite.advance_in_place(g) is expected

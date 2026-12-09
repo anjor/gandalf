@@ -378,7 +378,7 @@ class TestAlfvenForcing:
     def test_forcing_concentrated_at_k_band(self):
         """Forcing should be concentrated at specified mode number band."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.0)  # Zero initial
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.0)
         key = jax.random.PRNGKey(42)
         n_min, n_max = 1, 2
 
@@ -868,14 +868,12 @@ class TestSpecificModeForcing:
 
     @pytest.mark.parametrize("mode", [(0, 0, 1), (0, 16, -1)])
     def test_mode_with_zero_kperp_is_rejected(self, mode):
-        """|F| ∝ 1/k⊥ has no value at k⊥ = 0, where a clip used to force at ~1e10."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
         state = initialize_random_spectrum(grid, M=2, amplitude=0.01)
         with pytest.raises(ValueError, match="k⊥ = 0"):
             force_alfven_modes_specific(state, [(1, 0, 1), mode], 1.0, 0.005, jax.random.PRNGKey(0))
 
     def test_draw_keeps_the_precision_of_a_float64_run(self):
-        """Under x64 the increments to z± and g are not rounded to complex64."""
         from jax.experimental import enable_x64
         from krmhd.forcing import force_hermite_moments_specific
 

@@ -107,9 +107,6 @@ G_RHS_IN_PLACE_GROUP = 8
 
 
 def _krmhd_state_flatten(state: KRMHDState):
-    """Leaves: z_plus, z_minus, g, grid, time. Aux data, static under jit so a new
-    value retraces: M, beta_i, v_th, nu, Lambda.
-    """
     children = (state.z_plus, state.z_minus, state.g, state.grid, state.time)
     aux_data = (state.M, state.beta_i, state.v_th, state.nu, state.Lambda)
     return children, aux_data
@@ -557,9 +554,6 @@ def initialize_hermite_moments(
 
 
 def _add_mode_and_partner(field: Array, index: tuple, value: complex, Nx: int) -> Array:
-    """Add value at index = (iz, iy, ix) and, on the kx = 0 or Nyquist plane, conj(value)
-    at its stored partner (-kz, -ky). A self-partnered entry gets 2·Re(value).
-    """
     iz, iy, ix = index
     Nz, Ny = field.shape[:2]
     partner = ((Nz - iz) % Nz, (Ny - iy) % Ny, ix)
@@ -761,7 +755,7 @@ def initialize_orszag_tang(
     with kx = 2π/Lx and ky = 2π/Ly. The Fourier coefficients are the original
     GANDALF's (init_func.cu:111-141) times Nx, so energy() gives E_total = 4
     (thesis Fig. 3.1) when Nx = Ny and Lx = Ly = 2π; the real-space fields are
-    the ones above divided by Ny·Nz. A∥ has the thesis amplitude.
+    the ones above divided by Ny·Nz.
 
     g = 0, the fluid limit. The modes are not dealiased; they lie inside the 2/3
     band once Nx ≥ 8 and Ny ≥ 4.

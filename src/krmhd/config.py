@@ -302,7 +302,6 @@ class SimulationConfig(BaseModel):
     @field_validator("initial_condition", mode="before")
     @classmethod
     def default_initial_condition_type(cls, v):
-        """A mapping without a type is a random spectrum."""
         return {"type": "random_spectrum", **v} if isinstance(v, dict) else v
 
     @classmethod
