@@ -184,7 +184,6 @@ class TestGaussianWhiteNoise:
             assert _anti_hermitian_fraction(field, Nx) < 1e-10
 
     def test_gandalf_forcing_skips_kperp_zero(self):
-        """The 1/k⊥ amplitude must not reach the k⊥ = 0 modes (0, 0, ±n_z) in the band (Issue #226)."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
         field, _ = gandalf_forcing_fourier(
             grid, fampl=1.0, n_min=1, n_max=2, dt=0.01, key=jax.random.PRNGKey(0)
