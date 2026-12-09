@@ -1,20 +1,8 @@
-"""
-Parameter Validation and Suggestion Module
+"""Parameter checks and suggestions that catch common instabilities before a run.
 
-This module provides automated parameter checking and suggestion functions
-to help users avoid common pitfalls and numerical instabilities.
-
-Key features:
-- Overflow safety checks (η·dt < 50, ν·dt < 50)
-- CFL condition validation
-- Forcing stability checks (Issue #82)
-- Resolution-dependent parameter suggestions
-- Config file validation
-
-References:
-- CLAUDE.md: Hyper-dissipation section
-- docs/ISSUE82_SUMMARY.md: Forced turbulence stability constraints
-- docs/recommended_parameters.md: Parameter selection guide
+Overflow safety (η·dt, ν·dt < 50), the CFL condition and forcing stability
+(Issue #82). See docs/ISSUE82_SUMMARY.md and docs/recommended_parameters.md.
+Grid spacings assume a unit box.
 """
 
 from dataclasses import dataclass
@@ -24,16 +12,15 @@ import warnings
 import jax.numpy as jnp
 
 
-# Validation thresholds (constants)
-OVERFLOW_SAFETY_THRESHOLD = 50.0  # Maximum safe value for η·dt and ν·dt
-WARNING_THRESHOLD_RATIO = 0.8  # Warn when approaching threshold (80%)
-INJECTION_DISSIPATION_RATIO_LIMIT = 10.0  # Max ratio before warning
-DEFAULT_CFL_LIMIT = 1.0  # Default CFL stability limit
-CFL_WARNING_RATIO = 0.8  # Warn when CFL > 80% of limit
+OVERFLOW_SAFETY_THRESHOLD = 50.0
+WARNING_THRESHOLD_RATIO = 0.8
+INJECTION_DISSIPATION_RATIO_LIMIT = 10.0
+DEFAULT_CFL_LIMIT = 1.0
+CFL_WARNING_RATIO = 0.8
 
-# Resolution-dependent amplitude limits
-HIGH_RES_AMPLITUDE_LIMIT_128 = 0.4  # Max amplitude for 128³
-HIGH_RES_AMPLITUDE_LIMIT_256 = 0.3  # Max amplitude for 256³
+# Largest forcing amplitude at 128³ and 256³ (Issue #82)
+HIGH_RES_AMPLITUDE_LIMIT_128 = 0.4
+HIGH_RES_AMPLITUDE_LIMIT_256 = 0.3
 
 
 @dataclass
@@ -46,7 +33,6 @@ class ValidationResult:
     suggestions: List[str]
 
     def print_report(self):
-        """Print human-readable validation report."""
         if self.valid and not self.warnings:
             print("✓ All parameters valid")
             return
@@ -75,45 +61,17 @@ def validate_overflow_safety(
     hyper_n: int = 1,
     threshold: float = OVERFLOW_SAFETY_THRESHOLD
 ) -> ValidationResult:
-    """
-    Check overflow safety for hyper-dissipation operators.
+    """Check η·dt < threshold and ν·dt < threshold (default 50) for the dissipation factors.
 
-    The normalized dissipation formulation requires:
-    - η·dt < 50 (resistivity overflow safety)
-    - ν·dt < 50 (collision overflow safety)
-
-    These constraints are INDEPENDENT of resolution and hyper-order!
-
-    Parameters
-    ----------
-    eta : float
-        Resistivity coefficient
-    dt : float
-        Timestep
-    nu : float, optional
-        Collision frequency (for Hermite moments)
-    hyper_r : int, default=1
-        Spatial hyper-dissipation order
-    hyper_n : int, default=1
-        Moment hyper-collision order
-    threshold : float, default=50.0
-        Safety threshold for overflow
-
-    Returns
-    -------
-    ValidationResult
-        Validation result with any errors/warnings
-
-    References
-    ----------
-    - CLAUDE.md: Hyper-Dissipation section
-    - Original GANDALF: damping_kernel.cu:50, timestep.cu:111
+    With the normalized operators exp(-η·(k⊥²/k⊥²_max)^r·dt) and
+    exp(-ν·(m/M)^n·dt) the bound is independent of resolution and hyper-order
+    (original GANDALF damping_kernel.cu:50, timestep.cu:111). Warns above 80% of
+    it. Overflow safety does not imply stability for r, n > 2 (Issue #82).
     """
     errors = []
     warnings_list = []
     suggestions = []
 
-    # Check resistivity overflow
     eta_dt = eta * dt
     if eta_dt >= threshold:
         errors.append(
@@ -130,7 +88,6 @@ def validate_overflow_safety(
         )
         suggestions.append(f"Consider reducing η or dt for better safety margin")
 
-    # Check collision overflow
     if nu is not None:
         nu_dt = nu * dt
         if nu_dt >= threshold:
@@ -147,7 +104,6 @@ def validate_overflow_safety(
             )
             suggestions.append(f"Consider reducing ν or dt for better safety margin")
 
-    # Note about hyper-orders
     if hyper_r > 2 or hyper_n > 2:
         suggestions.append(
             f"Using high hyper-orders (r={hyper_r}, n={hyper_n}): "
@@ -165,36 +121,14 @@ def validate_cfl_condition(
     v_A: float = 1.0,
     cfl_limit: float = DEFAULT_CFL_LIMIT
 ) -> ValidationResult:
-    """
-    Check CFL (Courant-Friedrichs-Lewy) condition for numerical stability.
+    """Check CFL = dt·v_A/dx <= cfl_limit; warn above 80% of it.
 
-    The CFL condition requires: dt < CFL_limit * dx / v_A
-
-    Typical values:
-    - CFL_limit = 0.3-0.5 for explicit schemes (recommended)
-    - CFL_limit = 1.0 for marginal stability
-
-    Parameters
-    ----------
-    dt : float
-        Timestep
-    dx : float
-        Grid spacing (minimum of dx, dy, dz)
-    v_A : float, default=1.0
-        Alfvén velocity
-    cfl_limit : float, default=1.0
-        CFL stability limit
-
-    Returns
-    -------
-    ValidationResult
-        Validation result with any errors/warnings
+    dx is the smallest grid spacing. 0.3-0.5 is the recommended safety factor.
     """
     errors = []
     warnings_list = []
     suggestions = []
 
-    # Handle edge cases
     if dx <= 0:
         errors.append(
             f"Invalid grid spacing: dx = {dx} (must be > 0)"
@@ -239,43 +173,15 @@ def validate_forcing_stability(
     hyper_r: int = 1,
     n_force_max: int = 2
 ) -> ValidationResult:
-    """
-    Check forcing stability based on Issue #82 investigation.
+    """Warn about forcing that Issue #82 found can grow energy without bound.
 
-    Key findings from Issue #82:
-    - High forcing amplitudes can cause exponential energy growth
-    - Energy injection must balance dissipation
-    - Higher resolutions need stronger dissipation or weaker forcing
-    - High hyper-orders (r≥4) may have additional stability constraints
-
-    Parameters
-    ----------
-    force_amplitude : float
-        Forcing amplitude (ε_inj ∝ amplitude²)
-    eta : float
-        Resistivity coefficient
-    resolution : int
-        Grid resolution (Nx or Ny, whichever is larger)
-    hyper_r : int, default=1
-        Hyper-dissipation order
-    n_force_max : int, default=2
-        Maximum forcing mode number
-
-    Returns
-    -------
-    ValidationResult
-        Validation result with any errors/warnings
-
-    References
-    ----------
-    - docs/ISSUE82_SUMMARY.md: Forced turbulence stability analysis
+    Checks amplitude limits at 128³ and 256³ (resolution = max(Nx, Ny)),
+    injection ∝ amplitude² against a dissipation estimate η·(2π·n_force_max)²,
+    and r >= 4 with forcing. Never returns errors. See docs/ISSUE82_SUMMARY.md.
     """
     warnings_list = []
     suggestions = []
 
-    # Empirical stability constraints from Issue #82
-
-    # 1. Check forcing amplitude vs resolution
     if resolution >= 128:
         if force_amplitude > HIGH_RES_AMPLITUDE_LIMIT_128:
             warnings_list.append(
@@ -293,8 +199,6 @@ def validate_forcing_stability(
             )
             suggestions.append(f"Try reducing to < {HIGH_RES_AMPLITUDE_LIMIT_256} for stability")
 
-    # 2. Check forcing vs dissipation balance
-    # Rough estimate: dissipation ~ η k² ~ η (2π n_max)²
     k_force = 2 * jnp.pi * n_force_max
     dissipation_estimate = eta * k_force**2
     injection_estimate = force_amplitude**2  # ε_inj ∝ amplitude²
@@ -307,7 +211,6 @@ def validate_forcing_stability(
             f"Increase η (currently {eta:.3f}) or reduce forcing amplitude"
         )
 
-    # 3. High hyper-order warning
     if hyper_r >= 4:
         warnings_list.append(
             f"High hyper-order (r={hyper_r}) with forcing: "
@@ -320,7 +223,6 @@ def validate_forcing_stability(
             "Consider using r=2 for forced turbulence until r=4 stability is better understood"
         )
 
-    # Always valid (warnings only)
     return ValidationResult(True, warnings_list, [], suggestions)
 
 
@@ -331,38 +233,18 @@ def suggest_parameters(
     simulation_type: str = "forced",
     target_cfl: float = 0.3
 ) -> Dict[str, float]:
+    """Suggest dt, eta, nu, v_A, beta_i, force_amplitude, n_force_min/max, cfl_safety.
+
+    simulation_type is "forced", "decaying" or "benchmark". Unit box, v_A = 1;
+    see docs/recommended_parameters.md.
     """
-    Suggest safe parameter values for given resolution.
-
-    Parameters
-    ----------
-    Nx, Ny, Nz : int
-        Grid resolution
-    simulation_type : str, default="forced"
-        Type of simulation: "forced", "decaying", or "benchmark"
-    target_cfl : float, default=0.3
-        Target CFL safety factor
-
-    Returns
-    -------
-    dict
-        Suggested parameters: dt, eta, nu, force_amplitude, etc.
-
-    References
-    ----------
-    - docs/recommended_parameters.md: Parameter selection guide
-    """
-    # Grid spacing (assuming unit box)
     dx = 1.0 / Nx
     dy = 1.0 / Ny
     dz = 1.0 / Nz
     dx_min = min(dx, dy, dz)
 
-    # CFL-limited timestep (v_A = 1.0)
     dt = target_cfl * dx_min / 1.0
 
-    # Resolution-dependent dissipation
-    # Scale with resolution to maintain similar dissipation range
     if Nx <= 64:
         eta_base = 0.02
         nu_base = 0.02
@@ -373,23 +255,19 @@ def suggest_parameters(
         eta_base = 0.005
         nu_base = 0.005
 
-    # Simulation-specific parameters
     if simulation_type == "forced":
-        # Forced turbulence: moderate dissipation, moderate forcing
         eta = eta_base
         nu = nu_base
         force_amplitude = 0.3 if Nx <= 128 else 0.2
         n_force_min = 1
         n_force_max = 2
     elif simulation_type == "decaying":
-        # Decaying turbulence: lower dissipation for slower decay
         eta = eta_base * 0.5
         nu = nu_base * 0.5
-        force_amplitude = 0.0  # No forcing
+        force_amplitude = 0.0
         n_force_min = 0
         n_force_max = 0
     else:  # benchmark
-        # Benchmark: parameters from published results
         eta = 0.01
         nu = 0.01
         force_amplitude = 0.2
@@ -424,58 +302,22 @@ def validate_parameters(
     hyper_n: int = 1,
     n_force_max: int = 2
 ) -> ValidationResult:
-    """
-    Comprehensive parameter validation.
-
-    Checks:
-    1. Overflow safety (η·dt < 50, ν·dt < 50)
-    2. CFL condition
-    3. Forcing stability (if forcing enabled)
-
-    Parameters
-    ----------
-    dt : float
-        Timestep
-    eta : float
-        Resistivity
-    nu : float
-        Collision frequency
-    Nx, Ny, Nz : int
-        Grid resolution
-    v_A : float, default=1.0
-        Alfvén velocity
-    force_amplitude : float, optional
-        Forcing amplitude (if using forcing)
-    hyper_r : int, default=1
-        Spatial hyper-dissipation order
-    hyper_n : int, default=1
-        Moment hyper-collision order
-    n_force_max : int, default=2
-        Maximum forcing mode number
-
-    Returns
-    -------
-    ValidationResult
-        Combined validation result
-    """
+    """Combine the overflow and CFL checks, and the forcing check if force_amplitude > 0."""
     all_warnings = []
     all_errors = []
     all_suggestions = []
 
-    # 1. Overflow safety
     result_overflow = validate_overflow_safety(eta, dt, nu, hyper_r, hyper_n)
     all_warnings.extend(result_overflow.warnings)
     all_errors.extend(result_overflow.errors)
     all_suggestions.extend(result_overflow.suggestions)
 
-    # 2. CFL condition
-    dx_min = min(1.0/Nx, 1.0/Ny, 1.0/Nz)  # Assuming unit box
+    dx_min = min(1.0/Nx, 1.0/Ny, 1.0/Nz)
     result_cfl = validate_cfl_condition(dt, dx_min, v_A)
     all_warnings.extend(result_cfl.warnings)
     all_errors.extend(result_cfl.errors)
     all_suggestions.extend(result_cfl.suggestions)
 
-    # 3. Forcing stability (if applicable)
     if force_amplitude is not None and force_amplitude > 0:
         resolution = max(Nx, Ny)
         result_forcing = validate_forcing_stability(
@@ -490,34 +332,7 @@ def validate_parameters(
 
 
 def validate_config_dict(config: Dict) -> ValidationResult:
-    """
-    Validate parameters from a config dictionary.
-
-    Parameters
-    ----------
-    config : dict
-        Configuration dictionary with simulation parameters
-
-    Returns
-    -------
-    ValidationResult
-        Validation result
-
-    Example
-    -------
-    >>> config = {
-    ...     "dt": 0.01,
-    ...     "eta": 0.5,
-    ...     "nu": 0.5,
-    ...     "Nx": 64,
-    ...     "Ny": 64,
-    ...     "Nz": 32,
-    ...     "force_amplitude": 0.3,
-    ... }
-    >>> result = validate_config_dict(config)
-    >>> result.print_report()
-    """
-    # Extract parameters with defaults
+    """validate_parameters on a flat dict, or nested grid/physics/forcing sections."""
     dt = config.get("dt", 0.01)
     eta = config.get("eta", 0.01)
     nu = config.get("nu", 0.01)
