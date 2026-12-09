@@ -529,6 +529,50 @@ def _elsasser_midpoint(
     return grads_half, z_plus_new, z_minus_new
 
 
+def _lawson_rk4_slices(
+    h: Array,
+    E_half: Array,
+    slice_speeds: Array,
+    dt: float | Array,
+    grads: Tuple[PhiPsiGradients, PhiPsiGradients, PhiPsiGradients],
+    kx: Array,
+    ky: Array,
+    dealias_mask: Array,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+) -> Array:
+    """One undamped Lawson-RK4 step of dt for the slices h [C, Nz, Ny, Nx//2+1].
+
+    E_half = exp(-i·√β_i·kz·λ_j·dt/2) [C, Nz, 1, 1] is the streaming factor over
+    half the step, slice_speeds = √β_i λ_j [C], and grads holds ∇Φ, ∇Ψ at the
+    start, middle and end of the step. RK4 in the interaction picture, with
+    E = E_half and N = _slice_advection_rhs:
+        k1 = N(h, start)
+        k2 = N(E·(h + dt/2·k1),     middle)
+        k3 = N(E·h + dt/2·k2,       middle)
+        k4 = N(E·(E·h + dt·k3),     end)
+        h(t + dt) = E²·h + dt/6·(E²·k1 + 2E·k2 + 2E·k3 + k4)
+    Stages 2 and 3 share the middle fields because the Hermite hierarchy is
+    passive: g samples Φ and Ψ but does not feed back on the Alfvénic sector.
+    """
+    grads_start, grads_mid, grads_end = grads
+
+    def advect(stage_grads: PhiPsiGradients, h_stage: Array) -> Array:
+        return _slice_advection_rhs(
+            stage_grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
+        )
+
+    k = advect(grads_start, h)
+    acc = E_half * E_half * (h + (dt / 6.0) * k)
+    k = advect(grads_mid, E_half * (h + (dt / 2.0) * k))
+    acc = acc + (dt / 3.0) * E_half * k
+    k = advect(grads_mid, E_half * h + (dt / 2.0) * k)
+    acc = acc + (dt / 3.0) * E_half * k
+    k = advect(grads_end, E_half * (E_half * h + dt * k))
+    return acc + (dt / 6.0) * k
+
+
 def _lawson_rk4_step(
     fields: KRMHDFields,
     dt: float,
@@ -584,36 +628,14 @@ def _lawson_rk4_step(
         grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
 
         def rk4(h: Array, lam_c: Array) -> Array:
-            """One Lawson-RK4 step of the slices h [C, Nz, Ny, Nx//2+1] with
-            eigenvalues lam_c [C]; returns h^(n+1) with the uniform damping."""
-            slice_speeds = sqrt_beta * lam_c
-            # Streaming integrating factor over half a step, diagonal in the
-            # slices: exp(-i·√β_i·kz·λ_j·dt/2), shape [C, Nz, 1, 1].
+            """h^(n+1) with the uniform damping, for slices h [C, Nz, Ny, Nx//2+1]
+            with eigenvalues lam_c [C]."""
             lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
             E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * dt / 2.0)
-
-            def advect(grads: Tuple[Array, ...], h_stage: Array) -> Array:
-                return _slice_advection_rhs(
-                    grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
-                )
-
-            # Lawson-form RK4 in the interaction picture, with E = E_half:
-            #   k1 = N(h, z^n)
-            #   k2 = N(E·(h + dt/2·k1),     z^(n+1/2))
-            #   k3 = N(E·h + dt/2·k2,       z^(n+1/2))
-            #   k4 = N(E·(E·h + dt·k3),     z^(n+1))
-            #   h^(n+1) = E²·h + dt/6·(E²·k1 + 2E·k2 + 2E·k3 + k4)
-            # Stages 2 and 3 share the Elsasser midpoint state because the
-            # Hermite hierarchy is passive: g samples Φ and Ψ but does not feed
-            # back on the Alfvénic sector.
-            k = advect(grads_n, h)
-            acc = E_half * E_half * (h + (dt / 6.0) * k)
-            k = advect(grads_half, E_half * (h + (dt / 2.0) * k))
-            acc = acc + (dt / 3.0) * E_half * k
-            k = advect(grads_half, E_half * h + (dt / 2.0) * k)
-            acc = acc + (dt / 3.0) * E_half * k
-            k = advect(grads_new, E_half * (E_half * h + dt * k))
-            acc = acc + (dt / 6.0) * k
+            acc = _lawson_rk4_slices(
+                h, E_half, sqrt_beta * lam_c, dt, (grads_n, grads_half, grads_new),
+                kx, ky, dealias_mask, Nz, Ny, Nx,
+            )
             return acc * uniform_damping[jnp.newaxis, :, :, :]
 
         if M >= 2:
@@ -810,24 +832,16 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
             E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * step / 2.0)
 
-            def advect(stage_grads: PhiPsiGradients, h_stage: Array) -> Array:
-                return _slice_advection_rhs(
-                    stage_grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
-                )
-
             def substep(i: Array, h: Array) -> Array:
                 i_real = i.astype(real)
-                grads_start = _stage_gradients(grads, i_real / n_real)
-                grads_mid = _stage_gradients(grads, (i_real + 0.5) / n_real)
-                grads_end = _stage_gradients(grads, (i_real + 1.0) / n_real)
-                k = advect(grads_start, h)
-                acc = E_half * E_half * (h + (step / 6.0) * k)
-                k = advect(grads_mid, E_half * (h + (step / 2.0) * k))
-                acc = acc + (step / 3.0) * E_half * k
-                k = advect(grads_mid, E_half * h + (step / 2.0) * k)
-                acc = acc + (step / 3.0) * E_half * k
-                k = advect(grads_end, E_half * (E_half * h + step * k))
-                return acc + (step / 6.0) * k
+                stage_grads = (
+                    _stage_gradients(grads, i_real / n_real),
+                    _stage_gradients(grads, (i_real + 0.5) / n_real),
+                    _stage_gradients(grads, (i_real + 1.0) / n_real),
+                )
+                return _lawson_rk4_slices(
+                    h, E_half, slice_speeds, step, stage_grads, kx, ky, dealias_mask, Nz, Ny, Nx
+                )
 
             return jax.lax.fori_loop(0, n, substep, h)
 
