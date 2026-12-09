@@ -721,8 +721,12 @@ def _hermite_advection(
     closure: str,
     grads: PhiPsiGradients | None = None,
     mesh: Mesh | None = None,
-) -> Array:
+    acc: Array | tuple[Array, ...] | None = None,
+    scale: float | tuple[float, ...] = 1.0,
+) -> Array | tuple[Array, ...]:
     """N(g) = -{Φ, g} - √β_i·{Ψ, T g}: the Hermite term the IMEX schemes treat explicitly.
+
+    Given acc (and scale), acc + scale·N, as g_rhs makes it.
 
     g_rhs at k_z = 0: streaming is its only k_z term. A switch in g_rhs that skips
     streaming instead raised imex_ars343's compiled peak by two g-sized buffers.
@@ -734,13 +738,20 @@ def _hermite_advection(
     takes N of its own moments, and a second all-to-all returns N on its k_z
     planes.
     """
+    def total(N: Array) -> Array | tuple[Array, ...]:
+        if acc is None:
+            return N
+        if isinstance(acc, tuple):
+            return tuple(a + s * N for a, s in zip(acc, scale))
+        return acc + scale * N
+
     if M == 0:
-        return jnp.zeros_like(g)
+        return total(jnp.zeros(g.shape, jnp.result_type(g, z_plus, z_minus, kx, ky, kz)))
     kz_zero = jnp.zeros_like(kz)
     if mesh is None:
         return g_rhs(
             g, z_plus, z_minus, kx, ky, kz_zero, dealias_mask, beta_i, Lambda,
-            Nz, Ny, Nx, closure=closure, grads=grads,
+            Nz, Ny, Nx, closure=closure, grads=grads, acc=acc, scale=scale,
         )
     axis, D = mesh.axis_names[0], mesh.size
     n = -(-(M + 1) // D)
@@ -757,7 +768,7 @@ def _hermite_advection(
         moments, z_plus, z_minus, kx, ky, kz_zero, dealias_mask, beta_i, Lambda,
         Nz, Ny, Nx, closure=closure, grads=grads, streaming_rows=rows,
     )[1:-1]
-    return jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1]
+    return total(jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1])
 
 
 # Compiled peak per device of the IMEX mesh step as (a, b): a shares of g, padded
@@ -950,6 +961,19 @@ def _imex222_step(
     )
 
 
+def _by_moment(f, outs: Tuple[Array, ...], ins: Tuple[Array, ...]) -> Tuple[Array, ...]:
+    """Write f(*outs, *ins), elementwise, over outs, one moment (axis 0) at a time.
+
+    f returns a tuple of moments, one per out. Each moment f writes must be made
+    from its own out and from ins only, else XLA copies an out whole per moment.
+    """
+    def moment(m: Array, outs: Tuple[Array, ...]) -> Tuple[Array, ...]:
+        new = f(*(jax.lax.dynamic_slice_in_dim(a, m, 1) for a in outs + ins))
+        return tuple(jax.lax.dynamic_update_slice_in_dim(out, x, m, 0) for out, x in zip(outs, new))
+
+    return jax.lax.fori_loop(0, outs[0].shape[0], moment, outs)
+
+
 def _ars343_gamma() -> float:
     """Diagonal coefficient γ of ARS(3,4,3).
 
@@ -1071,6 +1095,11 @@ def _gandalf_step_imex343_jit(
     Order: third for the coupled (z±, g) system with η = η_z = 0. The damping
     (_post_step_dissipation) is the first-order split of imex_rk222.
 
+    Memory: when hermite.advance_in_place(g), g_rhs and imex_solve run in place
+    as in imex_rk222. The stage-3 solve holds the most g-sized buffers: gⁿ, N_1,
+    N_2, γ·dt·L·G_2, rhs_3 and G_3. N_1 and N_2 cannot go into rhs_4 sooner, as
+    rhs_4 adds L·G_3 before them and another order changes the answers' last bits.
+
     mesh (static): as in _gandalf_step_imex222_jit.
     """
     step = partial(
@@ -1108,14 +1137,14 @@ def _imex343_step(
     c3 = _ARS343_C3
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
 
-    def nonlinear(z_plus: Array, z_minus: Array, g: Array) -> Tuple[Array, Array, Array]:
-        """(NL⁺, NL⁻, N) at one stage."""
+    def nonlinear(z_plus: Array, z_minus: Array, g: Array, acc=None, scale=1.0) -> Tuple:
+        """(NL⁺, NL⁻, N) at one stage, or (NL⁺, NL⁻, acc + scale·N) given acc."""
         nl_plus, nl_minus, grads = elsasser_nonlinear(
             z_plus, z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
         )
         return nl_plus, nl_minus, _hermite_advection(
             g, z_plus, z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda, M, Nz, Ny, Nx,
-            closure, grads, mesh,
+            closure, grads, mesh, acc, scale,
         )
 
     def propagator(s: float) -> Tuple[Array, Array]:
@@ -1137,8 +1166,7 @@ def _imex343_step(
     # Stage 2 (c = γ).
     zp_2, zm_2 = _lawson_euler(zp_n, zm_n, nlp_1, nlm_1, kz, dt * gam)
     rhs_2 = g_n + (dt * gam) * N_1
-    G_2 = imex_solve(factor, rhs_2)
-    dtLG_2 = (G_2 - rhs_2) / gam
+    G_2, gam_dtLG_2 = imex_solve(factor, rhs_2, difference=True)
     nlp_2, nlm_2, N_2 = nonlinear(zp_2, zm_2, G_2)
 
     # Stage 3 (c = c₃).
@@ -1146,13 +1174,40 @@ def _imex343_step(
     zm_3 = em_c3 * (zm_n + (dt * _ARS343_A31) * nlm_1) + (dt * _ARS343_A32) * em_half * nlm_2
     rhs_3 = (
         g_n
-        + ((1.0 - gam) / 2.0) * dtLG_2
+        + ((1.0 - gam) / 2.0) * (gam_dtLG_2 / gam)
         + (dt * _ARS343_A31) * N_1
         + (dt * _ARS343_A32) * N_2
     )
-    G_3 = imex_solve(factor, rhs_3)
-    dtLG_3 = (G_3 - rhs_3) / gam
-    nlp_3, nlm_3, N_3 = nonlinear(zp_3, zm_3, G_3)
+    G_3, gam_dtLG_3 = imex_solve(factor, rhs_3, difference=True)
+
+    # rhs_4 and Σⱼ (b̂ⱼ - â₄ⱼ)·Nⱼ of the final update, but for their N_3 and N_4
+    # terms, so that N_1, N_2 and the dt·L·Gᵢ are dead before N_3 exists.
+    def rhs_4_to_N_1(gam_dtLG_3: Array, g_n: Array, gam_dtLG_2: Array, N_1: Array) -> Tuple:
+        return (
+            g_n
+            + _ARS343_B1 * (gam_dtLG_2 / gam)
+            + _ARS343_B2 * (gam_dtLG_3 / gam)
+            + (dt * _ARS343_A41) * N_1
+        ),
+
+    def rhs_4_to_N_2_and_sum_N(rhs_4: Array, N_1: Array, N_2: Array) -> Tuple:
+        return (
+            rhs_4 + (dt * _ARS343_A42) * N_2,
+            -_ARS343_A41 * N_1 + (_ARS343_B1 - _ARS343_A42) * N_2,
+        )
+
+    if mesh is None and advance_in_place(g_n):
+        # XLA would fuse these sums into their later uses and keep their terms
+        # alive. Loops over the moments make them now, into dying buffers; the
+        # second loop needs the first's rhs_4, so it overwrites N_1 after.
+        (rhs_4,) = _by_moment(rhs_4_to_N_1, (gam_dtLG_3,), (g_n, gam_dtLG_2, N_1))
+        rhs_4, sum_N = _by_moment(rhs_4_to_N_2_and_sum_N, (rhs_4, N_1), (N_2,))
+    else:
+        (rhs_4,) = rhs_4_to_N_1(gam_dtLG_3, g_n, gam_dtLG_2, N_1)
+        rhs_4, sum_N = rhs_4_to_N_2_and_sum_N(rhs_4, N_1, N_2)
+    nlp_3, nlm_3, (rhs_4, sum_N) = nonlinear(
+        zp_3, zm_3, G_3, (rhs_4, sum_N), (dt * _ARS343_A43, _ARS343_B2 - _ARS343_A43)
+    )
 
     # Stage 4 (c = 1).
     zp_4 = (
@@ -1165,16 +1220,8 @@ def _imex343_step(
         + (dt * _ARS343_A42) * em_1mg * nlm_2
         + (dt * _ARS343_A43) * em_half * nlm_3
     )
-    rhs_4 = (
-        g_n
-        + _ARS343_B1 * dtLG_2
-        + _ARS343_B2 * dtLG_3
-        + (dt * _ARS343_A41) * N_1
-        + (dt * _ARS343_A42) * N_2
-        + (dt * _ARS343_A43) * N_3
-    )
     G_4 = imex_solve(factor, rhs_4)
-    nlp_4, nlm_4, N_4 = nonlinear(zp_4, zm_4, G_4)
+    nlp_4, nlm_4, sum_N = nonlinear(zp_4, zm_4, G_4, sum_N, gam)
 
     # Final update with b̂ = (0, b₁, b₂, γ).
     z_plus_new = ep_one * zp_n + dt * (
@@ -1183,12 +1230,7 @@ def _imex343_step(
     z_minus_new = em_one * zm_n + dt * (
         _ARS343_B1 * em_1mg * nlm_2 + _ARS343_B2 * em_half * nlm_3 + gam * nlm_4
     )
-    g_new = G_4 + dt * (
-        -_ARS343_A41 * N_1
-        + (_ARS343_B1 - _ARS343_A42) * N_2
-        + (_ARS343_B2 - _ARS343_A43) * N_3
-        + gam * N_4
-    )
+    g_new = G_4 + dt * sum_N
 
     z_plus_new, z_minus_new, g_new = _post_step_dissipation(
         z_plus_new, z_minus_new, g_new, dt, kx, ky, kz, dealias_mask,
