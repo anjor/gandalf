@@ -760,6 +760,11 @@ def _hermite_advection(
     return jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1]
 
 
+# Shares of g a device holds in the IMEX mesh step, rounded up from the compiled
+# peaks at 64³, M = 31 and 128³, M = 63 on 2 and 4 devices (10.9 and 14.7).
+_IMEX_MESH_G_BUFFERS = {"imex_rk222": 11, "imex_ars343": 15}
+
+
 def _imex_mesh_all_at_once(scheme: str, g: Array, mesh: Mesh | None) -> None:
     """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path.
 
@@ -768,7 +773,7 @@ def _imex_mesh_all_at_once(scheme: str, g: Array, mesh: Mesh | None) -> None:
     At 64³, M = 31 on two CPU devices the compiled peak per device was 8.5 shares
     of g with the solve and g_rhs in place against 9.1 all at once.
     """
-    if mesh is not None and advance_in_place(g):
+    if mesh is not None and advance_in_place(g, _IMEX_MESH_G_BUFFERS[scheme]):
         raise ValueError(
             f"scheme={scheme!r} on a mesh runs all at once, but this device's share of g "
             f"{tuple(g.shape)} needs the in-place path (hermite.advance_in_place). Use more "

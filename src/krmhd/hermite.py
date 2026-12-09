@@ -210,11 +210,12 @@ def vary_like(y: Any, x: Any) -> Any:
     return jax.lax.pvary(y, vma) if vma else y
 
 
-def advance_in_place(g: Any) -> bool:
+def advance_in_place(g: Any, buffers: int = ALL_AT_ONCE_G_BUFFERS) -> bool:
     """Whether g (an array, tracer or jax.ShapeDtypeStruct) is advanced in place.
 
     Decided at trace time on the default device; see HERMITE_IN_PLACE_ENTRIES.
-    On a mesh, g is one device's share.
+    On a mesh, g is one device's share. buffers: the g-sized buffers an
+    all-at-once step holds, for a device that reports its memory.
     """
     size = int(np.prod(g.shape))
     if HERMITE_IN_PLACE_ENTRIES is not None:
@@ -223,7 +224,7 @@ def advance_in_place(g: Any) -> bool:
     stats = None if device.platform == "cpu" else device.memory_stats()
     if not stats or "bytes_limit" not in stats:
         return size > CPU_IN_PLACE_ENTRIES
-    return ALL_AT_ONCE_G_BUFFERS * size * jnp.dtype(g.dtype).itemsize > stats["bytes_limit"]
+    return buffers * size * jnp.dtype(g.dtype).itemsize > stats["bytes_limit"]
 
 
 def validate_closure(closure: str, M: int) -> None:
