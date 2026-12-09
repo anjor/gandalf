@@ -1,26 +1,8 @@
-"""
-Configuration Management for KRMHD Simulations
+"""Pydantic configuration for KRMHD runs, read from and written to YAML.
 
-This module provides a hierarchical configuration system using Pydantic models
-for parameter validation and YAML file I/O. It supports:
-
-1. Grid configuration (resolution, domain size)
-2. Physics parameters (v_A, resistivity, collision frequency)
-3. Initial conditions (turbulent spectrum, waves, Orszag-Tang)
-4. Time integration (CFL, number of steps, output intervals)
-5. Forcing parameters (for driven turbulence)
-6. I/O configuration (output directories, checkpoint intervals)
-
-Example usage:
-    # Load from YAML file
     config = SimulationConfig.from_yaml("config.yaml")
-
-    # Validate and access parameters
     grid = config.create_grid()
     state = config.create_initial_state(grid)
-
-    # Save configuration
-    config.to_yaml("output/config_used.yaml")
 """
 
 from pathlib import Path
@@ -44,9 +26,8 @@ class GridConfig(BaseModel):
     @field_validator('Nx', 'Ny', 'Nz')
     @classmethod
     def check_power_of_two(cls, v: int) -> int:
-        """Recommend power of 2 for FFT efficiency."""
+        """Warn when a dimension is not a power of 2 (slower FFTs)."""
         if v & (v - 1) != 0:
-            # Not a power of 2, issue warning but allow
             import warnings
             warnings.warn(
                 f"Grid size {v} is not a power of 2. "
@@ -57,15 +38,10 @@ class GridConfig(BaseModel):
 
 
 class PhysicsConfig(BaseModel):
-    """
-    Physical parameters for KRMHD.
+    """Physical parameters for KRMHD.
 
-    Note:
-        Hyper-dissipation overflow validation requires knowing dt and grid size,
-        which are not available at config creation time. Runtime validation occurs in:
-        - gandalf_step() for hyper-collision overflow (timestepping.py:571-594)
-        - gandalf_step() for hyper-resistivity overflow (timestepping.py:596-622)
-        - run_simulation.py for CFL-based dt validation (lines 131-138)
+    Hyper-dissipation overflow needs dt and the grid, so it is checked at run
+    time by gandalf_step, and dt against the CFL limit by run_simulation.py.
     """
 
     v_A: float = Field(1.0, gt=0, description="Alfvén velocity")
@@ -80,13 +56,12 @@ class PhysicsConfig(BaseModel):
         ),
     )
 
-    # Hyper-dissipation parameters (Issue #28)
-    # Constraints match timestepping.py:564 and timestepping.py:570
+    # Hyper-dissipation (Issue #28); the allowed orders match gandalf_step.
     hyper_r: int = Field(1, description="Hyper-resistivity order (1, 2, 4, or 8)")
     hyper_n: int = Field(1, description="Hyper-collision order (1, 2, 3, 4, or 6)")
 
-    # Parallel (kz) hyper-dissipation (original GANDALF dampz, damping_kernel.cu:4-33)
-    # One coefficient shared by z± and all Hermite moments (see gandalf_step docstring)
+    # Parallel (kz) hyper-dissipation (original GANDALF dampz, damping_kernel.cu:4-33),
+    # one coefficient shared by z± and all Hermite moments.
     eta_z: float = Field(
         0.0, ge=0, description="Parallel (kz) hyper-resistivity coefficient (0 = disabled)"
     )
@@ -94,7 +69,6 @@ class PhysicsConfig(BaseModel):
         1, description="Parallel hyper-resistivity order (1, 2, 4, or 8)"
     )
 
-    # Hermite truncation closure for g_(M+1) (see timestepping.gandalf_step)
     closure: Literal["zero", "symmetric"] = Field(
         "zero", description="Hermite closure: 'zero' (g_(M+1)=0) or 'symmetric' (g_(M+1)=g_(M-1))"
     )
@@ -120,7 +94,6 @@ class PhysicsConfig(BaseModel):
     @field_validator('hyper_r')
     @classmethod
     def check_hyper_r(cls, v: int) -> int:
-        """Validate hyper_r matches timestepping.py constraints."""
         if v not in {1, 2, 4, 8}:
             raise ValueError(
                 f"hyper_r must be 1, 2, 4, or 8 (got {v}). "
@@ -131,7 +104,6 @@ class PhysicsConfig(BaseModel):
     @field_validator('hyper_rz')
     @classmethod
     def check_hyper_rz(cls, v: int) -> int:
-        """Validate hyper_rz matches timestepping.py constraints."""
         if v not in {1, 2, 4, 8}:
             raise ValueError(
                 f"hyper_rz must be 1, 2, 4, or 8 (got {v}). "
@@ -142,7 +114,6 @@ class PhysicsConfig(BaseModel):
     @field_validator('hyper_n')
     @classmethod
     def check_hyper_n(cls, v: int) -> int:
-        """Validate hyper_n matches timestepping.py constraints."""
         if v not in {1, 2, 3, 4, 6}:
             raise ValueError(
                 f"hyper_n must be 1, 2, 3, 4, or 6 (got {v}). "
@@ -153,7 +124,7 @@ class PhysicsConfig(BaseModel):
 
     @model_validator(mode='after')
     def check_dissipation_overflow(self):
-        """Warn about potential overflow with hyper-dissipation."""
+        """Warn that orders r > 2 or n > 2 may need very small coefficients."""
         if self.hyper_r > 2 or self.hyper_n > 2:
             import warnings
             warnings.warn(
@@ -176,19 +147,18 @@ class InitialConditionConfig(BaseModel):
         "zero"
     ] = Field("random_spectrum", description="Type of initial condition")
 
-    # Parameters for random_spectrum
+    # random_spectrum
     amplitude: float = Field(1.0, ge=0, description="Initial amplitude")
     alpha: float = Field(1.667, description="Spectral index (k^-alpha, 5/3 for Kolmogorov)")
     k_min: float = Field(1.0, gt=0, description="Minimum wavenumber")
     k_max: float = Field(10.0, gt=0, description="Maximum wavenumber")
 
-    # Parameters for wave initial conditions
+    # alfven_wave, kinetic_alfven_wave
     k_wave: list[float] = Field(
         [0.0, 0.0, 1.0],
         description="Wave vector [kx, ky, kz]"
     )
 
-    # Hermite moment configuration
     M: int = Field(20, ge=0, description="Number of Hermite moments")
     g_perturbation_amplitude: float = Field(
         0.0, ge=0,
@@ -198,7 +168,7 @@ class InitialConditionConfig(BaseModel):
     @field_validator('k_wave')
     @classmethod
     def check_k_wave_length(cls, v: list[float]) -> list[float]:
-        """Ensure k_wave has exactly 3 components and all values are finite."""
+        """k_wave must have 3 finite components."""
         if len(v) != 3:
             raise ValueError(f"k_wave must have 3 components, got {len(v)}")
 
@@ -214,21 +184,16 @@ class InitialConditionConfig(BaseModel):
 class ForcingConfig(BaseModel):
     """Forcing configuration for driven turbulence.
 
-    Note: The config stores physical wavenumbers (k_min, k_max) for user convenience,
-    but the forcing API (force_alfven_modes) expects integer mode numbers (n_min, n_max).
-    The conversion k = 2πn/L is performed at runtime (see Issue #97).
+    k_min, k_max are physical wavenumbers; force_alfven_modes takes integer mode
+    numbers, converted by run_simulation.py as n = round(k·L_min/2π) with
+    L_min = min(Lx, Ly, Lz), at least 1 (Issue #97). With L = 1: k = 6.28 gives
+    n = 1, 12.57 gives 2, and 2.0 rounds to 0 and is raised to 1.
 
-    amplitude sets the injection rate at the run's initial dt. White noise
-    injects at a rate ∝ amplitude²/dt², and run_simulation.py re-evaluates the
-    CFL dt every step, so it scales the amplitude by dt/dt₀ (dt₀ the initial
-    dt, saved in checkpoints as forcing_dt_ref) and the rate stays at its
-    initial value. With dt_fixed the scaling is 1.
-
-    Example:
-        For a domain with L=1.0:
-        - k_min=2.0 → n_min=0 (rounded from 2.0/(2π) ≈ 0.32, clamped to 1)
-        - k_min=6.28 → n_min=1 (fundamental mode)
-        - k_min=12.57 → n_min=2 (second harmonic)
+    amplitude sets the injection rate at the run's initial dt. White noise injects
+    at a rate ∝ amplitude²/dt², and run_simulation.py re-evaluates the CFL dt every
+    step, so it scales the amplitude by dt/dt₀ (dt₀ the initial dt, saved in
+    checkpoints as forcing_dt_ref) and the rate stays at its initial value. With
+    dt_fixed the scaling is 1.
     """
 
     enabled: bool = Field(False, description="Enable forcing")
@@ -243,7 +208,6 @@ class ForcingConfig(BaseModel):
 
     @model_validator(mode='after')
     def check_k_range(self):
-        """Ensure k_max > k_min."""
         if self.enabled and self.k_max <= self.k_min:
             raise ValueError(f"k_max ({self.k_max}) must be > k_min ({self.k_min})")
         return self
@@ -285,30 +249,20 @@ class IOConfig(BaseModel):
     @field_validator('output_dir')
     @classmethod
     def check_safe_output_path(cls, v: str) -> str:
-        """
-        Validate output_dir to prevent path traversal to system directories.
+        """Reject an absolute output_dir under a system directory (/etc, /usr, ...).
 
-        Prevents writing to sensitive system locations while allowing:
-        - Relative paths (e.g., 'output', 'results/run1')
-        - User home directory paths (e.g., '~/simulations')
-        - Temporary directories (e.g., '/tmp/runs')
-        - HPC scratch spaces (e.g., '/scratch/username')
-
-        Raises:
-            ValueError: If path points to a system directory
+        /tmp, /var/tmp, /var/folders and /scratch (and their macOS /private forms)
+        are allowed; paths are resolved through symlinks first. Warns on more than
+        three '../'.
         """
         from pathlib import Path
         import os
 
-        # Expand user home directory
         expanded = os.path.expanduser(v)
         path = Path(expanded)
 
-        # System directories that should never be written to
         system_dirs = {'/etc', '/var', '/sys', '/proc', '/root', '/boot', '/bin', '/sbin', '/usr', '/lib'}
 
-        # Allowed exceptions (common temp/scratch locations)
-        # Include both /var and /private/var paths for macOS compatibility
         allowed_prefixes = {
             '/tmp', '/private/tmp',
             '/var/tmp', '/private/var/tmp',
@@ -316,42 +270,34 @@ class IOConfig(BaseModel):
             '/scratch'
         }
 
-        # Check if absolute path points to system directory
         if path.is_absolute():
-            # Resolve to canonical path (follows symlinks)
             try:
                 resolved = path.resolve()
             except (OSError, RuntimeError):
-                # Path doesn't exist yet, check parent
                 resolved = path
 
-            # Check if path is in an allowed location first
             is_allowed = any(
                 str(resolved).startswith(prefix)
                 for prefix in allowed_prefixes
             )
 
             if is_allowed:
-                # Path is in allowed location, skip system directory check
                 return v
 
-            # Check if path is under any system directory
             for sys_dir in system_dirs:
                 sys_path = Path(sys_dir)
-                # Resolve system directory too (e.g., /etc -> /private/etc on macOS)
+                # /etc -> /private/etc on macOS
                 try:
                     sys_path_resolved = sys_path.resolve()
                 except (OSError, RuntimeError):
                     sys_path_resolved = sys_path
 
-                # Check if resolved path starts with system directory
                 if resolved == sys_path_resolved or sys_path_resolved in resolved.parents:
                     raise ValueError(
                         f"output_dir cannot be under system directory {sys_dir}: {v}\n"
                         f"Use a path under your home directory, /tmp, or /scratch instead."
                     )
 
-        # Warn about excessive parent directory traversal (e.g., ../../../../etc/passwd)
         if v.count('../') > 3:
             import warnings
             warnings.warn(
@@ -366,11 +312,9 @@ class IOConfig(BaseModel):
 class SimulationConfig(BaseModel):
     """Complete simulation configuration."""
 
-    # Metadata
     name: str = Field("krmhd_simulation", description="Simulation name")
     description: str = Field("", description="Simulation description")
 
-    # Configuration sections
     grid: GridConfig = Field(default_factory=GridConfig)
     physics: PhysicsConfig = Field(default_factory=PhysicsConfig)
     initial_condition: InitialConditionConfig = Field(
@@ -384,19 +328,12 @@ class SimulationConfig(BaseModel):
 
     @classmethod
     def from_yaml(cls, filepath: str | Path) -> "SimulationConfig":
-        """
-        Load configuration from YAML file.
-
-        Args:
-            filepath: Path to YAML configuration file
-
-        Returns:
-            Validated SimulationConfig instance
+        """Load and validate a configuration from YAML.
 
         Raises:
-            FileNotFoundError: If file doesn't exist
-            yaml.YAMLError: If YAML is malformed
-            pydantic.ValidationError: If configuration is invalid
+            FileNotFoundError: if the file does not exist.
+            yaml.YAMLError: if the YAML is malformed.
+            pydantic.ValidationError: if the configuration is invalid.
         """
         filepath = Path(filepath)
 
@@ -409,16 +346,10 @@ class SimulationConfig(BaseModel):
         return cls(**data)
 
     def to_yaml(self, filepath: str | Path) -> None:
-        """
-        Save configuration to YAML file.
-
-        Args:
-            filepath: Path to output YAML file
-        """
+        """Write the configuration to YAML, omitting None fields."""
         filepath = Path(filepath)
         filepath.parent.mkdir(parents=True, exist_ok=True)
 
-        # Convert to dictionary with clean formatting
         data = self.model_dump(mode='python', exclude_none=True)
 
         with open(filepath, 'w') as f:
@@ -431,12 +362,6 @@ class SimulationConfig(BaseModel):
             )
 
     def create_grid(self):
-        """
-        Create SpectralGrid3D from configuration.
-
-        Returns:
-            SpectralGrid3D instance
-        """
         from krmhd import SpectralGrid3D
 
         return SpectralGrid3D.create(
@@ -449,15 +374,7 @@ class SimulationConfig(BaseModel):
         )
 
     def create_initial_state(self, grid: "SpectralGrid3D") -> "KRMHDState":
-        """
-        Create initial KRMHDState from configuration.
-
-        Args:
-            grid: SpectralGrid3D instance
-
-        Returns:
-            KRMHDState instance
-        """
+        """Build the initial KRMHDState named by initial_condition.type."""
         from krmhd import (
             initialize_random_spectrum,
             initialize_alfven_wave,
@@ -496,7 +413,6 @@ class SimulationConfig(BaseModel):
             )
 
         elif ic.type == "orszag_tang":
-            # Use shared Orszag-Tang initialization
             from krmhd.physics import initialize_orszag_tang
             return initialize_orszag_tang(
                 grid,
@@ -507,7 +423,6 @@ class SimulationConfig(BaseModel):
             )
 
         elif ic.type == "zero":
-            # Zero state for testing
             nkx = grid.Nx // 2 + 1
             nky = grid.Ny
             nkz = grid.Nz
@@ -533,17 +448,14 @@ class SimulationConfig(BaseModel):
             raise ValueError(f"Unknown initial condition type: {ic.type}")
 
     def get_output_dir(self) -> Path:
-        """
-        Get output directory as Path, creating if needed.
+        """Return io.output_dir as a Path, creating it.
 
         Raises:
-            FileExistsError: If directory exists and overwrite=False
+            FileExistsError: if it exists, is non-empty and io.overwrite is False.
         """
         output_dir = Path(self.io.output_dir)
 
-        # Check if directory exists and overwrite flag
         if output_dir.exists() and not self.io.overwrite:
-            # Check if directory is non-empty
             if any(output_dir.iterdir()):
                 raise FileExistsError(
                     f"Output directory exists and is non-empty: {output_dir}\n"
@@ -633,31 +545,12 @@ class SimulationConfig(BaseModel):
         return "\n".join(lines)
 
 
-# Predefined configuration templates
 def decaying_turbulence_config(**kwargs) -> SimulationConfig:
-    """
-    Create configuration for decaying turbulence simulation.
+    """Decaying turbulence from a k^(-5/3) spectrum, 64² × 32, M = 20.
 
-    Args:
-        **kwargs: Override default parameters (top-level keys only)
-
-    Returns:
-        SimulationConfig for decaying turbulence
-
-    Note:
-        Overrides replace entire configuration objects, not individual fields.
-        For example, `grid=GridConfig(Nx=128)` replaces the entire GridConfig,
-        so you must specify all fields (Nx, Ny, Nz, Lx, Ly, Lz).
-
-        To override individual fields, dict manipulation is simplest:
-        >>> config = decaying_turbulence_config()
-        >>> config_dict = config.model_dump()
-        >>> config_dict['grid']['Nx'] = 128
-        >>> config = SimulationConfig(**config_dict)
-
-        Alternatively, use Pydantic's model_copy():
-        >>> config = decaying_turbulence_config()
-        >>> config = config.model_copy(update={'grid': config.grid.model_copy(update={'Nx': 128})})
+    kwargs override top-level keys and replace whole sections: grid=GridConfig(Nx=128)
+    resets the other grid fields to their defaults. To change one field, use
+    config.model_copy(update={'grid': config.grid.model_copy(update={'Nx': 128})}).
     """
     config = SimulationConfig(
         name="decaying_turbulence",
@@ -681,7 +574,6 @@ def decaying_turbulence_config(**kwargs) -> SimulationConfig:
         io=IOConfig(output_dir="output/decaying_turbulence")
     )
 
-    # Apply overrides
     if kwargs:
         config = SimulationConfig(**{**config.model_dump(), **kwargs})
 
@@ -689,18 +581,9 @@ def decaying_turbulence_config(**kwargs) -> SimulationConfig:
 
 
 def driven_turbulence_config(**kwargs) -> SimulationConfig:
-    """
-    Create configuration for driven turbulence simulation.
+    """Driven turbulence with white-noise forcing at k ∈ [2, 5], 64² × 32, M = 20.
 
-    Args:
-        **kwargs: Override default parameters (top-level keys only)
-
-    Returns:
-        SimulationConfig for driven turbulence
-
-    Note:
-        Overrides replace entire configuration objects. See decaying_turbulence_config()
-        docstring for details on override behavior.
+    kwargs replace whole sections; see decaying_turbulence_config.
     """
     config = SimulationConfig(
         name="driven_turbulence",
@@ -729,7 +612,6 @@ def driven_turbulence_config(**kwargs) -> SimulationConfig:
         io=IOConfig(output_dir="output/driven_turbulence")
     )
 
-    # Apply overrides
     if kwargs:
         config = SimulationConfig(**{**config.model_dump(), **kwargs})
 
@@ -737,18 +619,9 @@ def driven_turbulence_config(**kwargs) -> SimulationConfig:
 
 
 def orszag_tang_config(**kwargs) -> SimulationConfig:
-    """
-    Create configuration for Orszag-Tang vortex simulation.
+    """Orszag-Tang vortex benchmark, 128² × 32, M = 20.
 
-    Args:
-        **kwargs: Override default parameters (top-level keys only)
-
-    Returns:
-        SimulationConfig for Orszag-Tang vortex
-
-    Note:
-        Overrides replace entire configuration objects. See decaying_turbulence_config()
-        docstring for details on override behavior.
+    kwargs replace whole sections; see decaying_turbulence_config.
     """
     config = SimulationConfig(
         name="orszag_tang",
@@ -768,7 +641,6 @@ def orszag_tang_config(**kwargs) -> SimulationConfig:
         io=IOConfig(output_dir="output/orszag_tang")
     )
 
-    # Apply overrides
     if kwargs:
         config = SimulationConfig(**{**config.model_dump(), **kwargs})
 
