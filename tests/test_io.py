@@ -235,7 +235,6 @@ def _stored(filename, name):
 
 
 def test_checkpoint_writes_only_dealiased_chunks(state, tmpdir):
-    """A dealiased field leaves the chunks outside the 2/3 modes unallocated and reads back exactly."""
     filename = tmpdir / "kept.h5"
     save_checkpoint(state, str(filename))
     for name in ('z_plus', 'z_minus', 'g'):
@@ -245,7 +244,6 @@ def test_checkpoint_writes_only_dealiased_chunks(state, tmpdir):
 
 
 def test_checkpoint_keeps_entries_outside_dealiased_modes(state, tmpdir):
-    """A field with power outside the 2/3 modes is written whole."""
     nyquist_y = state.grid.Ny // 2
     g = state.g.at[1, nyquist_y, 3, 2].set(0.5 - 0.25j)
     state = state.model_copy(update={'g': g})

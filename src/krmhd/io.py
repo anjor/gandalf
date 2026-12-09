@@ -5,7 +5,7 @@
 
 Checkpoint layout (complex arrays split into chunked float32 real/imag
 datasets; the chunks outside the dealiased modes are left unallocated and read
-as 0, see _write_fourier):
+as 0):
     /state/{z_plus,z_minus,g}_{real,imag}
     /state attributes: M, beta_i, v_th, nu, Lambda, time
     /grid attributes: Nx, Ny, Nz, Lx, Ly, Lz (wavenumbers are rebuilt on load)
@@ -50,37 +50,36 @@ COMPRESSION_LEVEL = 4
 HERMITIAN_GHOST_TOLERANCE = 1e-10
 
 
-def _runs(keep: np.ndarray) -> list[slice]:
-    """The runs of True in a 1D boolean array, as slices."""
-    edges = np.diff(np.concatenate([[0], keep.astype(np.int8), [0]]))
+CHECKPOINT_CHUNK_KY_ROWS = 8
+
+
+def _true_runs(mask: np.ndarray) -> list[slice]:
+    edges = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
     return [slice(a, b) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))]
+
+
+def _kept_blocks(keep: np.ndarray) -> list[tuple[slice, slice, slice]]:
+    keep_z, keep_y, keep_x = keep.any(axis=(1, 2)), keep.any(axis=(0, 2)), keep.any(axis=(0, 1))
+    return [(z, y, x) for z in _true_runs(keep_z) for y in _true_runs(keep_y) for x in _true_runs(keep_x)]
 
 
 @jax.jit
 def _nonzero_outside(field: jnp.ndarray, keep: jnp.ndarray) -> jnp.ndarray:
-    """Whether field [Nz, Ny, Nx//2+1, ...] has an entry outside keep (one fused reduction)."""
     keep = keep.reshape(keep.shape + (1,) * (field.ndim - 3))
     return jnp.any(jnp.where(keep, 0, field) != 0)
 
 
 def _write_fourier(group: h5py.Group, name: str, field: jnp.ndarray, keep: np.ndarray) -> None:
-    """Write field [Nz, Ny, Nx//2+1, ...] as float32 datasets {name}_real and {name}_imag.
-
-    When field is zero outside the dealiased modes keep [Nz, Ny, Nx//2+1], as a
-    dealiased state is, only the kept blocks are copied from the device and
-    written. The chunks outside them stay unallocated and read back as 0, so
-    the file has the same datasets for any HDF5 reader.
-    """
-    keep_z, keep_y, keep_x = keep.any(axis=(1, 2)), keep.any(axis=(0, 2)), keep.any(axis=(0, 1))
-    chunks = (1, min(8, field.shape[1]), _runs(keep_x)[0].stop) + field.shape[3:]
+    kept_kx = int(keep.any(axis=(0, 1)).sum())
+    chunks = (1, min(CHECKPOINT_CHUNK_KY_ROWS, field.shape[1]), kept_kx) + field.shape[3:]
     real, imag = (group.create_dataset(f'{name}_{part}', shape=field.shape, dtype=np.float32, chunks=chunks)
                   for part in ('real', 'imag'))
     if bool(_nonzero_outside(field, keep)):
-        blocks = [(slice(None),) * 3]
+        pieces = [(Ellipsis, field)]
     else:
-        blocks = [(z, y, x) for z in _runs(keep_z) for y in _runs(keep_y) for x in _runs(keep_x)]
-    for block in blocks:
-        values = np.asarray(field if block[0] == slice(None) else field[block])
+        pieces = ((block, field[block]) for block in _kept_blocks(keep))
+    for block, values in pieces:
+        values = np.asarray(values)
         real[block] = values.real
         imag[block] = values.imag
 
