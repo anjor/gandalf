@@ -1161,7 +1161,6 @@ def initialize_hermite_moments(
     """
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
 
-    # The default complex dtype, so that under x64 g matches the complex128 z±
     g = jnp.zeros(shape, dtype=complex)
 
     # Add small perturbations to higher moments if requested

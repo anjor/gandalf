@@ -722,8 +722,6 @@ class TestKRMHDState:
         assert jnp.any(g_pert[:, :, :, 1] != 0.0), "g_1 should have perturbation"
 
     def test_fluid_random_spectrum_steps_under_x64(self):
-        """Under x64 an M = 0 random spectrum steps with the default scheme: g is
-        complex128 like z±, not a complex64 that the IMEX solve rejects."""
         from jax.experimental import enable_x64
         from krmhd.physics import initialize_random_spectrum
         from krmhd.timestepping import gandalf_step
