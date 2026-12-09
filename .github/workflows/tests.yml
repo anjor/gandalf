@@ -36,12 +36,17 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      # JAX's cache key leaves out the host CPU's instruction set, and runners differ.
+      - name: Fingerprint the runner CPU
+        id: cpu
+        run: echo "hash=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
       - name: Restore the JAX compilation cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/gandalf-jax-tests
-          key: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.sha }}
-          restore-keys: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
+          key: jax-${{ runner.os }}-${{ steps.cpu.outputs.hash }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.sha }}
+          restore-keys: jax-${{ runner.os }}-${{ steps.cpu.outputs.hash }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
 
       # --frozen fails the run if uv.lock is stale relative to pyproject.toml,
       # so dependency drift shows up here rather than in a later release build.
