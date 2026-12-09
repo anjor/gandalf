@@ -524,8 +524,11 @@ class TestIMEXOperator:
                     jnp.asarray(kz_np), dt, gamma, beta_i, nu, Lambda, M, hyper_n, closure
                 )
                 x = np.asarray(imex_solve(factor, jnp.asarray(rhs_np)))
+                x_d, d = map(np.asarray, imex_solve(factor, jnp.asarray(rhs_np), difference=True))
             err = np.abs(x - expected).max() / np.abs(expected).max()
             assert err < 1e-12, f"nu={nu}: relative error {err:.2e}"
+            np.testing.assert_array_equal(x_d, x)
+            np.testing.assert_array_equal(d, x - rhs_np)
 
     def test_imex_solve_complex64_residual(self):
         """In complex64 the residual |A·x - rhs| stays at float32 round-off."""

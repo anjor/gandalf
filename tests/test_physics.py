@@ -1525,6 +1525,10 @@ class TestHermiteRHS:
             expected = acc - 0.3 * g_rhs(*args)
             assert total.dtype == jnp.complex128
             assert _rel_diff(total, expected) < 1e-15, f"differs by {_rel_diff(total, expected):.2e}"
+            # A tuple of accs gets one total each, as imex_ars343 uses it.
+            totals = g_rhs(*args, acc=(acc, 2.0 * acc), scale=(-0.3, 0.5))
+            for total, expected in zip(totals, (expected, 2.0 * acc + 0.5 * g_rhs(*args))):
+                assert _rel_diff(total, expected) < 1e-15
 
     def test_float32_matches_reference(self):
         """complex64 input stays complex64 and agrees with the reference to float32 round-off."""

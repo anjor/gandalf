@@ -379,11 +379,11 @@ def g_rhs(
     Ny: int,
     Nx: int,
     closure: str = "zero",
-    acc: Array | None = None,
-    scale: float = 1.0,
+    acc: Array | tuple[Array, ...] | None = None,
+    scale: float | tuple[float, ...] = 1.0,
     grads: PhiPsiGradients | None = None,
     streaming_rows: tuple[Array, Array] | None = None,
-) -> Array:
+) -> Array | tuple[Array, ...]:
     """Right-hand side of the Hermite hierarchy for all moments (thesis §2.2, Eqs. 2.7-2.10).
 
         ∂gₘ/∂t = -{Φ, gₘ} - √βᵢ·(∂/∂z + {Ψ, ·})(T g)ₘ
@@ -404,7 +404,8 @@ def g_rhs(
     a g that holds a window of a larger hierarchy (the IMEX mesh path): rows
     whose neighbours lie outside g come out wrong and are the caller's to drop.
     Returns ∂g/∂t, projected onto the 2/3 band with the k = 0 mode of every
-    moment zero, or acc + scale·∂g/∂t when acc is given.
+    moment zero, or acc + scale·∂g/∂t when acc is given. With a tuple of accs
+    and one of scales, it returns the tuple of accᵢ + scaleᵢ·∂g/∂t.
 
     Cost: ∂x gₘ and ∂y gₘ go to real space once per moment (2 inverse FFTs).
     T acts on the moment index and the gradient on space, so
@@ -422,6 +423,7 @@ def g_rhs(
     copies of g. Given `acc`, each group is added into it, so a caller that
     needs only acc + scale·∂g/∂t never holds ∂g/∂t whole.
     """
+    accs, scales = (acc, scale) if isinstance(acc, tuple) else ((acc,), (scale,))
     M = g.shape[0] - 1
     if streaming_rows is None:
         streaming_rows = streaming_coefficients(M, Lambda, closure, jnp.finfo(g.dtype).dtype)
@@ -468,7 +470,7 @@ def g_rhs(
             return rhs_m.at[0, 0, 0].set(0.0), ((dx_m, dy_m), (dx_up, dy_up))
 
         def group(j0: Array | int, size: int, carry: tuple) -> tuple:
-            rhs, grads = carry
+            outs, grads = carry
             # Indices out of range are clamped: T[0, -1] = T[M, M+1] = 0 ignore them.
             near = jnp.take(g, jnp.clip(j0 - 1 + jnp.arange(size + 2), 0, M), axis=0)
 
@@ -477,26 +479,33 @@ def g_rhs(
                 rhs_m, grads = one_moment(j0 + i, near[i], near[i + 2], grads)
                 return jax.lax.dynamic_update_index_in_dim(buf, rhs_m, i, axis=0), grads
 
-            buf = vary_like(jnp.zeros((size,) + g.shape[1:], rhs.dtype), g)
+            buf = vary_like(jnp.zeros((size,) + g.shape[1:], buf_dtype), g)
             buf, grads = jax.lax.fori_loop(0, size, fill, (buf, grads))
             if acc is not None:
-                buf = jax.lax.dynamic_slice_in_dim(rhs, j0, size) + scale * buf
-            rhs = jax.lax.dynamic_update_slice_in_dim(rhs, buf, j0, axis=0)
-            return rhs, grads
+                outs = tuple(
+                    jax.lax.dynamic_update_slice_in_dim(
+                        out, jax.lax.dynamic_slice_in_dim(out, j0, size) + s * buf, j0, axis=0
+                    )
+                    for out, s in zip(outs, scales)
+                )
+            else:
+                outs = (jax.lax.dynamic_update_slice_in_dim(outs[0], buf, j0, axis=0),)
+            return outs, grads
 
         zero = vary_like(jnp.zeros_like(dphi_dx), g)  # gradient of g₋₁
         dtype = jnp.result_type(g, z_plus, z_minus, kx, ky, kz)  # as the batched path
         if acc is None:
-            start = scratch_like(g, dtype)
+            start = (scratch_like(g, dtype),)
         else:  # the dtype of acc + scale·∂g/∂t, as below
-            start = acc.astype(jnp.result_type(acc, scale, dtype))
+            start = tuple(a.astype(jnp.result_type(a, s, dtype)) for a, s in zip(accs, scales))
+        buf_dtype = jnp.result_type(*start)
         carry = (start, ((zero, zero), gradient(g[0])))
         size = min(G_RHS_IN_PLACE_GROUP, M + 1)
         n_full, rem = divmod(M + 1, size)
         carry = jax.lax.fori_loop(0, n_full, lambda i, c: group(i * size, size, c), carry)
         if rem:
             carry = group(n_full * size, rem, carry)
-        return carry[0]
+        return carry[0] if isinstance(acc, tuple) else carry[0][0]
 
     dg_dx = to_real(1j * kx_3d * g)
     dg_dy = to_real(1j * ky_3d * g)
@@ -511,7 +520,10 @@ def g_rhs(
 
     rhs = -(jnp.fft.rfftn(brackets, axes=(-3, -2, -1)) + streaming) * dealias_mask
     rhs = rhs.at[:, 0, 0, 0].set(0.0)
-    return rhs if acc is None else acc + scale * rhs
+    if acc is None:
+        return rhs
+    total = tuple(a + s * rhs for a, s in zip(accs, scales))
+    return total if isinstance(acc, tuple) else total[0]
 
 
 def initialize_hermite_moments(

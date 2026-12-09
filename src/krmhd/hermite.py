@@ -521,12 +521,16 @@ def imex_factor(
     return ImexFactor(eliminate, substitute, 1.0 / q)
 
 
-def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
+def imex_solve(factor: ImexFactor, rhs: Array, difference: bool = False) -> Array | tuple[Array, Array]:
     """Solve (I - γ·dt·L)·x = rhs at every Fourier point, with factors from imex_factor.
 
     rhs is moment-major, (M+1, Nz, Ny, Nx//2+1); x has its shape and the dtype
     rhs promotes to with the factors. When advance_in_place(rhs) (Issue #186),
     the solve runs one k_z plane at a time and overwrites rhs.
+
+    difference: return (x, x - rhs), x - rhs being γ·dt·L·x. In place, x - rhs
+    overwrites rhs and x takes a new buffer, so the pair holds two copies of g,
+    not the three of x, rhs and their difference.
     """
     if advance_in_place(rhs):
 
@@ -535,9 +539,20 @@ def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
             x = _imex_solve_all(f, jax.lax.dynamic_slice_in_dim(b, iz, 1, axis=1))
             return jax.lax.dynamic_update_slice_in_dim(b, x, iz, axis=1)
 
+        def plane_and_difference(iz: Array, c: tuple[Array, Array]) -> tuple[Array, Array]:
+            x, b = c
+            f = ImexFactor(*(jax.lax.dynamic_slice_in_dim(a, iz, 1, axis=1) for a in factor))
+            b_iz = jax.lax.dynamic_slice_in_dim(b, iz, 1, axis=1)
+            x_iz = _imex_solve_all(f, b_iz)
+            return (jax.lax.dynamic_update_slice_in_dim(x, x_iz, iz, axis=1),
+                    jax.lax.dynamic_update_slice_in_dim(b, x_iz - b_iz, iz, axis=1))
+
         rhs = rhs.astype(jnp.result_type(rhs, *factor))  # as the all-at-once solve
+        if difference:
+            return jax.lax.fori_loop(0, rhs.shape[1], plane_and_difference, (scratch_like(rhs), rhs))
         return jax.lax.fori_loop(0, rhs.shape[1], plane, rhs)
-    return _imex_solve_all(factor, rhs)
+    x = _imex_solve_all(factor, rhs)
+    return (x, x - rhs) if difference else x
 
 
 def _imex_solve_all(factor: ImexFactor, x: Array) -> Array:
