@@ -1161,8 +1161,7 @@ def initialize_hermite_moments(
     """
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
 
-    # Initialize all moments to zero in Fourier space
-    g = jnp.zeros(shape, dtype=jnp.complex64)
+    g = jnp.zeros(shape, dtype=complex)
 
     # Add small perturbations to higher moments if requested
     # In practice, this would involve setting specific k modes

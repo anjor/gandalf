@@ -721,6 +721,18 @@ class TestKRMHDState:
         # First moment should be non-zero (velocity perturbation)
         assert jnp.any(g_pert[:, :, :, 1] != 0.0), "g_1 should have perturbation"
 
+    def test_fluid_random_spectrum_steps_under_x64(self):
+        from jax.experimental import enable_x64
+        from krmhd.physics import initialize_random_spectrum
+        from krmhd.timestepping import gandalf_step
+
+        with enable_x64():
+            grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
+            state = initialize_random_spectrum(grid, M=0, nu=0.0, k_max=2.0)
+            assert state.g.dtype == state.z_plus.dtype == jnp.complex128
+            stepped = gandalf_step(state, dt=1e-3, eta=0.0, v_A=1.0)
+            assert stepped.g.dtype == jnp.complex128
+
     def test_initialize_hermite_moments_vmap(self):
         """Test that initialize_hermite_moments works with jax.vmap (Issue #83)."""
         from krmhd.physics import initialize_hermite_moments
