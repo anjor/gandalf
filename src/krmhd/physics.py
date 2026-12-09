@@ -401,29 +401,6 @@ def physical_to_elsasser(phi: Array, A_parallel: Array) -> tuple[Array, Array]:
 # =============================================================================
 
 
-@jax.jit
-def zero_k0_mode(field: Array) -> Array:
-    """
-    Zero out the k=0 mode (mean field) in Fourier space.
-
-    The k=0 mode represents the spatial mean of a field. In RMHD, we typically
-    want to suppress mean field evolution to focus on fluctuations. This is
-    especially important for numerical stability over long integrations.
-
-    Args:
-        field: Field in Fourier space (shape: [..., Nz, Ny, Nx//2+1])
-            The k=0 mode is at index [0, 0, 0]
-
-    Returns:
-        Field with k=0 mode set to exactly zero
-
-    Note:
-        This operation is defensive - initialization should already ensure k=0
-        is zero, but numerical round-off could cause drift over time.
-    """
-    return field.at[0, 0, 0].set(0.0 + 0.0j)
-
-
 def enforce_hermitian_state(state: KRMHDState) -> KRMHDState:
     """
     Remove the anti-Hermitian ghost from z± and every Hermite moment g_m.
@@ -464,8 +441,113 @@ def enforce_hermitian_state(state: KRMHDState) -> KRMHDState:
 # =============================================================================
 # Elsasser RHS Functions (GANDALF Energy-Conserving Formulation)
 # =============================================================================
-# NOTE: This is the ONLY formulation we use. The simplified -∇²⊥{z⁻, z⁺}
-# formulation does NOT conserve energy and has been removed to avoid confusion.
+
+# Real-space perpendicular gradients (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ), Φ = (ξ⁺ + ξ⁻)/2 and
+# Ψ = (ξ⁺ - ξ⁻)/2, each [Nz, Ny, Nx]: what the Hermite brackets read.
+PhiPsiGradients = tuple[Array, Array, Array, Array]
+
+
+def _real_gradient(
+    f: Array, kx: Array, ky: Array, Nz: int, Ny: int, Nx: int
+) -> tuple[Array, Array]:
+    """(∂x f, ∂y f) in real space: 2 inverse FFTs."""
+    return (
+        rfftn_inverse(derivative_x(f, kx), Nz, Ny, Nx),
+        rfftn_inverse(derivative_y(f, ky), Nz, Ny, Nx),
+    )
+
+
+def _phi_psi(dz_plus: tuple[Array, Array], dz_minus: tuple[Array, Array]) -> PhiPsiGradients:
+    """∇Φ and ∇Ψ from the real-space gradients of ξ⁺ and ξ⁻."""
+    (px, py), (mx, my) = dz_plus, dz_minus
+    return (px + mx) / 2.0, (py + my) / 2.0, (px - mx) / 2.0, (py - my) / 2.0
+
+
+def phi_psi_gradients(
+    z_plus: Array, z_minus: Array, kx: Array, ky: Array, Nz: int, Ny: int, Nx: int
+) -> PhiPsiGradients:
+    """Real-space ∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ from ξ± (4 inverse FFTs)."""
+    return _phi_psi(
+        _real_gradient(z_plus, kx, ky, Nz, Ny, Nx), _real_gradient(z_minus, kx, ky, Nz, Ny, Nx)
+    )
+
+
+def elsasser_nonlinear(
+    z_plus: Array,
+    z_minus: Array,
+    kx: Array,
+    ky: Array,
+    dealias_mask: Array,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+) -> tuple[Array, Array, PhiPsiGradients]:
+    """
+    Elsasser nonlinear terms NL± and the gradients of Φ and Ψ, from one set of transforms.
+
+    GANDALF's energy-conserving form (nonlin.cu), with L± = -k⊥²ξ±:
+        B = {ξ⁺, L⁻} + {ξ⁻, L⁺},   P = {ξ⁺, ξ⁻}
+        NL± = ½·(k⊥⁻²·B ± P),       NL± = 0 at k⊥ = 0
+    so ∂ξ±/∂t = NL± ± ∂∥ξ± + η∇²ξ± (elsasser_rhs). B and P are formed in real
+    space from ∇ξ± and ∇L± and dealiased after one forward FFT each. The ½ is
+    applied inside the original GANDALF's inverse-Laplacian kernel multKPerpInv
+    (work_kernel.cu:39). The form conserves E = ¼∫(|∇⊥ξ⁺|² + |∇⊥ξ⁻|²)dx.
+
+    Cost: 8 inverse and 2 forward FFTs. The real-space ∇ξ± give ∇Φ and ∇Ψ
+    (_phi_psi) at no further transform, for g_rhs and the Lawson slices at the
+    same ξ±; a caller that uses only those keeps 4 inverse FFTs once jit drops
+    the rest.
+
+    Args:
+        z_plus, z_minus: ξ± in Fourier space [Nz, Ny, Nx//2+1]
+        kx, ky: Wavenumber arrays
+        dealias_mask: 2/3 dealiasing mask [Nz, Ny, Nx//2+1]
+        Nz, Ny, Nx: Grid dimensions (static)
+
+    Returns:
+        (NL⁺, NL⁻, (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ)), NL± in Fourier space, the gradients in real space.
+    """
+    k_perp_squared = kx[jnp.newaxis, jnp.newaxis, :] ** 2 + ky[jnp.newaxis, :, jnp.newaxis] ** 2
+    zp_x, zp_y = dz_plus = _real_gradient(z_plus, kx, ky, Nz, Ny, Nx)
+    zm_x, zm_y = dz_minus = _real_gradient(z_minus, kx, ky, Nz, Ny, Nx)
+    lp_x, lp_y = _real_gradient(-k_perp_squared * z_plus, kx, ky, Nz, Ny, Nx)
+    lm_x, lm_y = _real_gradient(-k_perp_squared * z_minus, kx, ky, Nz, Ny, Nx)
+
+    # {f, h} = ∂x f·∂y h - ∂y f·∂x h
+    b = (zp_x * lm_y - zp_y * lm_x) + (zm_x * lp_y - zm_y * lp_x)
+    p = zp_x * zm_y - zp_y * zm_x
+
+    k_perp_zero = k_perp_squared == 0
+    half_inv_k_perp_squared = jnp.where(
+        k_perp_zero, 0.0, 0.5 / jnp.where(k_perp_zero, 1.0, k_perp_squared)
+    )
+    b_term = dealias(rfftn_forward(b), dealias_mask) * half_inv_k_perp_squared
+    p_term = jnp.where(k_perp_zero, 0.0, 0.5 * dealias(rfftn_forward(p), dealias_mask))
+    return b_term + p_term, b_term - p_term, _phi_psi(dz_plus, dz_minus)
+
+
+def elsasser_rhs(
+    z_plus: Array,
+    z_minus: Array,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    eta: float,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+) -> tuple[Array, Array, PhiPsiGradients]:
+    """
+    ∂ξ±/∂t = NL± ± ikz·ξ± + η∇²ξ± (GANDALF Eq. 2.12) and ∇Φ, ∇Ψ; see elsasser_nonlinear.
+
+    The linear term of each field is its own: +ikz·ξ⁺ and -ikz·ξ⁻. ∇² is the
+    full 3D Laplacian. Every term vanishes at k = 0.
+    """
+    nl_plus, nl_minus, grads = elsasser_nonlinear(z_plus, z_minus, kx, ky, dealias_mask, Nz, Ny, Nx)
+    rhs_plus = nl_plus + derivative_z(z_plus, kz) + eta * laplacian(z_plus, kx, ky, kz)
+    rhs_minus = nl_minus - derivative_z(z_minus, kz) + eta * laplacian(z_minus, kx, ky, kz)
+    return rhs_plus, rhs_minus, grads
 
 
 @partial(jax.jit, static_argnums=(7, 8, 9))
@@ -482,89 +564,12 @@ def z_plus_rhs(
     Nx: int,
 ) -> Array:
     """
-    Compute RHS for z⁺ using GANDALF's energy-conserving formulation.
+    ∂ξ⁺/∂t = ½k⊥⁻²[{ξ⁺, -k⊥²ξ⁻} + {ξ⁻, -k⊥²ξ⁺} + k⊥²{ξ⁺, ξ⁻}] + ∂∥ξ⁺ + η∇²ξ⁺.
 
-    This matches the original GANDALF Fortran/CUDA implementation from nonlin.cu:
-        bracket1 = {z⁺, -k⊥²z⁻} + {z⁻, -k⊥²z⁺}
-        bracket2 = -k⊥²{z⁺, z⁻}
-        RHS_nonlinear = (1/2) k⊥²^(-1) × [bracket1 - bracket2]
-
-    Which expands to:
-        ∂z⁺/∂t = (1/2)k⊥²^(-1)[{z⁺, -k⊥²z⁻} + {z⁻, -k⊥²z⁺} + k⊥²{z⁺, z⁻}] + ∂∥z⁺ + η∇²z⁺
-
-    Note: Linear term is +ikz·z⁺ (UNCOUPLED - same variable, not opposite!)
-
-    This formulation exactly conserves perpendicular gradient energy:
-        E = (1/4) ∫ (|∇⊥z⁺|² + |∇⊥z⁻|²) dx
-
-    Args:
-        z_plus: Elsasser z⁺ in Fourier space
-        z_minus: Elsasser z⁻ in Fourier space
-        kx, ky, kz: Wavenumber arrays
-        dealias_mask: 2/3 dealiasing mask
-        eta: Resistivity
-        Nz, Ny, Nx: Grid dimensions (static)
-
-    Returns:
-        Time derivative ∂z⁺/∂t in Fourier space
-
-    Reference:
-        Original GANDALF: nonlin.cu and timestep.cu (alf_adv function).
-        The (1/2) on the nonlinear term is applied inside the original
-        GANDALF's inverse-Laplacian kernel multKPerpInv (work_kernel.cu:39,
-        `.5f * f[index] * kPerp2Inv`), even though nonlin.cu itself shows
-        no factor — see the comment at timestep.cu:10.
+    GANDALF's energy-conserving formulation (nonlin.cu, timestep.cu alf_adv);
+    see elsasser_nonlinear. Args as elsasser_rhs; returns ∂ξ⁺/∂t in Fourier space.
     """
-    # Compute perpendicular Laplacian terms
-    lap_perp_z_plus = laplacian(z_plus, kx, ky, kz=None)   # -k⊥²z⁺
-    lap_perp_z_minus = laplacian(z_minus, kx, ky, kz=None)  # -k⊥²z⁻
-
-    # bracket1 = {z⁺, -k⊥²z⁻} + {z⁻, -k⊥²z⁺}
-    bracket1a = poisson_bracket_3d(z_plus, lap_perp_z_minus, kx, ky, Nz, Ny, Nx, dealias_mask)
-    bracket1b = poisson_bracket_3d(z_minus, lap_perp_z_plus, kx, ky, Nz, Ny, Nx, dealias_mask)
-    # NOTE: poisson_bracket_3d already applies dealias_mask, so this is redundant.
-    # However, we apply it again as defensive programming after linear combination.
-    # Minor performance cost (~2 array multiplications) for extra safety.
-    bracket1 = (bracket1a + bracket1b) * dealias_mask
-
-    # bracket2 = -k⊥²{z⁺, z⁻}
-    bracket_zm_zp = poisson_bracket_3d(z_plus, z_minus, kx, ky, Nz, Ny, Nx, dealias_mask)
-    bracket2 = laplacian(bracket_zm_zp, kx, ky, kz=None)  # -k⊥²{z⁺,z⁻}
-
-    # Compute: bracket1 - bracket2
-    combined_bracket = (bracket1 - bracket2) * dealias_mask  # Defensive dealiasing
-
-    # Apply inverse Laplacian: k⊥²^(-1) × [bracket1 - bracket2]
-    # In Fourier space: multiply by -1/k⊥² (negative because laplacian returns -k⊥²f)
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    # Apply inverse perpendicular Laplacian k⊥²^(-1)
-    # Physics: k=0 mode (domain-averaged quantities) doesn't evolve via Poisson bracket
-    # because {f,g} measures perpendicular advection, which vanishes at k⊥=0
-    k_perp_squared_safe = jnp.where(k_perp_squared == 0, 1.0, k_perp_squared)
-    inv_laplacian = combined_bracket / (-k_perp_squared_safe)
-    inv_laplacian = jnp.where(k_perp_squared == 0, 0.0 + 0.0j, inv_laplacian)  # Set k=0 → 0
-
-    # Parallel gradient term: +ikz·z⁺ (GANDALF Eq. 2.12 - UNCOUPLED!)
-    # Note: Linear term is +ikz·ξ⁺ (same variable), not +ikz·ξ⁻
-    parallel_grad_z_plus = derivative_z(z_plus, kz)
-
-    # Assemble RHS: ∂z⁺/∂t = ... + ikz·z⁺
-    # Note: -inv_laplacian because laplacian() returns -k²f, need negative to get +k⁻²·[...]
-    # The 0.5 is the (1/2) in front of the Elsasser nonlinearity; in the
-    # original GANDALF it lives inside multKPerpInv (work_kernel.cu:39)
-    rhs = -0.5 * inv_laplacian + parallel_grad_z_plus
-
-    # Add dissipation
-    lap_z_plus = laplacian(z_plus, kx, ky, kz)
-    rhs = rhs + eta * lap_z_plus
-
-    # Zero k=0 mode
-    rhs = zero_k0_mode(rhs)
-
-    return rhs
+    return elsasser_rhs(z_plus, z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx)[0]
 
 
 @partial(jax.jit, static_argnums=(7, 8, 9))
@@ -581,80 +586,12 @@ def z_minus_rhs(
     Nx: int,
 ) -> Array:
     """
-    Compute RHS for z⁻ using GANDALF's energy-conserving formulation.
+    ∂ξ⁻/∂t = ½k⊥⁻²[{ξ⁻, -k⊥²ξ⁺} + {ξ⁺, -k⊥²ξ⁻} + k⊥²{ξ⁻, ξ⁺}] - ∂∥ξ⁻ + η∇²ξ⁻.
 
-    This matches the original GANDALF Fortran/CUDA implementation.
-    For z⁻, the signs differ from z⁺ in the parallel gradient term:
-        ∂z⁻/∂t = (1/2)k⊥²^(-1)[{z⁻, -k⊥²z⁺} + {z⁺, -k⊥²z⁻} + k⊥²{z⁻, z⁺}] - ∂∥z⁻ + η∇²z⁻
-
-    Note: Linear term is -ikz·z⁻ (UNCOUPLED - same variable, not opposite!)
-    (Opposite sign on parallel gradient compared to z⁺)
-
-    Args:
-        z_plus: Elsasser z⁺ in Fourier space
-        z_minus: Elsasser z⁻ in Fourier space
-        kx, ky, kz: Wavenumber arrays
-        dealias_mask: 2/3 dealiasing mask
-        eta: Resistivity
-        Nz, Ny, Nx: Grid dimensions (static)
-
-    Returns:
-        Time derivative ∂z⁻/∂t in Fourier space
-
-    Reference:
-        Original GANDALF: nonlin.cu and timestep.cu (alf_adv function).
-        The (1/2) on the nonlinear term is applied inside the original
-        GANDALF's inverse-Laplacian kernel multKPerpInv (work_kernel.cu:39,
-        `.5f * f[index] * kPerp2Inv`), even though nonlin.cu itself shows
-        no factor — see the comment at timestep.cu:10.
+    The z⁺ formula with the roles of ξ⁺ and ξ⁻ swapped and the opposite sign
+    on the parallel gradient; see elsasser_nonlinear. Returns ∂ξ⁻/∂t in Fourier space.
     """
-    # Compute perpendicular Laplacian terms
-    lap_perp_z_plus = laplacian(z_plus, kx, ky, kz=None)
-    lap_perp_z_minus = laplacian(z_minus, kx, ky, kz=None)
-
-    # bracket1 = {z⁻, -k⊥²z⁺} + {z⁺, -k⊥²z⁻}  (same as z⁺ but roles swapped)
-    bracket1a = poisson_bracket_3d(z_minus, lap_perp_z_plus, kx, ky, Nz, Ny, Nx, dealias_mask)
-    bracket1b = poisson_bracket_3d(z_plus, lap_perp_z_minus, kx, ky, Nz, Ny, Nx, dealias_mask)
-    # NOTE: Defensive dealiasing after linear combination (same reasoning as z_plus_rhs)
-    bracket1 = (bracket1a + bracket1b) * dealias_mask
-
-    # bracket2 = -k⊥²{z⁻, z⁺}
-    bracket_zp_zm = poisson_bracket_3d(z_minus, z_plus, kx, ky, Nz, Ny, Nx, dealias_mask)
-    bracket2 = laplacian(bracket_zp_zm, kx, ky, kz=None)
-
-    # Compute: bracket1 - bracket2
-    combined_bracket = (bracket1 - bracket2) * dealias_mask  # Defensive dealiasing
-
-    # Apply inverse perpendicular Laplacian k⊥²^(-1)
-    # Physics: k=0 mode (domain-averaged quantities) doesn't evolve via Poisson bracket
-    # because {f,g} measures perpendicular advection, which vanishes at k⊥=0
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    k_perp_squared_safe = jnp.where(k_perp_squared == 0, 1.0, k_perp_squared)
-    inv_laplacian = combined_bracket / (-k_perp_squared_safe)
-    inv_laplacian = jnp.where(k_perp_squared == 0, 0.0 + 0.0j, inv_laplacian)  # Set k=0 → 0
-
-    # Parallel gradient term: -ikz·z⁻ (GANDALF Eq. 2.12 - UNCOUPLED!)
-    # Note: Linear term is -ikz·ξ⁻ (same variable), not -ikz·ξ⁺
-    parallel_grad_z_minus = derivative_z(z_minus, kz)
-
-    # Assemble RHS: ∂z⁻/∂t = ... - ikz·z⁻
-    # Note: -inv_laplacian because laplacian() returns -k²f, need negative to get +k⁻²·[...]
-    # The 0.5 is the (1/2) in front of the Elsasser nonlinearity; in the
-    # original GANDALF it lives inside multKPerpInv (work_kernel.cu:39)
-    rhs = -0.5 * inv_laplacian - parallel_grad_z_minus
-
-    # Add dissipation
-    lap_z_minus = laplacian(z_minus, kx, ky, kz)
-    rhs = rhs + eta * lap_z_minus
-
-    # Zero k=0 mode
-    rhs = zero_k0_mode(rhs)
-
-    return rhs
-
+    return elsasser_rhs(z_plus, z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx)[1]
 
 # =============================================================================
 # Hermite Moment RHS Functions (Ion Compressive Hierarchy G±)
@@ -678,6 +615,7 @@ def g_rhs(
     closure: str = "zero",
     acc: Array | None = None,
     scale: float = 1.0,
+    grads: PhiPsiGradients | None = None,
 ) -> Array:
     """
     Right-hand side of the Hermite hierarchy for all moments (thesis Eqs. 2.7-2.10).
@@ -700,7 +638,8 @@ def g_rhs(
     ∇(T g)ₘ = T[m,m+1]·∇gₘ₊₁ + T[m,m-1]·∇gₘ₋₁ is formed in real space from the
     neighbouring moments, and the two brackets of a moment are summed before
     one forward FFT. That is 3 FFTs per moment plus 4 for the gradients of Φ
-    and Ψ, and each transform covers all moments in one batched FFT call.
+    and Ψ (none when `grads` is given), and each transform covers all moments
+    in one batched FFT call.
 
     Memory (Issue #186): when hermite.advance_in_place(g), the moments go one
     at a time instead, in groups of eight that are read and written together,
@@ -722,6 +661,8 @@ def g_rhs(
         closure: "zero" (default) or "symmetric" (static; requires M ≥ 2)
         acc: Optional array of g's shape to add the result into
         scale: Factor on ∂g/∂t when `acc` is given
+        grads: phi_psi_gradients(z_plus, z_minus, ...) if the caller has them
+            (elsasser_nonlinear returns them)
 
     Returns:
         ∂g/∂t [M+1, Nz, Ny, Nx//2+1], projected onto the 2/3 band, with the
@@ -757,12 +698,9 @@ def g_rhs(
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
-    phi = (z_plus + z_minus) / 2.0
-    psi = (z_plus - z_minus) / 2.0
-    dphi_dx = to_real(1j * kx_3d * phi)
-    dphi_dy = to_real(1j * ky_3d * phi)
-    dpsi_dx = to_real(1j * kx_3d * psi)
-    dpsi_dy = to_real(1j * ky_3d * psi)
+    if grads is None:
+        grads = phi_psi_gradients(z_plus, z_minus, kx, ky, Nz, Ny, Nx)
+    dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
     sqrt_beta = jnp.sqrt(beta_i)
 
     if advance_in_place(g):
