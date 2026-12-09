@@ -345,10 +345,10 @@ class TestPauseResume:
     @staticmethod
     def _config(output_dir, checkpoint_interval=None):
         """A run forced from rest hard enough that the CFL dt changes every step."""
-        from krmhd.config import ForcingConfig, InitialConditionConfig
+        from krmhd.config import ForcingConfig, ZeroIC
         return decaying_turbulence_config(
             grid=GridConfig(Nx=8, Ny=8, Nz=8),
-            initial_condition=InitialConditionConfig(type="zero", M=4),
+            initial_condition=ZeroIC(M=4),
             time_integration=TimeIntegrationConfig(n_steps=5, save_interval=1,
                                                    checkpoint_interval=checkpoint_interval),
             io=IOConfig(output_dir=str(output_dir)),
@@ -438,12 +438,12 @@ class TestAdaptiveTimestep:
     """Without dt_fixed, dt is the CFL estimate re-evaluated after every step (Issue #188)."""
 
     def test_forced_run_from_rest_shortens_dt(self, tmp_path):
-        from krmhd.config import ForcingConfig, InitialConditionConfig
+        from krmhd.config import ForcingConfig, ZeroIC
         from krmhd.io import load_checkpoint
 
         config = decaying_turbulence_config(
             grid=GridConfig(Nx=8, Ny=8, Nz=8),
-            initial_condition=InitialConditionConfig(type="zero", M=4),
+            initial_condition=ZeroIC(M=4),
             time_integration=TimeIntegrationConfig(n_steps=6, save_interval=3, checkpoint_interval=3),
             io=IOConfig(output_dir=str(tmp_path)),
             forcing=ForcingConfig(enabled=True, amplitude=5.0, k_min=1.0, k_max=3.0, seed=0),

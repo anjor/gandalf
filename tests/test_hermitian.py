@@ -35,7 +35,7 @@ from krmhd import (
     initialize_orszag_tang,
     initialize_random_spectrum,
 )
-from krmhd.config import GridConfig, InitialConditionConfig, SimulationConfig
+from krmhd.config import AlfvenWaveIC, GridConfig, OrszagTangIC, RandomSpectrumIC, SimulationConfig, ZeroIC
 from krmhd.io import HERMITIAN_GHOST_TOLERANCE, load_checkpoint, save_checkpoint
 from krmhd.physics import physical_to_elsasser
 from krmhd.spectral import rfftn_inverse
@@ -355,13 +355,13 @@ def test_orszag_tang_and_hermite_moments_hermitian():
 @pytest.mark.parametrize(
     "ic",
     [
-        InitialConditionConfig(type="random_spectrum", M=4, k_max=1e3, g_perturbation_amplitude=1e-3),
-        InitialConditionConfig(type="alfven_wave", M=4, k_wave=[0.0, 2.0, 1.0]),
-        InitialConditionConfig(type="alfven_wave", M=4, k_wave=[0.0, 0.0, 1.0]),
-        InitialConditionConfig(type="orszag_tang", M=2),
-        InitialConditionConfig(type="zero", M=2),
+        RandomSpectrumIC(M=4, k_max=1e3, g_perturbation_amplitude=1e-3),
+        AlfvenWaveIC(M=4, k_wave=[0.0, 2.0, 1.0]),
+        AlfvenWaveIC(M=4, k_wave=[0.0, 0.0, 1.0]),
+        OrszagTangIC(M=2),
+        ZeroIC(M=2),
     ],
-    ids=lambda ic: f"{ic.type}-{ic.k_wave}",
+    ids=lambda ic: f"{ic.type}-{getattr(ic, 'k_wave', '')}",
 )
 def test_config_initial_states_hermitian(ic):
     config = SimulationConfig(grid=GridConfig(Nx=16, Ny=16, Nz=8), initial_condition=ic)

@@ -25,9 +25,6 @@ physics:
 initial_condition:
   type: alfven_wave
   amplitude: 0.01  # Small amplitude for linear regime
-  alpha: 1.667
-  k_min: 1.0
-  k_max: 10.0
   k_wave:
   - 0.0
   - 0.0

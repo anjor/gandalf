@@ -6,9 +6,9 @@
 """
 
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 import yaml
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, FiniteFloat, Field, ValidationInfo, field_validator, model_validator
 import numpy as np
 
 from krmhd.timestepping import check_hyper_order
@@ -111,47 +111,49 @@ class PhysicsConfig(BaseModel):
         return self
 
 
-class InitialConditionConfig(BaseModel):
-    """Initial condition configuration."""
+class _InitialCondition(BaseModel):
+    M: int = Field(20, ge=0, description="Number of Hermite moments")
 
-    type: Literal[
-        "random_spectrum",
-        "alfven_wave",
-        "kinetic_alfven_wave",
-        "orszag_tang",
-        "zero"
-    ] = Field("random_spectrum", description="Type of initial condition")
 
+class RandomSpectrumIC(_InitialCondition):
+    """Random-phase power-law spectrum (physics.initialize_random_spectrum)."""
+
+    type: Literal["random_spectrum"] = "random_spectrum"
     amplitude: float = Field(1.0, ge=0, description="Initial amplitude")
     alpha: float = Field(1.667, description="Spectral index (k^-alpha, 5/3 for Kolmogorov)")
     k_min: float = Field(1.0, gt=0, description="Minimum wavenumber")
     k_max: float = Field(10.0, gt=0, description="Maximum wavenumber")
-
-    k_wave: list[float] = Field(
-        [0.0, 0.0, 1.0],
-        description="Wave vector [kx, ky, kz]"
-    )
-
-    M: int = Field(20, ge=0, description="Number of Hermite moments")
     g_perturbation_amplitude: float = Field(
         0.0, ge=0,
         description="Amplitude of Hermite moment perturbations for kinetic physics seeding"
     )
 
-    @field_validator('k_wave')
-    @classmethod
-    def check_k_wave_length(cls, v: list[float]) -> list[float]:
-        """k_wave must have 3 finite components."""
-        if len(v) != 3:
-            raise ValueError(f"k_wave must have 3 components, got {len(v)}")
 
-        import math
-        for i, val in enumerate(v):
-            if not math.isfinite(val):
-                raise ValueError(
-                    f"k_wave[{i}] must be finite (not NaN/Inf), got {val}"
-                )
-        return v
+class AlfvenWaveIC(_InitialCondition):
+    """One Alfvén wave at the grid wavenumber nearest k_wave (physics.initialize_alfven_wave)."""
+
+    type: Literal["alfven_wave"] = "alfven_wave"
+    amplitude: float = Field(1.0, ge=0, description="Initial amplitude")
+    k_wave: list[FiniteFloat] = Field(
+        [0.0, 0.0, 1.0], min_length=3, max_length=3, description="Wave vector [kx, ky, kz]"
+    )
+
+
+class OrszagTangIC(_InitialCondition):
+    """Orszag-Tang vortex (physics.initialize_orszag_tang)."""
+
+    type: Literal["orszag_tang"] = "orszag_tang"
+
+
+class ZeroIC(_InitialCondition):
+    """All fields zero."""
+
+    type: Literal["zero"] = "zero"
+
+
+InitialConditionConfig = Annotated[
+    RandomSpectrumIC | AlfvenWaveIC | OrszagTangIC | ZeroIC, Field(discriminator="type")
+]
 
 
 class ForcingConfig(BaseModel):
@@ -290,14 +292,18 @@ class SimulationConfig(BaseModel):
 
     grid: GridConfig = Field(default_factory=GridConfig)
     physics: PhysicsConfig = Field(default_factory=PhysicsConfig)
-    initial_condition: InitialConditionConfig = Field(
-        default_factory=InitialConditionConfig
-    )
+    initial_condition: InitialConditionConfig = Field(default_factory=RandomSpectrumIC)
     forcing: ForcingConfig = Field(default_factory=ForcingConfig)
     time_integration: TimeIntegrationConfig = Field(
         default_factory=TimeIntegrationConfig
     )
     io: IOConfig = Field(default_factory=IOConfig)
+
+    @field_validator("initial_condition", mode="before")
+    @classmethod
+    def default_initial_condition_type(cls, v):
+        """A mapping without a type is a random spectrum."""
+        return {"type": "random_spectrum", **v} if isinstance(v, dict) else v
 
     @classmethod
     def from_yaml(cls, filepath: str | Path) -> "SimulationConfig":
@@ -372,13 +378,10 @@ class SimulationConfig(BaseModel):
             )
 
         elif ic.type == "alfven_wave":
-            kx, ky, kz = ic.k_wave
             return initialize_alfven_wave(
                 grid,
-                M=ic.M,
-                kx=kx,
-                ky=ky,
-                kz=kz,
+                ic.M,
+                *ic.k_wave,
                 amplitude=ic.amplitude,
                 beta_i=self.physics.beta_i,
                 nu=self.physics.nu,
@@ -416,9 +419,6 @@ class SimulationConfig(BaseModel):
                 time=0.0,
                 grid=grid
             )
-
-        else:
-            raise ValueError(f"Unknown initial condition type: {ic.type}")
 
     def get_output_dir(self) -> Path:
         """Return io.output_dir as a Path, creating it.
@@ -530,8 +530,7 @@ def decaying_turbulence_config(**kwargs) -> SimulationConfig:
         description="Decaying turbulence with k^(-5/3) initial spectrum",
         grid=GridConfig(Nx=64, Ny=64, Nz=32),
         physics=PhysicsConfig(v_A=1.0, eta=0.01, nu=0.01, beta_i=1.0),
-        initial_condition=InitialConditionConfig(
-            type="random_spectrum",
+        initial_condition=RandomSpectrumIC(
             amplitude=1.0,
             alpha=1.667,
             k_min=1.0,
@@ -563,8 +562,7 @@ def driven_turbulence_config(**kwargs) -> SimulationConfig:
         description="Driven turbulence with Gaussian white noise forcing",
         grid=GridConfig(Nx=64, Ny=64, Nz=32),
         physics=PhysicsConfig(v_A=1.0, eta=0.02, nu=0.02, beta_i=1.0),
-        initial_condition=InitialConditionConfig(
-            type="random_spectrum",
+        initial_condition=RandomSpectrumIC(
             amplitude=0.1,
             alpha=1.667,
             k_min=1.0,
@@ -601,10 +599,7 @@ def orszag_tang_config(**kwargs) -> SimulationConfig:
         description="Orszag-Tang vortex benchmark",
         grid=GridConfig(Nx=128, Ny=128, Nz=32),
         physics=PhysicsConfig(v_A=1.0, eta=0.001, nu=0.001, beta_i=1.0),
-        initial_condition=InitialConditionConfig(
-            type="orszag_tang",
-            M=20
-        ),
+        initial_condition=OrszagTangIC(M=20),
         forcing=ForcingConfig(enabled=False),
         time_integration=TimeIntegrationConfig(
             n_steps=100,
