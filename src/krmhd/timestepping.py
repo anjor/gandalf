@@ -681,6 +681,181 @@ def _lawson_rk4_step(
     )
 
 
+MAX_SUBSTEPS = 4096
+
+# Relative slack on the Courant rule, so that round-off in v_j does not add a
+# substep: a dt from compute_cfl_timestep(mode="courant") gives every slice one.
+COURANT_RTOL = 1e-5
+
+
+def _slice_courant_speeds(grads: PhiPsiGradients, slice_speeds: Array) -> Array:
+    """v_j = max over space of |∇⊥(Φ + c_j Ψ)| for each slice speed c_j.
+
+    One reduction per slice, in sequence, so no [S, Nz, Ny, Nx] temporary.
+    """
+    dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
+
+    def speed(c: Array) -> Array:
+        return jnp.sqrt(jnp.max((dphi_dx + c * dpsi_dx) ** 2 + (dphi_dy + c * dpsi_dy) ** 2))
+
+    return jax.lax.map(speed, slice_speeds)
+
+
+def _substep_counts(speeds: Array, dt: Array, substep_courant: Array) -> Array:
+    """n_j = ceil(dt·v_j / substep_courant), clipped to [1, MAX_SUBSTEPS] (int32).
+
+    The ratio is first reduced by COURANT_RTOL. A non-finite ratio (NaN
+    fields) takes one substep, so a blown-up run fails as fast as lawson_rk4
+    would.
+    """
+    ratio = dt * speeds / substep_courant * (1.0 - COURANT_RTOL)
+    n = jnp.ceil(jnp.where(jnp.isfinite(ratio), ratio, 1.0))
+    return jnp.clip(n, 1, MAX_SUBSTEPS).astype(jnp.int32)
+
+
+def _stage_gradients(
+    grads: Tuple[PhiPsiGradients, PhiPsiGradients, PhiPsiGradients], theta: Array
+) -> PhiPsiGradients:
+    """Gradients of Φ and Ψ at t + θH from the quadratic through θ = 0, 1/2, 1.
+
+    The Lagrange weights are exactly (1, 0, 0), (0, 1, 0) and (0, 0, 1) at
+    the nodes, so a single substep sees lawson_rk4's stage values.
+    """
+    w0 = 2.0 * (theta - 0.5) * (theta - 1.0)
+    w1 = 4.0 * theta * (1.0 - theta)
+    w2 = 2.0 * theta * (theta - 0.5)
+    return tuple(w0 * a + w1 * b + w2 * c for a, b, c in zip(*grads))
+
+
+@partial(
+    jax.jit,
+    static_argnames=[
+        "Nz", "Ny", "Nx", "M", "hyper_r", "hyper_n", "hyper_rz", "hermite_chunk"
+    ],
+)
+def _gandalf_step_lawson_rk4_multirate_jit(
+    fields: KRMHDFields,
+    dt: float,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    eta: float,
+    beta_i: float,
+    nu: float,
+    M: int,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    hyper_r: int = 1,
+    hyper_n: int = 1,
+    eta_z: float = 0.0,
+    hyper_rz: int = 1,
+    *,
+    eigenvalues: Array,
+    P: Array,
+    P_inv: Array,
+    substep_courant: float = float("inf"),
+    hermite_chunk: int = 1,
+) -> KRMHDFields:
+    """Jitted multirate step (scheme="lawson_rk4_multirate"); krmhd.multirate's module docstring has the scheme.
+
+    Takes _gandalf_step_lawson_rk4_jit's arguments, plus:
+        substep_courant: C·min(Δx, Δy, Δz), a scalar or one value per slice in the
+            order of eigenvalues; slice j takes
+            n_j = ceil(dt·v_j / substep_courant_j) substeps (_substep_counts). The
+            default, inf, gives one substep per slice: the lawson_rk4 step.
+        hermite_chunk: Slices advanced together (static). The slices are sorted by
+            substep count and a chunk takes the substeps of its fastest slice, so a
+            chunk above one buys batching with extra substeps.
+
+    The step always runs in place, like lawson_rk4's in-place path: one g-sized
+    buffer holds g, then the slices, then g^(n+1). The eigensystem must be real
+    and well conditioned, as for lawson_rk4 (compute_streaming_eigensystem).
+    """
+    nl_plus, nl_minus, grads_n = elsasser_nonlinear(
+        fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
+    )
+    grads_half, z_plus_undamped, z_minus_undamped = _elsasser_midpoint(
+        fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
+    )
+
+    if M == 0:
+        g_new = fields.g
+    else:
+        lam = eigenvalues
+        sqrt_beta = jnp.sqrt(beta_i)
+        kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
+        real = jnp.real(fields.z_plus).dtype
+
+        grads_new = phi_psi_gradients(z_plus_undamped, z_minus_undamped, kx, ky, Nz, Ny, Nx)
+        grads = (grads_n, grads_half, grads_new)
+        counts = _substep_counts(
+            _slice_courant_speeds(grads[0], sqrt_beta * lam), dt, substep_courant
+        )
+
+        order = jnp.argsort(counts)
+        lam, counts = lam[order], counts[order]
+        P, P_inv = P[:, order], P_inv[order, :]
+
+        if M >= 2:
+            # Hyper-collisions once per macro step, in the back-projection as in lawson_rk4
+            P = P * _collision_factors(M, nu, hyper_n, dt, P.dtype)[:, jnp.newaxis]
+
+        def substeps(h: Array, lam_c: Array, n: Array) -> Array:
+            """n Lawson-RK4 substeps of dt/n for slices h [C, Nz, Ny, Nx//2+1]."""
+            n_real = n.astype(real)
+            step = dt / n_real
+            slice_speeds = sqrt_beta * lam_c
+            lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
+            E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * step / 2.0)
+
+            def advect(stage_grads: PhiPsiGradients, h_stage: Array) -> Array:
+                return _slice_advection_rhs(
+                    stage_grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
+                )
+
+            def substep(i: Array, h: Array) -> Array:
+                i_real = i.astype(real)
+                grads_start = _stage_gradients(grads, i_real / n_real)
+                grads_mid = _stage_gradients(grads, (i_real + 0.5) / n_real)
+                grads_end = _stage_gradients(grads, (i_real + 1.0) / n_real)
+                k = advect(grads_start, h)
+                acc = E_half * E_half * (h + (step / 6.0) * k)
+                k = advect(grads_mid, E_half * (h + (step / 2.0) * k))
+                acc = acc + (step / 3.0) * E_half * k
+                k = advect(grads_mid, E_half * h + (step / 2.0) * k)
+                acc = acc + (step / 3.0) * E_half * k
+                k = advect(grads_end, E_half * (E_half * h + step * k))
+                return acc + (step / 6.0) * k
+
+            return jax.lax.fori_loop(0, n, substep, h)
+
+        chunk = min(hermite_chunk, M + 1)
+
+        def advance(g: Array, j0: Array | int, size: int) -> Array:
+            h = jax.lax.dynamic_slice_in_dim(g, j0, size)
+            n = jax.lax.dynamic_index_in_dim(counts, j0 + size - 1, keepdims=False)
+            h = substeps(h, jax.lax.dynamic_slice_in_dim(lam, j0, size), n)
+            return jax.lax.dynamic_update_slice_in_dim(g, h, j0, axis=0)
+
+        dtype = jnp.result_type(fields.g, P, fields.z_plus, fields.z_minus, kx, ky, kz)
+        g = _apply_moment_matrix_in_place(fields.g.astype(dtype), P_inv)
+        n_full, rem = divmod(M + 1, chunk)
+        g = jax.lax.fori_loop(0, n_full, lambda i, g: advance(g, i * chunk, chunk), g)
+        if rem:
+            g = advance(g, n_full * chunk, rem)
+        g_new = _apply_moment_matrix_in_place(g, P)
+
+    z_plus_new, z_minus_new, g_new = _post_step_dissipation(
+        z_plus_undamped, z_minus_undamped, g_new, dt, kx, ky, kz, dealias_mask, eta,
+        Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
+    )
+    return KRMHDFields(
+        z_plus=z_plus_new, z_minus=z_minus_new, g=g_new, time=fields.time + dt
+    )
+
+
 Scheme = Literal["imex_rk222", "imex_ars343", "lawson_rk4", "lawson_rk4_multirate"]
 SUPPORTED_SCHEMES: frozenset[str] = frozenset(get_args(Scheme))
 _LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
@@ -1366,8 +1541,6 @@ def _scheme_step(
         return _gandalf_step_lawson_rk4_jit(
             *args, **eigensystem, hermite_chunk=hermite_chunk, mesh=mesh
         )
-    from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
-
     return _gandalf_step_lawson_rk4_multirate_jit(
         *args, **eigensystem, substep_courant=consts.substep_courant,
         hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
@@ -1403,7 +1576,8 @@ def gandalf_step(
             3 to 17 times less damping than imex_rk222 (Issue #200).
         "lawson_rk4": _gandalf_step_lawson_rk4_jit. Integrating factor, midpoint
             RK2 for z±, Lawson-RK4 for g in the slice basis.
-        "lawson_rk4_multirate": krmhd.multirate (Issue #191). lawson_rk4 with
+        "lawson_rk4_multirate": _gandalf_step_lawson_rk4_multirate_jit, described
+            in krmhd.multirate (Issue #191). lawson_rk4 with
             ceil(dt·v_j / (substep_cfl·Δ)) Lawson-RK4 substeps for slice j, Φ and
             Ψ interpolated in time. With one substep per slice it is lawson_rk4.
             z± run at their own Courant limit with midpoint RK2, so it needs
