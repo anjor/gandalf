@@ -6,7 +6,7 @@ Fourier fields are [Nz, Ny, Nx//2+1] (rfft in x), z ∥ B₀.
 """
 
 from functools import partial
-from typing import Optional, Dict
+from typing import Any, Optional, Dict
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -26,7 +26,7 @@ from krmhd.spectral import (
     irfftn_batched,
     _rfft_paired_planes,
 )
-from krmhd.hermite import advance_in_place, compute_streaming_matrix
+from krmhd.hermite import advance_in_place, compute_streaming_matrix, vary_like
 
 
 class KRMHDState(BaseModel):
@@ -349,6 +349,21 @@ def z_minus_rhs(
     """∂ξ⁻/∂t = ½k⊥⁻²[{ξ⁻, -k⊥²ξ⁺} + {ξ⁺, -k⊥²ξ⁻} + k⊥²{ξ⁻, ξ⁺}] - ∂∥ξ⁻ + η∇²ξ⁻."""
     return elsasser_rhs(z_plus, z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx)[1]
 
+
+def streaming_coefficients(M: int, Lambda: float, closure: str, dtype: Any) -> tuple[Array, Array]:
+    """(T[m, m+1], T[m, m-1]) for m = 0..M, two [M+1] arrays of dtype; g_rhs's T.
+
+    Only T[1,0] depends on Λ, which may be traced: T is taken at Λ = 1, where
+    T[1,0] = 0, and that entry is set from Λ.
+    """
+    T = compute_streaming_matrix(M, 1.0, closure)
+    t_up = jnp.asarray(np.append(np.diag(T, 1), 0.0), dtype=dtype)
+    t_dn = jnp.asarray(np.insert(np.diag(T, -1), 0, 0.0), dtype=dtype)
+    if M >= 1:
+        t_dn = t_dn.at[1].set((1.0 - 1.0 / Lambda) / jnp.sqrt(2.0))
+    return t_up, t_dn
+
+
 @partial(jax.jit, static_argnames=("Nz", "Ny", "Nx", "closure"))
 def g_rhs(
     g: Array,
@@ -367,6 +382,7 @@ def g_rhs(
     acc: Array | None = None,
     scale: float = 1.0,
     grads: PhiPsiGradients | None = None,
+    streaming_rows: tuple[Array, Array] | None = None,
 ) -> Array:
     """Right-hand side of the Hermite hierarchy for all moments (thesis §2.2, Eqs. 2.7-2.10).
 
@@ -384,6 +400,9 @@ def g_rhs(
 
     g is moment-major [M+1, Nz, Ny, Nx//2+1]. grads, if given, is
     phi_psi_gradients(z_plus, z_minus, ...), as elsasser_nonlinear returns it.
+    streaming_rows, if given, is (T[m, m+1], T[m, m-1]) for each row of g, for
+    a g that holds a window of a larger hierarchy (the IMEX mesh path): rows
+    whose neighbours lie outside g come out wrong and are the caller's to drop.
     Returns ∂g/∂t, projected onto the 2/3 band with the k = 0 mode of every
     moment zero, or acc + scale·∂g/∂t when acc is given.
 
@@ -404,15 +423,9 @@ def g_rhs(
     needs only acc + scale·∂g/∂t never holds ∂g/∂t whole.
     """
     M = g.shape[0] - 1
-    real_dtype = jnp.finfo(g.dtype).dtype
-
-    # Only T[1,0] depends on Λ, which is traced here: take T at Λ = 1, where
-    # T[1,0] = 0, and set that entry from Λ.
-    T = compute_streaming_matrix(M, 1.0, closure)
-    t_up = jnp.asarray(np.append(np.diag(T, 1), 0.0), dtype=real_dtype)  # T[m, m+1]
-    t_dn = jnp.asarray(np.insert(np.diag(T, -1), 0, 0.0), dtype=real_dtype)  # T[m, m-1]
-    if M >= 1:
-        t_dn = t_dn.at[1].set((1.0 - 1.0 / Lambda) / jnp.sqrt(2.0))
+    if streaming_rows is None:
+        streaming_rows = streaming_coefficients(M, Lambda, closure, jnp.finfo(g.dtype).dtype)
+    t_up, t_dn = streaming_rows
     t_up = t_up[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
     t_dn = t_dn[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
 
@@ -464,17 +477,17 @@ def g_rhs(
                 rhs_m, grads = one_moment(j0 + i, near[i], near[i + 2], grads)
                 return jax.lax.dynamic_update_index_in_dim(buf, rhs_m, i, axis=0), grads
 
-            buf = jnp.zeros((size,) + g.shape[1:], rhs.dtype)
+            buf = vary_like(jnp.zeros((size,) + g.shape[1:], rhs.dtype), g)
             buf, grads = jax.lax.fori_loop(0, size, fill, (buf, grads))
             if acc is not None:
                 buf = jax.lax.dynamic_slice_in_dim(rhs, j0, size) + scale * buf
             rhs = jax.lax.dynamic_update_slice_in_dim(rhs, buf, j0, axis=0)
             return rhs, grads
 
-        zero = jnp.zeros_like(dphi_dx)  # gradient of g₋₁
+        zero = vary_like(jnp.zeros_like(dphi_dx), g)  # gradient of g₋₁
         dtype = jnp.result_type(g, z_plus, z_minus, kx, ky, kz)  # as the batched path
         if acc is None:
-            start = jnp.zeros(g.shape, dtype)
+            start = vary_like(jnp.zeros(g.shape, dtype), g)
         else:  # the dtype of acc + scale·∂g/∂t, as below
             start = acc.astype(jnp.result_type(acc, scale, dtype))
         carry = (start, ((zero, zero), gradient(g[0])))

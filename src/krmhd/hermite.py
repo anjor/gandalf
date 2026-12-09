@@ -199,11 +199,23 @@ ALL_AT_ONCE_G_BUFFERS = 14
 CPU_IN_PLACE_ENTRIES = 2**26  # 1 GiB in complex128
 
 
-def advance_in_place(g: Any) -> bool:
+def vary_like(y: Any, x: Any) -> Any:
+    """y typed as varying over the same shard_map mesh axes as x, as a loop carry
+    initialized from constants must be when the loop's outputs depend on x.
+
+    The identity outside shard_map, and on JAX versions without these types.
+    """
+    typeof = getattr(jax, "typeof", None)
+    vma = tuple(getattr(typeof(x), "vma", ())) if typeof else ()
+    return jax.lax.pvary(y, vma) if vma else y
+
+
+def advance_in_place(g: Any, buffers: int = ALL_AT_ONCE_G_BUFFERS, extra_bytes: int = 0) -> bool:
     """Whether g (an array, tracer or jax.ShapeDtypeStruct) is advanced in place.
 
     Decided at trace time on the default device; see HERMITE_IN_PLACE_ENTRIES.
-    On a mesh, g is one device's share.
+    On a mesh, g is one device's share. For a device that reports its memory,
+    the all-at-once step holds buffers g-sized buffers plus extra_bytes.
     """
     size = int(np.prod(g.shape))
     if HERMITE_IN_PLACE_ENTRIES is not None:
@@ -212,7 +224,7 @@ def advance_in_place(g: Any) -> bool:
     stats = None if device.platform == "cpu" else device.memory_stats()
     if not stats or "bytes_limit" not in stats:
         return size > CPU_IN_PLACE_ENTRIES
-    return ALL_AT_ONCE_G_BUFFERS * size * jnp.dtype(g.dtype).itemsize > stats["bytes_limit"]
+    return buffers * size * jnp.dtype(g.dtype).itemsize + extra_bytes > stats["bytes_limit"]
 
 
 def validate_closure(closure: str, M: int) -> None:
@@ -489,7 +501,7 @@ def imex_factor(
         q = a_mm + a2_coupling_m / q_next
         return q, q
 
-    q_M = jnp.broadcast_to(diagonal[M], a.shape)
+    q_M = vary_like(jnp.broadcast_to(diagonal[M], a.shape), a)
     _, q_below = jax.lax.scan(pivot, q_M, (diagonal[:M], a2_coupling), reverse=True)
     q = jnp.concatenate([q_below, q_M[None]])  # (M+1, Nz)
 

@@ -635,6 +635,12 @@ class TestAdvanceInPlace:
         # complex64 halves the bytes: 14 × 4.1 GiB fits 60 GiB
         assert not hermite.advance_in_place(jax.ShapeDtypeStruct(large.shape, jnp.complex64))
 
+    def test_extra_bytes_count_against_the_limit(self, monkeypatch):
+        hermite = self._with_device(monkeypatch, self._Device("gpu", 15 * 2**30))
+        share = jax.ShapeDtypeStruct((2**26,), jnp.complex128)
+        assert not hermite.advance_in_place(share)
+        assert hermite.advance_in_place(share, extra_bytes=2 * 2**30)
+
     def test_cpu_goes_in_place_above_2_to_the_26_entries(self, monkeypatch):
         hermite = self._with_device(monkeypatch, self._Device("cpu"))
         assert not hermite.advance_in_place(jax.ShapeDtypeStruct((2**26,), jnp.complex128))
