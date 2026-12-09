@@ -440,15 +440,16 @@ def _damping_factor(
 ) -> Array:
     """The post-step damping of z± and of every g_m, one factor [Nz, Ny, Nx//2+1].
 
-    Hyper-resistivity exp(-η·(k⊥²/k⊥²_max)^r·dt) (thesis Eqs. 2.23-2.24), with
-    k⊥_max at the 2/3 boundary, idmax = (N-1)//3, as the original GANDALF
-    normalizes it (damping_kernel.cu:47-50). The overflow bound η·dt < 50 then
-    holds at any resolution; gandalf_step checks it before tracing. Times the
-    parallel analogue exp(-η_z·(kz²/kz²_max)^rz·dt), GANDALF's dampz
-    (damping_kernel.cu:4-33, applied every step in timestep.cu:94-108), with
-    idz_max = (Nz-1)//3. For tiny Nz (Nz = 2 in the 2D-style tests) idz_max = 0
-    and kz_max = 0, where 0·inf would give NaN even at η_z = 0, so the factor is
-    skipped (static branch), as the original guards dampz with Nz > 1.
+    Hyper-resistivity exp(-η·(k⊥²/k⊥²_max)^r·dt) (thesis Eqs. 2.23-2.24) times
+    its parallel analogue exp(-η_z·(kz²/kz²_max)^rz·dt), the original GANDALF's
+    dampz (damping_kernel.cu:4-33, applied every step in timestep.cu:94-108).
+    The maxima sit at the 2/3 boundary: k⊥²_max = kx[idx_max]² + ky[idy_max]²
+    and kz_max = kz[idz_max], with id_max = (N-1)//3 per axis, as
+    damping_kernel.cu:47-50 normalizes. The rates there are η·dt and η_z·dt at
+    any resolution; gandalf_step bounds them before tracing. For Nz < 4 (the
+    2D-style Nz = 2 tests) idz_max = 0 and kz_max = 0, where 0·inf would give
+    NaN even at η_z = 0, so the k_z factor is skipped (static branch), as the
+    original guards dampz with Nz > 1.
     """
     k_perp_squared = kx[jnp.newaxis, jnp.newaxis, :] ** 2 + ky[jnp.newaxis, :, jnp.newaxis] ** 2
     k_perp_max_squared = kx[(Nx - 1) // 3] ** 2 + ky[(Ny - 1) // 3] ** 2
