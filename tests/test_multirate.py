@@ -25,12 +25,11 @@ from krmhd.hermite import (
     free_energy_weights,
 )
 from krmhd.multirate import exact_substep_cfl, multirate_substeps
-from krmhd.physics import KRMHDState, enforce_hermitian_state
+from krmhd.physics import KRMHDState, enforce_hermitian_state, phi_psi_gradients
 from krmhd.runloop import CflDt, DeviceLoop, FixedDt, RunConfig, StepParams
 from krmhd.spectral import SpectralGrid3D
 from krmhd.timestepping import (
     RK4_IMAGINARY_AXIS_LIMIT,
-    _perp_gradients,
     cfl_timestep_estimate,
     compute_cfl_timestep,
     gandalf_step,
@@ -153,7 +152,7 @@ def test_substep_counts_follow_the_courant_rule():
         dt = compute_cfl_timestep(state, v_A=1.0, mode="multirate")
         lam, _, _ = _eigensystem(12, LAMBDA)
         dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = (
-            np.asarray(a) for a in _perp_gradients(
+            np.asarray(a) for a in phi_psi_gradients(
                 state.z_plus, state.z_minus, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx
             )
         )
@@ -212,7 +211,7 @@ def test_frozen_flow_stability_per_slice():
             grid.dealias_mask, grid.Nz, grid.Ny, grid.Nx, tol=1e-10,
         ).rho)
         spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
-        dphi = np.asarray(_perp_gradients(
+        dphi = np.asarray(phi_psi_gradients(
             state0.z_plus, state0.z_minus, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx
         )[0])
         v = np.abs(1.0 + lam / 2.0) * np.abs(dphi).max()

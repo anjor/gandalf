@@ -805,7 +805,7 @@ For 256³: ~ 1.5 GB (still manageable on modern GPUs).
 ### Computational Cost
 
 **FFTs dominate:** Each timestep requires:
-- ~6 FFTs for Elsasser RHS (forward + backward for each Poisson bracket term)
+- 10 FFTs per Elsasser RHS (8 inverse, 2 forward; `physics.elsasser_nonlinear`)
 - ~3M FFTs for Hermite moments
 - Total: ~30 FFTs/step for M=8
 
