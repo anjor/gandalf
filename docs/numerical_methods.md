@@ -74,7 +74,7 @@ This means **changing Lz affects both spatial resolution in z AND the time norma
 | **Integer k** (code default) | 2π | 2π | n | 2π | Clean wavenumber indexing |
 | **Mixed** | 2π | 1.0 | n | 1.0 | Turbulence studies (integer k⊥, unit time) |
 
-*(Assumes v_A = 1 for simplicity. For general v_A, use τ_A = Lz/v_A. Example: Lz = 2π with v_A = 2 gives τ_A = 2π/2 = π.)*
+*(The normalization fixes v_A = 1, so τ_A = Lz in code time units. v_A is not a parameter.)*
 
 **Practical implications:**
 
@@ -446,9 +446,9 @@ If you see >10% error over one period, there's likely a bug, not discretization 
 ### Integrating Factor Application
 
 ```python
-def apply_integrating_factor(field, grid, dt, v_A=1.0):
-    """Multiply by exp(i·kz·dt) for z⁺ or exp(-i·kz·dt) for z⁻."""
-    phase = 1j * grid.kz * (v_A * dt)
+def apply_integrating_factor(field, grid, dt):
+    """Multiply by exp(i·kz·dt) for z⁺ or exp(-i·kz·dt) for z⁻ (v_A = 1)."""
+    phase = 1j * grid.kz * dt
     return field * jnp.exp(phase)
 ```
 

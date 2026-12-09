@@ -63,7 +63,8 @@ RMHD is an asymptotic expansion in the small parameter ε:
 **Code Convention (This Implementation):**
 - **Box size**: Can be arbitrary (Lx, Ly, Lz)
 - **For Orszag-Tang benchmark**: Use Lx = Ly = Lz = 1.0 to match thesis
-- **Alfvén time**: τ_A = Lz/v_A (parallel Alfvén crossing time)
+- **Alfvén time**: τ_A = Lz/v_A (parallel Alfvén crossing time). The normalization fixes
+  v_A = 1, so it is not a parameter of any function or config (Issue #233)
 - **Wavenumbers**: k = (2π/L) × n for mode number n
 - **Energy**: Computed via Parseval's theorem with proper FFT normalization
 

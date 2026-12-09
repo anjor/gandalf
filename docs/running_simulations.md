@@ -496,7 +496,7 @@ RESUMING FROM CHECKPOINT: checkpoints_64cubed/checkpoint_t160.0.h5
 - `eta`, `nu` (dissipation coefficients)
 - `hyper_r`, `hyper_n` (hyper-dissipation orders)
 - `force_amplitude` (forcing strength)
-- v_A, n_force_min, n_force_max (loaded from checkpoint metadata)
+- n_force_min, n_force_max (loaded from checkpoint metadata)
 
 **Locked parameters** (from checkpoint state):
 - Grid resolution (Nx, Ny, Nz)
@@ -568,7 +568,7 @@ h5dump -A checkpoint_t160.0.h5 | grep "eta\|force_amplitude"
 HDF5 files contain:
 - **State data:** z⁺, z⁻, B∥, Hermite moments g, time
 - **Grid:** Nx, Ny, Nz, Lx, Ly, Lz
-- **Parameters:** eta, nu, hyper_r, hyper_n, force_amplitude, v_A, dt
+- **Parameters:** eta, nu, hyper_r, hyper_n, force_amplitude, dt
 - **Forcing config:** n_force_min, n_force_max
 - **Metadata:** step, timestamp, description
 
@@ -627,7 +627,7 @@ t_start = state.time
 # Continue with possibly different parameters
 new_eta = 2.0 * metadata['eta']  # Double dissipation
 for t in range(t_start, t_final, dt):
-    state = gandalf_step(state, dt=dt, eta=new_eta, v_A=1.0)
+    state = gandalf_step(state, dt=dt, eta=new_eta)
 ```
 
 **Use cases:**

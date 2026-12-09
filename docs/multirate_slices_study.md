@@ -21,7 +21,7 @@ One macro step H of `lawson_rk4_multirate` (`krmhd.multirate`):
 2. Slice j takes n_j Lawson-RK4 substeps of H/n_j, with n_j = ceil(H·v_j / (C·Δ)). Here v_j = max|∇⊥(Φ + √β_i λ_j Ψ)| at time t, Δ = min(Δx, Δy, Δz), and C is the substep Courant number (`substep_cfl`, default 0.3). This is `compute_cfl_timestep`'s Courant rule applied slice by slice. The slices with the same n_j form a rate class. Each substep is `lawson_rk4`'s Hermite step: the streaming factor is exact and diagonal, and the advection is RK4 in the interaction picture.
 3. Collisions, resistive and k_z damping act once per macro step, as in `lawson_rk4`. Collisions are folded into the back-projection from the slices to the moments.
 
-`compute_cfl_timestep(mode="multirate")` and `CflDt` under this scheme give H from the Elsasser and v_A terms of the Courant estimate. The Hermite term is left out because each slice substeps to its own limit.
+`compute_cfl_timestep(mode="multirate")` and `CflDt` under this scheme give H from the Elsasser and Alfvén terms of the Courant estimate. The Hermite term is left out because each slice substeps to its own limit.
 
 The Courant rule is loose for the slices. In the turbulent states below, each slice's exact radius ρ_j (`slice_advection_radius`) is 1.38 to 1.73 times v_j/Δ, within ±6% across the slices of one state, against the worst case k⊥,max·Δ = 2.96. `compute_cfl_timestep(mode="exact")` uses that for `lawson_rk4`, where it gives 1.7 to 2.0 times the Courant dt. The multirate counterpart is `exact_substep_cfl(state, s)`. It returns one Courant number per slice, C_j = s·2√2·v_j/(ρ_j·Δ), which puts every slice at s of its own RK4 limit on that state. Passed as `substep_cfl`, it keeps the shape factor ρ_j/v_j of the state it was computed on, while n_j still follows v_j step by step.
 
@@ -38,7 +38,7 @@ The multirate step takes Φ and Ψ at t + θH from the quadratic through those t
 - Order. The interpolant is off by the predictor's O(H²), weighted by 4θ(1 − θ) ≤ 1, plus its own O(H³). The Hermite error per step stays O(H³), and the scheme stays second order. In a flow that does not change in time the interpolant is exact, and each slice is integrated by RK4 at fourth order.
 - One substep. At θ = 0, 1/2 and 1 the Lagrange weights are exactly 0 and 1. With n_j = 1 for every slice the step is `lawson_rk4`'s to round-off.
 - Why not linear. Interpolating between t and t + H also keeps second order, but it replaces the predictor at the midpoint, so it does not contain `lawson_rk4`. A cubic would need a fourth state and cannot beat the second order of z±.
-- The Alfvén phase. Interpolating z± in the lab frame also interpolates exp(±i k_z t). The relative error is below 0.008·(k_z H)³. Within the v_A Courant limit, k_z,max·H ≤ 2πC/3, which bounds it by 0.2% at k_z,max for C = 0.3. Interpolating in the interaction picture would remove it at 4 inverse FFTs per stage time.
+- The Alfvén phase. Interpolating z± in the lab frame also interpolates exp(±i k_z t). The relative error is below 0.008·(k_z H)³. Within the Alfvén Courant limit, k_z,max·H ≤ 2πC/3, which bounds it by 0.2% at k_z,max for C = 0.3. Interpolating in the interaction picture would remove it at 4 inverse FFTs per stage time.
 
 ### Stability
 
@@ -62,7 +62,7 @@ Four states:
 Two step rules, each applied to both schemes:
 
 - Courant: `CflDt(0.3, every=10)`. `lawson_rk4` takes the Courant estimate with the Hermite term. The multirate step takes it without (`mode="multirate"`), and its substeps use the same Courant number 0.3 slice by slice.
-- Exact, P1's rule: a fixed dt of 0.8 times the exact limit at safety 1, recomputed every 0.25 τ_A. For `lawson_rk4` that is `compute_cfl_timestep(mode="exact")`, set by the fastest slice or by z±. The multirate step takes 0.8 times the Elsasser and v_A limit, and `exact_substep_cfl(state, 0.8)` puts every slice at 0.8 of its own RK4 limit.
+- Exact, P1's rule: a fixed dt of 0.8 times the exact limit at safety 1, recomputed every 0.25 τ_A. For `lawson_rk4` that is `compute_cfl_timestep(mode="exact")`, set by the fastest slice or by z±. The multirate step takes 0.8 times the Elsasser and Alfvén limit, and `exact_substep_cfl(state, 0.8)` puts every slice at 0.8 of its own RK4 limit.
 
 ## Stability
 

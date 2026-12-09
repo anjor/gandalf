@@ -15,7 +15,7 @@ Issue #136 reported that every 128³ forced run of `alfvenic_cascade_benchmark.p
 Each run is the benchmark's configuration, replayed by `scripts/long_run_study.py`:
 
 - The benchmark's initial spectrum (seed 42), M = 10, β_i = 1, ν = 0, v_A = 1, unit box.
-- dt = `compute_cfl_timestep(state, v_A=1, cfl_safety=0.3)`, evaluated once at t = 0 and then held fixed, as the benchmark does. It is 0.3/N at every N, the Alfvén limit.
+- dt = `compute_cfl_timestep(state, cfl_safety=0.3)`, evaluated once at t = 0 and then held fixed, as the benchmark does. It is 0.3/N at every N, the Alfvén limit.
 - Force, then step, with the same PRNG key sequence. Shell forcing is `force_alfven_modes` on 1 ≤ |n| ≤ 2. Balanced forcing is `force_alfven_modes_balanced` on 1 ≤ n⊥ ≤ 2, |n_z| = 1, independent draws for z⁺ and z⁻.
 - `scheme="imex_rk222"`, η = 2 with r = 2 (the 128³ and 64³ defaults), hyper_n = 2.
 

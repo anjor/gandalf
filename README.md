@@ -695,7 +695,7 @@ for step in range(100):
     eps_inj = compute_energy_injection_rate(state_before, state, dt)
 
     # Advance one timestep (cascade + dissipation)
-    state = gandalf_step(state, dt, eta=0.01, v_A=1.0)
+    state = gandalf_step(state, dt, eta=0.01)
 
     print(f"Step {step}: t={state.time:.3f}, E={history.E_total[-1]:.3e}, ε_inj={eps_inj:.2e}")
 
@@ -909,7 +909,7 @@ python -m krmhd validate configs/driven_turbulence.yaml
 
 **Checks performed:**
 1. **Overflow safety**: η·dt < 50, ν·dt < 50 (independent of resolution!)
-2. **CFL condition**: dt < CFL_limit × dx / v_A
+2. **CFL condition**: dt < CFL_limit × dx (v_A = 1)
 3. **Forcing stability**: Energy injection vs dissipation balance (Issue #82)
 4. **Resolution constraints**: Amplitude limits for high-resolution runs
 
@@ -1024,7 +1024,7 @@ uv run mypy src/krmhd
 
 **Field Normalization:**
 - **Mean field**: B₀ = 1/√(4π) ≈ 0.282 in code units
-- **Alfvén velocity**: v_A = 1.0 (normalized)
+- **Alfvén velocity**: v_A = 1, fixed by the normalization (not a parameter)
 - **Energy**: Total energy (volume integral), computed via Parseval's theorem
 
 **Important for Benchmarks:**
@@ -1067,7 +1067,7 @@ force_modes = [1, 2]  # Large scales
 for step in range(n_steps):
     state, key = force_alfven_modes(state, amplitude=force_amplitude,
                                     k_min=1.0, k_max=3.0, dt=dt, key=key)
-    state = gandalf_step(state, dt=dt, eta=eta, nu=eta, v_A=1.0,
+    state = gandalf_step(state, dt=dt, eta=eta, nu=eta,
                         hyper_r=2, hyper_n=2)
 
     # Monitor energy: should plateau after spin-up
