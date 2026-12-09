@@ -760,10 +760,10 @@ def _hermite_advection(
     return jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1]
 
 
-# Compiled peak per device of the IMEX mesh step as (a, b): a shares of g plus b
-# whole [Nz, Ny, Nx//2+1] fields, the replicated z± work. Fitted above 16 compiled
-# peaks (64³ at M = 3, 7, 31 and 128³ at M = 63, on 2 and 4 devices), at least 5%
-# above each.
+# Compiled peak per device of the IMEX mesh step as (a, b): a shares of g, padded
+# to the ⌈(M+1)/D⌉ moments a device regroups, plus b whole [Nz, Ny, Nx//2+1] fields,
+# the replicated z± work. 2 to 24% above 138 compiled peaks (four grids,
+# M = 1 to 63, 2, 4 and 8 devices).
 _IMEX_MESH_PEAK = {"imex_rk222": (8, 32), "imex_ars343": (13, 28)}
 
 
@@ -775,9 +775,12 @@ def _imex_mesh_all_at_once(scheme: str, g: Array, z: Array, mesh: Mesh | None) -
     At 64³, M = 31 on two CPU devices imex_rk222's compiled peak per device was
     8.5 shares of g with the solve and g_rhs in place against 9.1 all at once.
     """
+    if mesh is None:
+        return
     shares, fields = _IMEX_MESH_PEAK[scheme]
+    padded = jax.ShapeDtypeStruct((-(-g.shape[0] // mesh.size) * mesh.size,) + g.shape[1:], g.dtype)
     extra = fields * z.size * jnp.dtype(z.dtype).itemsize
-    if mesh is not None and advance_in_place(g, shares, extra_bytes=extra):
+    if advance_in_place(padded, shares, extra_bytes=extra):
         raise ValueError(
             f"scheme={scheme!r} on a mesh runs all at once, but this device's share of g "
             f"{tuple(g.shape)} needs the in-place path (hermite.advance_in_place). Use more "

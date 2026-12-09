@@ -157,7 +157,7 @@ Compiled peak per device from `memory_analysis()` (argument + output + temporari
 | `imex_ars343` | 128³, M = 63 | 10578 (10.2) | 10562 (10.2) | 6597 (12.7) | 3477 (13.4) |
 
 - Against one device all at once, two devices cut the peak per device by 1.5 to 1.7 times and four by 2.6 to 3.1 times. The regrouping adds 1.5 to 4.4 shares: the padded, haloed send buffer, the regrouped moments, and N on both layouts.
-- `imex_ars343` on four devices peaks at 13.4 to 14.7 shares, above the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS` that the one-device rule assumes. With few moments per device the replicated z± work dominates: at M = 3 on four devices `imex_rk222` peaks at 35.9 shares and `imex_ars343` at 36.7. The mesh guard therefore models the peak as a shares of g plus b whole z-sized fields, fitted above all 16 compiled peaks: 8 shares + 32 fields for `imex_rk222`, 13 + 28 for `imex_ars343` (`timestepping._IMEX_MESH_PEAK`).
+- `imex_ars343` on four devices peaks at 13.4 to 14.7 shares, above the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS` that the one-device rule assumes. With few moments per device the replicated z± work dominates: at M = 3 on four devices `imex_rk222` peaks at 35.9 shares and `imex_ars343` at 36.7. The mesh guard therefore models the peak as a shares of g, padded to the ⌈(M+1)/D⌉ moments a device regroups, plus b whole z-sized fields: 8 shares + 32 fields for `imex_rk222`, 13 + 28 for `imex_ars343` (`timestepping._IMEX_MESH_PEAK`). The model is 2 to 24% above 138 compiled peaks over four grids, M = 1 to 63, and 2, 4 and 8 devices.
 
 ### CPU validation and speed
 
