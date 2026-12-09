@@ -1096,13 +1096,9 @@ def _gandalf_step_imex343_jit(
     (_post_step_dissipation) is the first-order split of imex_rk222.
 
     Memory: when hermite.advance_in_place(g), g_rhs and imex_solve run in place
-    as in imex_rk222, and each solve returns γ·dt·L·Gᵢ in its rhs's buffer.
-    rhs_4 and Σⱼ (b̂ⱼ - â₄ⱼ)·Nⱼ, but for their N_3 and N_4 terms, are made one
-    moment at a time right after the stage-3 solve, and g_rhs adds N_3 and N_4
-    into them. The most g-sized buffers alive at once, during the stage-3 solve,
-    are gⁿ, N_1, N_2, γ·dt·L·G_2, rhs_3 and G_3: rhs_4 adds L·G_3 before N_1 and
-    N_2, and summing in another order would change the answers' last bits. The
-    compiled step holds 6.3 copies of g at 128³ and 256³, M = 63 (10.2 before).
+    as in imex_rk222. The stage-3 solve holds the most g-sized buffers: gⁿ, N_1,
+    N_2, γ·dt·L·G_2, rhs_3 and G_3. N_1 and N_2 cannot go into rhs_4 sooner, as
+    rhs_4 adds L·G_3 before them and another order changes the answers' last bits.
 
     mesh (static): as in _gandalf_step_imex222_jit.
     """

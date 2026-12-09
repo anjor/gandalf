@@ -213,10 +213,9 @@ def vary_like(y: Any, x: Any) -> Any:
 def scratch_like(x: Array, dtype: Any = None) -> Array:
     """A buffer shaped like x, of dtype (x's by default), for a loop to overwrite whole.
 
-    Zeros broadcast from 0·x[0], not from a constant. XLA merges equal constant
-    zero buffers into one, copies it for each loop that writes it and may make
-    those copies early: four in-place g_rhs calls in one step held four zero
-    copies of g at once. 0·x reads x whole, which cost 0.6% of a step.
+    Zeros broadcast from 0·x[0], not from a constant: XLA merges equal constant
+    zero buffers into one and copies it for each loop that writes it, and may
+    hold all those copies at once.
     """
     return jnp.broadcast_to(0 * x.reshape(-1)[0], x.shape).astype(dtype or x.dtype)
 
@@ -531,7 +530,7 @@ def imex_solve(factor: ImexFactor, rhs: Array, difference: bool = False) -> Arra
 
     difference: return (x, x - rhs), x - rhs being γ·dt·L·x. In place, x - rhs
     overwrites rhs and x takes a new buffer, so the pair holds two copies of g,
-    not the three of x, rhs and their difference.
+    not three.
     """
     if advance_in_place(rhs):
 

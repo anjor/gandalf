@@ -2668,13 +2668,11 @@ def test_imex_step_memory(scheme, bound):
     is allocated) stays below `bound` copies of g at M = 63.
 
     imex_rk222, 3.6 measured: the stage-B right-hand side absorbs N_1 before N_2
-    exists, and g_rhs adds N_2 into it group by group. It was 4.6 with N_2 formed
-    whole and 7.1 before the in-place path.
+    exists, and g_rhs adds N_2 into it group by group.
 
     imex_ars343, 6.3 measured: the solves return γ·dt·L·Gᵢ in rhsᵢ's buffer, rhs_4 and
     the final update's sum of N_1 and N_2 are made before N_3, and g_rhs adds N_3 and
-    N_4 into them. It was 10.2, with g_rhs's zero buffers shared and G_2, rhs_2, N_1
-    to N_3 alive to the end."""
+    N_4 into them."""
     import math
 
     from krmhd.timestepping import KRMHDFields, _gandalf_step_imex222_jit, _gandalf_step_imex343_jit
