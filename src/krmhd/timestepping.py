@@ -393,7 +393,8 @@ def _gandalf_step_lawson_rk4_jit(
         hyper_rz=hyper_rz, hermite_chunk=hermite_chunk, mesh=mesh,
     )
     return _on_mesh(
-        step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z, eigenvalues, P, P_inv
+        step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z,
+        eigenvalues, P, P_inv,
     )
 
 
@@ -780,7 +781,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     substep_courant: float = float("inf"),
     hermite_chunk: int = 1,
 ) -> KRMHDFields:
-    """Jitted multirate step (scheme="lawson_rk4_multirate"); krmhd.multirate's module docstring has the scheme.
+    """Jitted scheme="lawson_rk4_multirate", described in krmhd.multirate's docstring.
 
     Takes _gandalf_step_lawson_rk4_jit's arguments, plus:
         substep_courant: C·min(Δx, Δy, Δz), a scalar or one value per slice in the

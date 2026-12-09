@@ -203,13 +203,14 @@ def _eigensystem(M: int, Lambda: float, closure: str):
     return jnp.asarray(evals.real), jnp.asarray(P.real), jnp.asarray(np.linalg.inv(P).real)
 
 
-def _kernel_step(state, dt, eta, nu, hyper_r, hyper_n, eta_z, hyper_rz, closure, hermite_chunk=None):
+def _kernel_step(state, dt, eta, nu, hyper_r, hyper_n, eta_z, hyper_rz, closure,
+                 hermite_chunk=None):
     grid = state.grid
     evals, P, P_inv = _eigensystem(state.M, state.Lambda, closure)
     fields = _gandalf_step_lawson_rk4_jit(
         _fields_from_state(state), dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask,
-        eta, state.beta_i, nu, state.M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n, eta_z, hyper_rz,
-        eigenvalues=evals, P=P, P_inv=P_inv, hermite_chunk=hermite_chunk,
+        eta, state.beta_i, nu, state.M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n, eta_z,
+        hyper_rz, eigenvalues=evals, P=P, P_inv=P_inv, hermite_chunk=hermite_chunk,
     )
     return _state_from_fields(fields, state)
 
@@ -374,7 +375,8 @@ def test_lawson_refuses_hermite_chunk_below_one(scheme, hermite_chunk):
 def test_lawson_refuses_complex_eigenvalues(scheme):
     """At Λ = 0.5, M = 16, T has complex eigenvalues; the error says where they occur."""
     state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 16, 0.5, 0.0, seed=8)
-    with pytest.raises(ValueError, match=r"complex eigenvalues at Lambda=0\.5.* only for 0 < Lambda < 1"):
+    message = r"complex eigenvalues at Lambda=0\.5.* only for 0 < Lambda < 1"
+    with pytest.raises(ValueError, match=message):
         gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme)
 
 

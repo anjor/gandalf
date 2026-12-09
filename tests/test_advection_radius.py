@@ -360,7 +360,8 @@ class TestCFLExactMode:
         assert dt_sym < dt_zero
 
     def test_rejects_complex_eigenvalues_and_unknown_mode(self):
-        with pytest.raises(ValueError, match="complex ones at Lambda = 0.5, as it can only for 0 < Lambda < 1"):
+        message = "complex ones at Lambda = 0.5, as it can only for 0 < Lambda < 1"
+        with pytest.raises(ValueError, match=message):
             compute_cfl_timestep(self._state(Lambda=0.5), v_A=1.0, mode="exact")
         with pytest.raises(ValueError, match="mode"):
             compute_cfl_timestep(self._state(), v_A=1.0, mode="lanczos")
