@@ -1277,12 +1277,10 @@ def _validate_step_args(
         rate = coefficient * dt
         if rate >= MAX_DAMPING_RATE_THRESHOLD:
             raise ValueError(
-                f"{what} overflow risk detected!\n"
-                f"  Parameter: {name}·dt = {coefficient}·{dt} = {rate:.2e}\n"
-                f"  Threshold: Must be < {MAX_DAMPING_RATE_THRESHOLD} to avoid exp() underflow\n"
-                f"  Solution: Reduce {name} to < {MAX_DAMPING_RATE_THRESHOLD / dt:.2e} or reduce dt\n"
-                f"  Note: With normalized dissipation, constraint is {name}·dt < "
-                f"{MAX_DAMPING_RATE_THRESHOLD} (independent of {independent_of}!)"
+                f"{what} rate too high: {name}·dt = {coefficient}·{dt} = {rate:.2e}. The "
+                f"guard is {name}·dt < {MAX_DAMPING_RATE_THRESHOLD}, the rate at the top mode, "
+                f"independent of {independent_of}. Reduce {name} below "
+                f"{MAX_DAMPING_RATE_THRESHOLD / dt:.2e} or reduce dt."
             )
         if rate >= DAMPING_RATE_WARNING_THRESHOLD:
             warnings.warn(

@@ -990,7 +990,7 @@ class TestHyperdissipationValidation:
         assert jnp.isfinite(result.g).all()
 
     def test_hypercollision_overflow_error(self):
-        """Hyper-collision overflow risk should raise ValueError."""
+        """nu·dt ≥ 50 raises ValueError."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
         # NORMALIZED constraint: ν·dt < 50 (independent of M, n, or resolution!)
@@ -1000,11 +1000,9 @@ class TestHyperdissipationValidation:
         state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
         state.nu = nu_overflow
 
-        # Scheme is pinned to "lawson_rk4" because the overflow guard exists
-        # to protect exp(-nu*dt) from underflowing. The IMEX path folds
-        # damping into an implicit solve (unconditionally stable) and
-        # deliberately skips this guard; see TestIMEX222.
-        with pytest.raises(ValueError, match="Hyper-collision overflow risk detected"):
+        # Scheme is pinned to "lawson_rk4": the IMEX path folds collisions
+        # into an implicit solve and skips this guard; see TestIMEX222.
+        with pytest.raises(ValueError, match="Hyper-collision rate too high: nu·dt = 600"):
             gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, hyper_n=4, scheme="lawson_rk4")
 
     def test_hypercollision_overflow_warning(self):
@@ -1030,7 +1028,7 @@ class TestHyperdissipationValidation:
             assert "Hyper-collision damping rate is high" in str(w[0].message)
 
     def test_hyperresistivity_overflow_error(self):
-        """Hyper-resistivity overflow risk should raise ValueError."""
+        """eta·dt ≥ 50 raises ValueError."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
         state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
 
@@ -1039,7 +1037,7 @@ class TestHyperdissipationValidation:
         dt = 0.1
         eta_overflow = 60.0 / dt  # eta·dt = 60 > 50, triggers overflow
 
-        with pytest.raises(ValueError, match="Hyper-resistivity overflow risk detected"):
+        with pytest.raises(ValueError, match="Hyper-resistivity rate too high: eta·dt = 600"):
             gandalf_step(state, dt=dt, eta=eta_overflow, v_A=1.0, hyper_r=8)
 
     def test_hyperresistivity_overflow_warning(self):
@@ -1989,7 +1987,7 @@ class TestIMEX222:
         # Bump to trigger the Lawson guard (nu*dt >= 50): dt=0.3, nu=200 -> nu*dt=60.
         dt = 0.3
         # Lawson must raise
-        with pytest.raises(ValueError, match="Hyper-collision overflow"):
+        with pytest.raises(ValueError, match="Hyper-collision rate too high"):
             gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, nu=200.0, scheme="lawson_rk4")
         # IMEX must not raise — solve is unconditionally stable; collision is implicit.
         new = gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, nu=200.0, scheme="imex_rk222")
