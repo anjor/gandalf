@@ -52,6 +52,18 @@ HermiteClosure = Literal["zero", "symmetric"]
 MAX_DAMPING_RATE_THRESHOLD = 50.0
 DAMPING_RATE_WARNING_THRESHOLD = 20.0
 
+# The allowed exponents of (k⊥²/k⊥²_max)^r, (kz²/kz²_max)^rz and (m/M)^n.
+HYPER_ORDERS = {"hyper_r": (1, 2, 4, 8), "hyper_n": (1, 2, 3, 4, 6), "hyper_rz": (1, 2, 4, 8)}
+
+
+def check_hyper_order(name: str, order: int) -> int:
+    """order, or ValueError unless HYPER_ORDERS[name] allows it."""
+    allowed = HYPER_ORDERS[name]
+    if order not in allowed:
+        listed = ", ".join(map(str, allowed[:-1]))
+        raise ValueError(f"{name} must be {listed}, or {allowed[-1]} (got {order})")
+    return order
+
 
 class KRMHDFields(NamedTuple):
     """JAX pytree of the Fourier-space fields for the jitted hot path; convert to and from KRMHDState at the boundary.
@@ -1237,14 +1249,8 @@ def _validate_step_args(
 
     Shared with the multi-step loop (krmhd.runloop), which checks once per run.
     """
-    for name, order, allowed in (
-        ("hyper_r", hyper_r, (1, 2, 4, 8)),
-        ("hyper_n", hyper_n, (1, 2, 3, 4, 6)),
-        ("hyper_rz", hyper_rz, (1, 2, 4, 8)),
-    ):
-        if order not in allowed:
-            listed = ", ".join(map(str, allowed[:-1]))
-            raise ValueError(f"{name} must be {listed}, or {allowed[-1]} (got {order})")
+    for name, order in (("hyper_r", hyper_r), ("hyper_n", hyper_n), ("hyper_rz", hyper_rz)):
+        check_hyper_order(name, order)
 
     if scheme not in SUPPORTED_SCHEMES:
         raise ValueError(
