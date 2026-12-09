@@ -199,6 +199,17 @@ ALL_AT_ONCE_G_BUFFERS = 14
 CPU_IN_PLACE_ENTRIES = 2**26  # 1 GiB in complex128
 
 
+def vary_like(y: Any, x: Any) -> Any:
+    """y typed as varying over the same shard_map mesh axes as x, as a loop carry
+    initialized from constants must be when the loop's outputs depend on x.
+
+    The identity outside shard_map, and on JAX versions without these types.
+    """
+    typeof = getattr(jax, "typeof", None)
+    vma = tuple(getattr(typeof(x), "vma", ())) if typeof else ()
+    return jax.lax.pvary(y, vma) if vma else y
+
+
 def advance_in_place(g: Any) -> bool:
     """Whether g (an array, tracer or jax.ShapeDtypeStruct) is advanced in place.
 
@@ -489,7 +500,7 @@ def imex_factor(
         q = a_mm + a2_coupling_m / q_next
         return q, q
 
-    q_M = jnp.full_like(a, diagonal[M])  # varies over a mesh as a does
+    q_M = vary_like(jnp.broadcast_to(diagonal[M], a.shape), a)
     _, q_below = jax.lax.scan(pivot, q_M, (diagonal[:M], a2_coupling), reverse=True)
     q = jnp.concatenate([q_below, q_M[None]])  # (M+1, Nz)
 

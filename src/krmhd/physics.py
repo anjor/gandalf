@@ -26,7 +26,7 @@ from krmhd.spectral import (
     irfftn_batched,
     _rfft_paired_planes,
 )
-from krmhd.hermite import advance_in_place, compute_streaming_matrix
+from krmhd.hermite import advance_in_place, compute_streaming_matrix, vary_like
 
 
 class KRMHDState(BaseModel):
@@ -477,21 +477,20 @@ def g_rhs(
                 rhs_m, grads = one_moment(j0 + i, near[i], near[i + 2], grads)
                 return jax.lax.dynamic_update_index_in_dim(buf, rhs_m, i, axis=0), grads
 
-            buf = jnp.zeros_like(g, rhs.dtype, shape=(size,) + g.shape[1:])
+            buf = vary_like(jnp.zeros((size,) + g.shape[1:], rhs.dtype), g)
             buf, grads = jax.lax.fori_loop(0, size, fill, (buf, grads))
             if acc is not None:
                 buf = jax.lax.dynamic_slice_in_dim(rhs, j0, size) + scale * buf
             rhs = jax.lax.dynamic_update_slice_in_dim(rhs, buf, j0, axis=0)
             return rhs, grads
 
-        grad_0 = gradient(g[0])
-        zero = jnp.zeros_like(grad_0[0])  # gradient of g₋₁; on a mesh it varies as g does
+        zero = vary_like(jnp.zeros_like(dphi_dx), g)  # gradient of g₋₁
         dtype = jnp.result_type(g, z_plus, z_minus, kx, ky, kz)  # as the batched path
         if acc is None:
-            start = jnp.zeros_like(g, dtype)
+            start = vary_like(jnp.zeros(g.shape, dtype), g)
         else:  # the dtype of acc + scale·∂g/∂t, as below
             start = acc.astype(jnp.result_type(acc, scale, dtype))
-        carry = (start, ((zero, zero), grad_0))
+        carry = (start, ((zero, zero), gradient(g[0])))
         size = min(G_RHS_IN_PLACE_GROUP, M + 1)
         n_full, rem = divmod(M + 1, size)
         carry = jax.lax.fori_loop(0, n_full, lambda i, c: group(i * size, size, c), carry)
