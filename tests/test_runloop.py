@@ -63,9 +63,9 @@ def _assert_close(ref: KRMHDState, out: KRMHDState, rtol: float = RTOL) -> None:
         assert np.abs(a - b).max() <= rtol * scale, (name, np.abs(a - b).max() / scale)
 
 
-PARAMS = StepParams(eta=0.5, v_A=1.0, nu=0.5, hyper_r=2, hyper_n=2)
-# Strong enough that a state at rest outgrows v_A within a few steps, so the
-# CFL dt changes during the spin-up test.
+PARAMS = StepParams(eta=0.5, nu=0.5, hyper_r=2, hyper_n=2)
+# Strong enough that a state at rest outgrows the Alfvén speed within a few
+# steps, so the CFL dt changes during the spin-up test.
 FORCING = Forcing(
     alfven=WhiteNoiseBand(amplitude=5.0, n_min=1, n_max=2),
     hermite=WhiteNoiseBand(amplitude=0.5, n_min=1, n_max=2, band="perp_lowkz"),
@@ -89,7 +89,7 @@ def _python_loop(state, params, n_steps, dt=None, key=None, cfl_safety=0.3):
     for _ in range(n_steps):
         mode = "multirate" if params.scheme == "lawson_rk4_multirate" else "courant"
         step_dt = dt if dt is not None else compute_cfl_timestep(
-            state, params.v_A, cfl_safety, params.closure, mode=mode
+            state, cfl_safety, params.closure, mode=mode
         )
         dts.append(step_dt)
         if key is not None:

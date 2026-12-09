@@ -395,7 +395,7 @@ class TestPauseResume:
         from krmhd import compute_cfl_timestep
         config = self._config(tmp_path, checkpoint_interval=2)
         run_simulation(config, verbose=False)
-        dt0 = compute_cfl_timestep(config.create_initial_state(config.create_grid()), v_A=config.physics.v_A,
+        dt0 = compute_cfl_timestep(config.create_initial_state(config.create_grid()),
                                    cfl_safety=config.time_integration.cfl_safety, closure=config.physics.closure)
         meta = self._meta(config, 4)
         assert meta['forcing_dt_ref'] == dt0
@@ -450,6 +450,6 @@ class TestAdaptiveTimestep:
         )
         run_simulation(config, verbose=False)
 
-        dt_at_rest = config.time_integration.cfl_safety * (2 * np.pi / 8) / config.physics.v_A
+        dt_at_rest = config.time_integration.cfl_safety * (2 * np.pi / 8)
         dts = [load_checkpoint(str(tmp_path / f"checkpoint_step{n:06d}.h5"))[2]["dt"] for n in (3, 6)]
         assert dts[1] < dts[0] < dt_at_rest

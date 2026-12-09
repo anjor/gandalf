@@ -136,13 +136,13 @@ class TestCFLCondition:
 
     def test_safe_cfl(self):
         """Safe CFL should pass."""
-        result = validate_cfl_condition(dt=0.01, dx=0.1, v_A=1.0, cfl_limit=1.0)
+        result = validate_cfl_condition(dt=0.01, dx=0.1, cfl_limit=1.0)
         assert result.valid
         assert len(result.errors) == 0
 
     def test_violated_cfl(self):
         """Violated CFL should error."""
-        result = validate_cfl_condition(dt=0.5, dx=0.1, v_A=1.0, cfl_limit=1.0)
+        result = validate_cfl_condition(dt=0.5, dx=0.1, cfl_limit=1.0)
         assert not result.valid
         assert len(result.errors) >= 1
         assert any("CFL condition violated" in err for err in result.errors)
@@ -150,47 +150,24 @@ class TestCFLCondition:
     def test_near_cfl_limit_warning(self):
         """Near CFL limit should warn."""
         # CFL = 0.9 > 0.8 * 1.0 should warn
-        result = validate_cfl_condition(dt=0.09, dx=0.1, v_A=1.0, cfl_limit=1.0)
+        result = validate_cfl_condition(dt=0.09, dx=0.1, cfl_limit=1.0)
         assert result.valid
         assert len(result.warnings) >= 1
 
     def test_custom_cfl_limit(self):
         """Custom CFL limit should be respected."""
-        result = validate_cfl_condition(dt=0.01, dx=0.1, v_A=1.0, cfl_limit=0.5)
+        result = validate_cfl_condition(dt=0.01, dx=0.1, cfl_limit=0.5)
         # CFL = 0.1, which is < 0.5, so valid
         assert result.valid
 
-    def test_high_velocity(self):
-        """High Alfvén velocity increases CFL number."""
-        result = validate_cfl_condition(dt=0.5, dx=0.1, v_A=10.0, cfl_limit=1.0)
-        # CFL = 0.5 * 10.0 / 0.1 = 50, way over limit
-        assert not result.valid
-
     def test_zero_dx_edge_case(self):
         """Zero grid spacing should not crash."""
-        result = validate_cfl_condition(dt=0.01, dx=0.0, v_A=1.0)
+        result = validate_cfl_condition(dt=0.01, dx=0.0)
         # Should handle gracefully with error
         assert isinstance(result, ValidationResult)
         assert not result.valid  # Should be invalid
         assert len(result.errors) >= 1
         assert any("grid spacing" in err.lower() for err in result.errors)
-
-    def test_zero_v_A_edge_case(self):
-        """Zero Alfvén velocity should not crash."""
-        result = validate_cfl_condition(dt=0.01, dx=0.1, v_A=0.0)
-        # Should handle gracefully with error
-        assert isinstance(result, ValidationResult)
-        assert not result.valid
-        assert len(result.errors) >= 1
-        assert any("alfvén velocity" in err.lower() for err in result.errors)
-
-    def test_negative_v_A_edge_case(self):
-        """Negative Alfvén velocity should error."""
-        result = validate_cfl_condition(dt=0.01, dx=0.1, v_A=-1.0)
-        assert not result.valid
-        assert len(result.errors) >= 1
-        assert any("alfvén velocity" in err.lower() for err in result.errors)
-
 
 class TestForcingStability:
     """Test forcing stability validation."""
@@ -262,7 +239,7 @@ class TestValidateParameters:
         result = validate_parameters(
             dt=0.01, eta=0.02, nu=0.02,
             Nx=64, Ny=64, Nz=32,
-            v_A=1.0, force_amplitude=0.3,
+            force_amplitude=0.3,
             hyper_r=1, hyper_n=1
         )
         assert result.valid
@@ -281,7 +258,6 @@ class TestValidateParameters:
         result = validate_parameters(
             dt=1.0, eta=0.02, nu=0.02,
             Nx=64, Ny=64, Nz=32,
-            v_A=10.0
         )
         assert not result.valid
         assert any("CFL" in err for err in result.errors)
@@ -367,7 +343,7 @@ class TestSuggestParameters:
 
         # Verify suggested dt satisfies CFL
         dx_min = 1.0 / 64
-        cfl_actual = params["dt"] * params["v_A"] / dx_min
+        cfl_actual = params["dt"] / dx_min
         assert cfl_actual <= 0.5
 
     def test_suggested_params_pass_validation(self):
@@ -377,7 +353,6 @@ class TestSuggestParameters:
         result = validate_parameters(
             params["dt"], params["eta"], params["nu"],
             64, 64, 32,
-            params["v_A"],
             params["force_amplitude"],
             hyper_r=1, hyper_n=1
         )
@@ -397,7 +372,6 @@ class TestValidateConfigDict:
             "Nx": 64,
             "Ny": 64,
             "Nz": 32,
-            "v_A": 1.0,
             "force_amplitude": 0.3,
         }
         result = validate_config_dict(config)

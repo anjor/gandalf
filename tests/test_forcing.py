@@ -630,7 +630,7 @@ class TestIntegrationWithTimestepping:
         )
 
         # Evolve with timestepper
-        state_evolved = gandalf_step(state_forced, dt=dt, eta=0.01, v_A=1.0)
+        state_evolved = gandalf_step(state_forced, dt=dt, eta=0.01)
 
         # Should complete without error
         assert state_evolved is not None
@@ -651,7 +651,7 @@ class TestIntegrationWithTimestepping:
             )
 
             # Evolve
-            state = gandalf_step(state, dt=dt, eta=0.01, v_A=1.0)
+            state = gandalf_step(state, dt=dt, eta=0.01)
 
         # Should complete successfully
         assert state.time > 0
@@ -684,7 +684,7 @@ class TestIntegrationWithTimestepping:
             )
 
             # Evolve
-            state = gandalf_step(state, dt=dt, eta=eta, v_A=1.0)
+            state = gandalf_step(state, dt=dt, eta=eta)
 
             # Track energy
             energies.append(energy(state)["total"])
@@ -719,10 +719,10 @@ class TestIntegrationWithTimestepping:
             state_forced, key = force_alfven_modes(
                 state_forced, amplitude=0.3, n_min=1, n_max=2, dt=dt, key=key
             )
-            state_forced = gandalf_step(state_forced, dt=dt, eta=eta, v_A=1.0)
+            state_forced = gandalf_step(state_forced, dt=dt, eta=eta)
 
             # Unforced (decaying) evolution
-            state_unforced = gandalf_step(state_unforced, dt=dt, eta=eta, v_A=1.0)
+            state_unforced = gandalf_step(state_unforced, dt=dt, eta=eta)
 
         E_forced = energy(state_forced)["total"]
         E_unforced = energy(state_unforced)["total"]

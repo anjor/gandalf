@@ -3,7 +3,7 @@
 Long forced Alfvénic runs for Issue #136, with the stability diagnostics on the device.
 
 The run is the alfvenic_cascade_benchmark.py configuration: the same initial
-spectrum (seed 42), the timestep compute_cfl_timestep(state, v_A=1, 0.3)
+spectrum (seed 42), the timestep compute_cfl_timestep(state, 0.3)
 evaluated once at t = 0 and then held fixed, the same PRNG key sequence, and
 force-then-step with gandalf_step(scheme="imex_rk222"), nu = 0, M = 10. The
 steps run inside one jitted lax.fori_loop per sample interval instead of the
@@ -157,7 +157,7 @@ def force(z_plus, z_minus, key, grid: SpectralGrid3D, cfg: Cfg):
 
 
 def step(fields: KRMHDFields, grid: SpectralGrid3D, cfg: Cfg) -> KRMHDFields:
-    """gandalf_step(scheme="imex_rk222", nu=0, v_A=1): the kernel it calls."""
+    """gandalf_step(scheme="imex_rk222", nu=0): the kernel it calls."""
     return _gandalf_step_imex222_jit(
         fields, cfg.dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, cfg.eta, cfg.beta_i,
         0.0, cfg.M, grid.Nz, grid.Ny, grid.Nx, cfg.hyper_r, cfg.hyper_n, cfg.eta_z,
@@ -214,7 +214,7 @@ def diagnostics(fields: KRMHDFields, grid: SpectralGrid3D, c: Consts, cfg: Cfg, 
         fy = real(1j * grid.ky[None, :, None] * f)
         return jnp.sqrt(fx**2 + fy**2).max()
 
-    dt_cfl = cfl_timestep_estimate(zp, zm, grid, cfg.M, cfg.beta_i, cfg.Lambda, 1.0, 0.3, "zero")
+    dt_cfl = cfl_timestep_estimate(zp, zm, grid, cfg.M, cfg.beta_i, cfg.Lambda, 0.3, "zero")
     E_nperp = jnp.zeros(bins[0]).at[c.n_perp.ravel()].add(e.ravel())
     E_nz = jnp.zeros(bins[1]).at[c.n_z.ravel()].add(e.ravel())
     W_m = jnp.sum(c.wg * jnp.abs(fields.g) ** 2, axis=(1, 2, 3))
@@ -252,7 +252,7 @@ def main() -> int:
     wall0 = time.time()
 
     grid, state = benchmark_initial_state(args.resolution, args.M)
-    dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3)  # once, as the benchmark
+    dt = compute_cfl_timestep(state, cfl_safety=0.3)  # once, as the benchmark
     cfg = Cfg(forcing=args.forcing, amplitude=args.amplitude, eta=args.eta, hyper_r=args.hyper_r,
               hyper_n=args.hyper_n, eta_z=args.eta_z, dt=dt, M=state.M, beta_i=float(state.beta_i),
               Lambda=float(state.Lambda))

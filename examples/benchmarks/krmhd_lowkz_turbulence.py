@@ -58,7 +58,6 @@ def main():
     Lx = Ly = Lz = 1.0
 
     # Physics
-    v_A = 1.0
     eta = 1.0       # Normalized hyper-resistivity
     nu = 0.25       # Normalized collision frequency (thesis value)
     hyper_r = 2     # Spatial hyper-dissipation order
@@ -107,7 +106,7 @@ def main():
 
         # Evolve
         state = gandalf_step(
-            state, dt=dt, eta=eta, v_A=v_A,
+            state, dt=dt, eta=eta,
             hyper_r=hyper_r, hyper_n=hyper_n,
             scheme="imex_rk222",
         )

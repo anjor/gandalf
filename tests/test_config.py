@@ -78,7 +78,6 @@ class TestPhysicsConfig:
     def test_default_values(self):
         """Test default physics parameters."""
         config = PhysicsConfig()
-        assert config.v_A == 1.0
         assert config.eta == 0.01
         assert config.nu == 0.01
         assert config.beta_i == 1.0
@@ -88,24 +87,24 @@ class TestPhysicsConfig:
     def test_custom_values(self):
         """Test custom physics parameters."""
         config = PhysicsConfig(
-            v_A=2.0,
             eta=0.001,
             nu=0.002,
             beta_i=0.1,
             hyper_r=2,
             hyper_n=2
         )
-        assert config.v_A == 2.0
         assert config.eta == 0.001
         assert config.nu == 0.002
         assert config.beta_i == 0.1
         assert config.hyper_r == 2
         assert config.hyper_n == 2
 
-    def test_validation_positive_v_A(self):
-        """Test Alfvén velocity must be positive."""
-        with pytest.raises(Exception):
-            PhysicsConfig(v_A=0.0)
+    def test_v_A_rejected_at_load(self, tmp_path):
+        """A config that still sets physics.v_A fails at load: τ_A = L_z/v_A = 1 fixes it."""
+        path = tmp_path / "old.yaml"
+        path.write_text(yaml.safe_dump({"physics": {"v_A": 1.0, "eta": 0.01}}))
+        with pytest.raises(ValueError, match="fixes v_A = 1"):
+            SimulationConfig.from_yaml(path)
 
     def test_validation_nonnegative_dissipation(self):
         """Test dissipation coefficients must be non-negative."""

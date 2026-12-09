@@ -22,7 +22,7 @@ like z±, and at n_j = 1 it is lawson_rk4's step to round-off. Interpolating z±
 also interpolates the Alfvén phase exp(±i k_z t), with relative error below
 0.008·(k_z H)³: at most 0.2% at C = 0.3.
 C ≤ 0.955 keeps every substep inside RK4's limit h_j·ρ_j ≤ 2√2 for a frozen
-flow. H must still satisfy the Elsasser and v_A terms of
+flow. H must still satisfy the Elsasser and Alfvén terms of
 compute_cfl_timestep(mode="multirate"): z± use midpoint RK2, which needs
 dissipation at its own Courant limit, as in imex_rk222.
 

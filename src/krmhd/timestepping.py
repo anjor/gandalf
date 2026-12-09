@@ -3,9 +3,9 @@
 Elsasser equations (thesis Eq. 2.12, physics.elsasser_rhs):
     ∂ξ±/∂t = NL± ± ikz·ξ± + η∇²ξ±
 The integrating factor e^(±ikz·t) integrates the linear term exactly (thesis
-§2.4, Eqs. 2.13-2.25). v_A never enters a step: in the thesis normalization
-τ_A = L_z/v_A = 1. The Hermite moments g (physics.g_rhs) are passive: they
-sample Φ and Ψ and do not feed back on ξ±.
+§2.4, Eqs. 2.13-2.25). Time is in units of τ_A = L_z/v_A, so v_A = 1. The
+Hermite moments g (physics.g_rhs) are passive: they sample Φ and Ψ and do not
+feed back on ξ±.
 
 Every scheme applies _damping_factor (resistive and k_z) after the step;
 hyper-collisions sit in the IMEX operator L (hermite.imex_factor) or in
@@ -206,15 +206,14 @@ def _krmhd_rhs_jit(
 def krmhd_rhs(
     state: KRMHDState,
     eta: float,
-    v_A: float,
     closure: HermiteClosure = "zero",
 ) -> KRMHDState:
     """Time derivatives of z± and g at state, as a KRMHDState with time 0.
 
     z±: physics.elsasser_rhs, with plain resistivity η∇²ξ± (the full 3D
     Laplacian, not the normalized hyper-resistivity of the steppers). g:
-    physics.g_rhs, without collisions (state.nu is not read). v_A is unused
-    (τ_A = 1). closure: "zero" or "symmetric" for g_(M+1).
+    physics.g_rhs, without collisions (state.nu is not read). closure: "zero" or
+    "symmetric" for g_(M+1).
     """
     grid = state.grid
     fields = _fields_from_state(state)
@@ -481,8 +480,7 @@ def _lawson_euler(
 
     w(s) = e^(∓ikz·s)·ξ±(s) obeys dw/ds = e^(∓ikz·s)·NL(ξ±(s)), so the phase
     multiplies the whole bracket once, as the original GANDALF (timestep.cu,
-    alf_adv) applies linstep to the NL term once. v_A is absent: in the thesis
-    normalization τ_A = L_z/v_A = 1.
+    alf_adv) applies linstep to the NL term once.
     """
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
     return (
@@ -1556,7 +1554,6 @@ def gandalf_step(
     state: KRMHDState,
     dt: float,
     eta: float,
-    v_A: float,
     nu: float | None = None,
     hyper_r: int = 1,
     hyper_n: int = 1,
@@ -1598,7 +1595,6 @@ def gandalf_step(
 
     Args:
         dt: Should satisfy compute_cfl_timestep.
-        v_A: Unused by every scheme, which propagate at τ_A = L_z/v_A = 1.
         eta, hyper_r: Hyper-resistivity exp(-η·(k⊥²/k⊥²_max)^r·dt) on z± and g,
             r in {1, 2, 4, 8} (_damping_factor; thesis §2.5.2).
         nu, hyper_n: Hyper-collisions exp(-ν·(m/M)^n·dt) on g_m, m ≥ 2, n in
@@ -1705,14 +1701,13 @@ CFLMode = Literal["courant", "exact", "multirate"]
 
 def compute_cfl_timestep(
     state: KRMHDState,
-    v_A: float,
     cfl_safety: float = 0.3,
     closure: HermiteClosure = "zero",
     mode: CFLMode = "courant",
 ) -> float:
     """Largest stable dt from the CFL condition, as a Python float.
 
-        dt = C·min(Δx, Δy, Δz) / v_max,  v_max = max(v_A, max|∇⊥z⁺|, max|∇⊥z⁻|, v_g)
+        dt = C·min(Δx, Δy, Δz) / v_max,  v_max = max(1, max|∇⊥z⁺|, max|∇⊥z⁻|, v_g)
         v_g = max_j max|∇⊥(Φ + √β_i λ_j Ψ)|  (only when M > 0)
 
     with C = cfl_safety and λ_j the eigenvalues of the Hermite ladder matrix T
@@ -1723,15 +1718,15 @@ def compute_cfl_timestep(
       in λ, so only the extreme real λ_j are evaluated (Issue #157); complex λ
       (Λ < 1) use the triangle bound |∇⊥Φ| + √β_i|λ||∇⊥Ψ|.
     - Streaming sets no limit: the Lawson factor is exact and the IMEX schemes
-      treat it implicitly. With a strong guide field v_A usually dominates, so
-      dt ~ Δz/v_A.
+      treat it implicitly. The 1 is the Alfvén speed (τ_A = L_z/v_A = 1); with a
+      strong guide field it usually dominates, so dt ~ Δz.
 
     mode:
         "courant" (default): the bound above, 4 inverse FFTs
             (cfl_timestep_estimate).
         "exact" (Issue #189; for lawson_rk4 and imex_ars343): v_g is replaced by
             the exact limit of the explicit RK4 stages,
-                dt = C·min(min(Δx, Δy, Δz) / max(v_A, max|∇⊥z±|), 2√2/ρ),
+                dt = C·min(min(Δx, Δy, Δz) / max(1, max|∇⊥z±|), 2√2/ρ),
             ρ = max(ρ(√β_i λ_min), ρ(√β_i λ_max)) from slice_advection_radius
             (Lanczos on the device, about 20-40 steps of 6 FFTs of two fields).
             Falls back to the Courant term, with a RuntimeWarning, if Lanczos
@@ -1746,7 +1741,7 @@ def compute_cfl_timestep(
     explicit tableau has the same R(z) = 1 + z + z²/2 + z³/6 + z⁴/24
     (_ars343_explicit_a4). |R(iy)|² = 1 - y⁶(8 - y²)/576 ≤ 1 exactly for
     |y| ≤ 2√2. The bound is sharp: with frozen fields, lawson_rk4 at
-    dt = 1.05·2√2/ρ grows the top mode by 1.39 per step. The z± and v_A terms
+    dt = 1.05·2√2/ρ grows the top mode by 1.39 per step. The z± and Alfvén terms
     stay, since midpoint RK2 for z± has |R(iy)|² = 1 + y⁴/4 and no stability
     interval.
 
@@ -1782,7 +1777,7 @@ def compute_cfl_timestep(
 
     dt_cfl = cfl_timestep_estimate(
         state.z_plus, state.z_minus, state.grid, state.M, state.beta_i, state.Lambda,
-        v_A, cfl_safety, closure, hermite=dt_slices is None and mode != "multirate",
+        cfl_safety, closure, hermite=dt_slices is None and mode != "multirate",
     )
     if dt_slices is not None:
         dt_cfl = jnp.minimum(dt_cfl, cfl_safety * dt_slices)
@@ -1796,14 +1791,13 @@ def cfl_timestep_estimate(
     M: int,
     beta_i: float,
     Lambda: float,
-    v_A: float,
     cfl_safety: float = 0.3,
     closure: HermiteClosure = "zero",
     hermite: bool = True,
 ) -> Array:
     """compute_cfl_timestep's Courant estimate as a device scalar, traceable under jit.
 
-    z_plus and z_minus may be tracers; grid, M, beta_i, Lambda, v_A, cfl_safety
+    z_plus and z_minus may be tracers; grid, M, beta_i, Lambda, cfl_safety
     and closure are trace-time constants (the grid may also be a traced pytree:
     only its arrays are read as data). hermite=False leaves out the Hermite
     advection term, which mode="exact" and mode="multirate" replace.
@@ -1821,7 +1815,7 @@ def cfl_timestep_estimate(
     v_z_plus_max = max_norm(*dz_plus)
     v_z_minus_max = max_norm(*dz_minus)
 
-    v_max = jnp.maximum(v_A, jnp.maximum(v_z_plus_max, v_z_minus_max))
+    v_max = jnp.maximum(1.0, jnp.maximum(v_z_plus_max, v_z_minus_max))
 
     if M > 0 and hermite:
         validate_closure(closure, M)

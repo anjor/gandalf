@@ -95,7 +95,7 @@ CASES = [
     (2, 9, "zero", 2.0, 6, 0.0, 2),
     (4, 6, "symmetric", 2.0, 3, 0.5, 1),
 ]
-STEP = dict(dt=3e-3, eta=2.0, v_A=1.0, hyper_r=2, hyper_rz=2, scheme="lawson_rk4")
+STEP = dict(dt=3e-3, eta=2.0, hyper_r=2, hyper_rz=2, scheme="lawson_rk4")
 
 
 @pytest.mark.parametrize("n_devices,M,closure,nu,hyper_n,eta_z,hermite_chunk", CASES)
@@ -174,7 +174,7 @@ def test_sharded_step_makes_two_all_to_alls(n_devices, M, hermite_chunk):
 
 def _loop_config(mesh, accounting=None) -> RunConfig:
     return RunConfig(
-        step=StepParams(eta=2.0, v_A=1.0, hyper_r=2, hyper_n=6, scheme="lawson_rk4", mesh=mesh),
+        step=StepParams(eta=2.0, hyper_r=2, hyper_n=6, scheme="lawson_rk4", mesh=mesh),
         dt=CflDt(cfl_safety=0.3),
         forcing=Forcing(alfven=WhiteNoiseBand(0.5, 1, 2), hermite=WhiteNoiseBand(0.5, 1, 2),
                         moments=(0, 2)),
@@ -243,7 +243,7 @@ def test_mesh_rejects_what_it_cannot_shard(kw, match):
     with pytest.raises(ValueError, match=match):
         gandalf_step(state, mesh=mesh, **step)
     with pytest.raises(ValueError, match=match):
-        DeviceLoop(state, RunConfig(step=StepParams(eta=2.0, v_A=1.0, scheme=step["scheme"],
+        DeviceLoop(state, RunConfig(step=StepParams(eta=2.0, scheme=step["scheme"],
                                                     mesh=mesh), dt=CflDt()))
 
 
@@ -259,7 +259,7 @@ IMEX_CASES = [
 
 
 def _imex_step(scheme: str, M: int, closure: str = "zero") -> dict:
-    return dict(dt=2e-3, eta=2.0, v_A=1.0, nu=1.0 if M >= 2 else 0.0, hyper_r=2, hyper_n=6,
+    return dict(dt=2e-3, eta=2.0, nu=1.0 if M >= 2 else 0.0, hyper_r=2, hyper_n=6,
                 eta_z=0.5, hyper_rz=2, scheme=scheme, closure=closure)
 
 
@@ -338,7 +338,7 @@ def test_imex_mesh_sizes_its_share_by_the_scheme(monkeypatch, scheme, M, shares,
 
 def _imex_loop_config(scheme, mesh) -> RunConfig:
     return RunConfig(
-        step=StepParams(eta=2.0, v_A=1.0, nu=1.0, hyper_r=2, hyper_n=6, scheme=scheme,
+        step=StepParams(eta=2.0, nu=1.0, hyper_r=2, hyper_n=6, scheme=scheme,
                         closure="symmetric", eta_z=0.5, hyper_rz=2, mesh=mesh),
         dt=CflDt(cfl_safety=0.3),
         forcing=Forcing(alfven=WhiteNoiseBand(0.5, 1, 2), hermite=WhiteNoiseBand(0.5, 1, 2),

@@ -118,10 +118,9 @@ def validate_overflow_safety(
 def validate_cfl_condition(
     dt: float,
     dx: float,
-    v_A: float = 1.0,
     cfl_limit: float = DEFAULT_CFL_LIMIT
 ) -> ValidationResult:
-    """Check CFL = dt·v_A/dx <= cfl_limit; warn above 80% of it.
+    """Check CFL = dt/dx <= cfl_limit (v_A = 1); warn above 80% of it.
 
     dx is the smallest grid spacing. 0.3-0.5 is the recommended safety factor.
     """
@@ -135,20 +134,14 @@ def validate_cfl_condition(
         )
         return ValidationResult(False, warnings_list, errors, suggestions)
 
-    if v_A <= 0:
-        errors.append(
-            f"Invalid Alfvén velocity: v_A = {v_A} (must be > 0)"
-        )
-        return ValidationResult(False, warnings_list, errors, suggestions)
-
-    cfl_actual = dt * v_A / dx
+    cfl_actual = dt / dx
 
     if cfl_actual > cfl_limit:
         errors.append(
             f"CFL condition violated: CFL = {cfl_actual:.3f} > {cfl_limit} "
             f"(CRITICAL: numerical instability likely)"
         )
-        dt_max = cfl_limit * dx / v_A
+        dt_max = cfl_limit * dx
         suggestions.append(f"Reduce dt to < {dt_max:.4f} for CFL = {cfl_limit}")
     elif cfl_actual > CFL_WARNING_RATIO * cfl_limit:
         warnings_list.append(
@@ -233,9 +226,9 @@ def suggest_parameters(
     simulation_type: str = "forced",
     target_cfl: float = 0.3
 ) -> Dict[str, float]:
-    """Suggest dt, eta, nu, v_A, beta_i, force_amplitude, n_force_min/max, cfl_safety.
+    """Suggest dt, eta, nu, beta_i, force_amplitude, n_force_min/max, cfl_safety.
 
-    simulation_type is "forced", "decaying" or "benchmark". Unit box, v_A = 1;
+    simulation_type is "forced", "decaying" or "benchmark". Unit box;
     see docs/recommended_parameters.md.
     """
     dx = 1.0 / Nx
@@ -243,7 +236,7 @@ def suggest_parameters(
     dz = 1.0 / Nz
     dx_min = min(dx, dy, dz)
 
-    dt = target_cfl * dx_min / 1.0
+    dt = target_cfl * dx_min
 
     if Nx <= 64:
         eta_base = 0.02
@@ -278,7 +271,6 @@ def suggest_parameters(
         "dt": dt,
         "eta": eta,
         "nu": nu,
-        "v_A": 1.0,
         "beta_i": 1.0,
         "force_amplitude": force_amplitude,
         "n_force_min": n_force_min,
@@ -296,7 +288,6 @@ def validate_parameters(
     Nx: int,
     Ny: int,
     Nz: int,
-    v_A: float = 1.0,
     force_amplitude: Optional[float] = None,
     hyper_r: int = 1,
     hyper_n: int = 1,
@@ -313,7 +304,7 @@ def validate_parameters(
     all_suggestions.extend(result_overflow.suggestions)
 
     dx_min = min(1.0/Nx, 1.0/Ny, 1.0/Nz)
-    result_cfl = validate_cfl_condition(dt, dx_min, v_A)
+    result_cfl = validate_cfl_condition(dt, dx_min)
     all_warnings.extend(result_cfl.warnings)
     all_errors.extend(result_cfl.errors)
     all_suggestions.extend(result_cfl.suggestions)
@@ -339,13 +330,12 @@ def validate_config_dict(config: Dict) -> ValidationResult:
     Nx = config.get("Nx", config.get("grid", {}).get("Nx", 64))
     Ny = config.get("Ny", config.get("grid", {}).get("Ny", 64))
     Nz = config.get("Nz", config.get("grid", {}).get("Nz", 32))
-    v_A = config.get("v_A", 1.0)
     force_amplitude = config.get("force_amplitude", config.get("forcing", {}).get("amplitude"))
     hyper_r = config.get("hyper_r", config.get("physics", {}).get("hyper_r", 1))
     hyper_n = config.get("hyper_n", config.get("physics", {}).get("hyper_n", 1))
     n_force_max = config.get("n_force_max", config.get("forcing", {}).get("n_max", 2))
 
     return validate_parameters(
-        dt, eta, nu, Nx, Ny, Nz, v_A,
+        dt, eta, nu, Nx, Ny, Nz,
         force_amplitude, hyper_r, hyper_n, n_force_max
     )

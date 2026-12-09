@@ -61,7 +61,6 @@ class StepParams(NamedTuple):
     """
 
     eta: float
-    v_A: float
     nu: Optional[float] = None
     hyper_r: int = 1
     hyper_n: int = 1
@@ -104,10 +103,10 @@ class AdaptiveDtPolicy(Protocol):
 
 @dataclass(frozen=True)
 class CflDt:
-    """dt = compute_cfl_timestep(state, v_A, cfl_safety, closure), on the device.
+    """dt = compute_cfl_timestep(state, cfl_safety, closure), on the device.
 
     For scheme="lawson_rk4_multirate" it is mode="multirate": the Elsasser and
-    v_A terms only, since the step substeps each slice to its own limit.
+    Alfvén terms only, since the step substeps each slice to its own limit.
     """
 
     cfl_safety: float = 0.3
@@ -128,7 +127,7 @@ class CflDt:
         step: StepParams,
     ) -> Array:
         return cfl_timestep_estimate(
-            z_plus, z_minus, grid, M, beta_i, Lambda, step.v_A, self.cfl_safety, step.closure,
+            z_plus, z_minus, grid, M, beta_i, Lambda, self.cfl_safety, step.closure,
             hermite=step.scheme != "lawson_rk4_multirate",
         )
 

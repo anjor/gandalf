@@ -96,7 +96,6 @@ def analytical_alfven_solution(
     t: float,
     kz_mode: int,
     amplitude: float,
-    v_A: float,
     M: int = 2,
 ) -> KRMHDState:
     """
@@ -104,16 +103,14 @@ def analytical_alfven_solution(
 
     For a pure Alfvén wave with k = (kx, 0, kz):
         z± = A exp(i(k·r ∓ ωt))
-    where ω = k∥v_A = kz·v_A
+    where ω = k∥v_A = kz (v_A = 1)
 
     The solution at time t is just the initial condition propagated.
     """
     # Initialize at t=0 (M >= 2 required for gandalf_step validation)
     state0 = initialize_alfven_wave(grid, M=M, kz=kz_mode, amplitude=amplitude)
 
-    # Compute frequency: ω = kz·v_A
-    kz = 2.0 * jnp.pi * kz_mode / grid.Lz
-    omega = kz * v_A
+    omega = 2.0 * jnp.pi * kz_mode / grid.Lz
 
     # Propagate by phase shift: z±(t) = z±(0) exp(∓iωt)
     phase_shift_plus = jnp.exp(-1j * omega * t)
@@ -167,7 +164,6 @@ def test_alfven_wave_convergence(
     t_final: float = 2.0,
     kz_mode: int = 1,
     amplitude: float = 0.1,
-    v_A: float = 1.0,
     M: int = 2,
 ) -> Dict[str, np.ndarray]:
     """
@@ -181,7 +177,6 @@ def test_alfven_wave_convergence(
     t_final : Final time for propagation (in Alfvén times)
     kz_mode : Parallel mode number
     amplitude : Wave amplitude
-    v_A : Alfvén velocity
     M : Number of Hermite moments (minimum 2 for gandalf_step)
 
     Returns
@@ -216,16 +211,16 @@ def test_alfven_wave_convergence(
         state = initialize_alfven_wave(grid, M=M, kz=kz_mode, amplitude=amplitude)
 
         # Compute analytical solution at t_final
-        state_exact = analytical_alfven_solution(grid, t_final, kz_mode, amplitude, v_A, M=M)
+        state_exact = analytical_alfven_solution(grid, t_final, kz_mode, amplitude, M=M)
         norm_exact = compute_l2_norm(state_exact)
 
         # Time-step to t_final
-        dt = compute_cfl_timestep(state, v_A=v_A, cfl_safety=0.3)
+        dt = compute_cfl_timestep(state, cfl_safety=0.3)
         n_steps = int(np.ceil(t_final / dt))
         dt = t_final / n_steps  # Adjust to hit t_final exactly
 
         for _ in range(n_steps):
-            state = gandalf_step(state, dt, eta=0.0, nu=0.0, v_A=v_A)
+            state = gandalf_step(state, dt, eta=0.0, nu=0.0)
 
         # Compute error
         error = compute_l2_error(state, state_exact)
@@ -278,8 +273,6 @@ def test_orszag_tang_convergence(
     print(f"Computing reference solution at N={reference_resolution}... ", end='', flush=True)
     start_time = time.time()
 
-    v_A = 1.0
-
     # Reference grid (Orszag-Tang is 2D problem with no z-variation)
     # Use minimal Nz=2 for 3D grid infrastructure while keeping problem 2D
     grid_ref = SpectralGrid3D.create(
@@ -292,12 +285,12 @@ def test_orszag_tang_convergence(
     state_ref = initialize_orszag_tang(grid_ref, M=2)
 
     # Evolve reference
-    dt_ref = compute_cfl_timestep(state_ref, v_A=v_A, cfl_safety=0.3)
+    dt_ref = compute_cfl_timestep(state_ref, cfl_safety=0.3)
     n_steps_ref = int(np.ceil(t_final / dt_ref))
     dt_ref = t_final / n_steps_ref
 
     for _ in range(n_steps_ref):
-        state_ref = gandalf_step(state_ref, dt_ref, eta=0.0, nu=0.0, v_A=v_A)
+        state_ref = gandalf_step(state_ref, dt_ref, eta=0.0, nu=0.0)
 
     elapsed_ref = time.time() - start_time
     print(f"done ({elapsed_ref:.2f}s)")
@@ -320,12 +313,12 @@ def test_orszag_tang_convergence(
         state = initialize_orszag_tang(grid, M=2)
 
         # Evolve
-        dt = compute_cfl_timestep(state, v_A=v_A, cfl_safety=0.3)
+        dt = compute_cfl_timestep(state, cfl_safety=0.3)
         n_steps = int(np.ceil(t_final / dt))
         dt = t_final / n_steps
 
         for _ in range(n_steps):
-            state = gandalf_step(state, dt, eta=0.0, nu=0.0, v_A=v_A)
+            state = gandalf_step(state, dt, eta=0.0, nu=0.0)
 
         # Downsample reference solution to coarse grid for comparison
         # Use proper spectral interpolation via FFT round-trip to handle

@@ -312,7 +312,6 @@ def _run_gandalf_simulation(config, verbose: bool = True):
     else:
         dt = compute_cfl_timestep(
             state,
-            v_A=config.physics.v_A,
             cfl_safety=config.time_integration.cfl_safety
         )
         if verbose:
@@ -350,7 +349,6 @@ def _run_gandalf_simulation(config, verbose: bool = True):
             state,
             dt=dt,
             eta=config.physics.eta,
-            v_A=config.physics.v_A,
             nu=config.physics.nu,
             hyper_r=config.physics.hyper_r,
             hyper_n=config.physics.hyper_n,

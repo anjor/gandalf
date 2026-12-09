@@ -290,7 +290,7 @@ class TestDealiasMaskAliasFree:
                 z_plus=z_plus, z_minus=z_minus, g=g, M=M, beta_i=1.0, v_th=1.0,
                 nu=0.0, Lambda=1.0, time=0.0, grid=grid,
             )
-            d = krmhd_rhs(state, eta=0.0, v_A=1.0)
+            d = krmhd_rhs(state, eta=0.0)
             k_perp2 = np.asarray(grid.kx[None, None, :] ** 2 + grid.ky[None, :, None] ** 2)
             w = _rfft_weights(Nx)[None, None, :] * k_perp2
             dE = np.sum(w * np.real(np.conj(z_plus) * d.z_plus + np.conj(z_minus) * d.z_minus))

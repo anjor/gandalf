@@ -60,7 +60,7 @@ class TestKRMHDRHS:
         )
 
         # Compute RHS
-        rhs = krmhd_rhs(state, eta=0.01, v_A=1.0)
+        rhs = krmhd_rhs(state, eta=0.01)
 
         # All derivatives should be zero
         assert jnp.allclose(rhs.z_plus, 0.0, atol=1e-10)
@@ -91,7 +91,7 @@ class TestKRMHDRHS:
         )
 
         # Compute RHS
-        rhs = krmhd_rhs(state, eta=0.01, v_A=1.0)
+        rhs = krmhd_rhs(state, eta=0.01)
 
         # Check shapes
         assert rhs.z_plus.shape == state.z_plus.shape
@@ -106,7 +106,7 @@ class TestKRMHDRHS:
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Compute RHS
-        rhs = krmhd_rhs(state, eta=0.01, v_A=1.0)
+        rhs = krmhd_rhs(state, eta=0.01)
 
         # RHS should be nonzero for nonzero fields
         assert not jnp.allclose(rhs.z_plus, 0.0, atol=1e-10)
@@ -135,7 +135,7 @@ class TestGandalfStep:
 
         # Take timestep
         dt = 0.01
-        new_state = gandalf_step(state, dt, eta=0.01, v_A=1.0)
+        new_state = gandalf_step(state, dt, eta=0.01)
 
         # Fields should remain zero
         assert jnp.allclose(new_state.z_plus, 0.0, atol=1e-10)
@@ -168,7 +168,7 @@ class TestGandalfStep:
         )
 
         # Take timestep
-        new_state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
+        new_state = gandalf_step(state, dt=0.01, eta=0.01)
 
         # Check shapes
         assert new_state.z_plus.shape == state.z_plus.shape
@@ -189,7 +189,7 @@ class TestGandalfStep:
         # Multiple timesteps
         dt = 0.01
         for i in range(10):
-            state = gandalf_step(state, dt, eta=0.0, v_A=1.0)
+            state = gandalf_step(state, dt, eta=0.0)
 
         # Time should be 10*dt
         expected_time = 10 * dt
@@ -207,7 +207,7 @@ class TestGandalfStep:
 
         dt = 0.01
         for _ in range(5):
-            state = gandalf_step(state, dt, eta=0.0, v_A=1.0)
+            state = gandalf_step(state, dt, eta=0.0)
 
         assert isinstance(state.time, float), (
             f"state.time should be Python float, got {type(state.time)}"
@@ -221,8 +221,8 @@ class TestGandalfStep:
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Run twice with same inputs
-        new_state_1 = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
-        new_state_2 = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
+        new_state_1 = gandalf_step(state, dt=0.01, eta=0.01)
+        new_state_2 = gandalf_step(state, dt=0.01, eta=0.01)
 
         # Should produce identical results
         assert jnp.allclose(new_state_1.z_plus, new_state_2.z_plus)
@@ -236,7 +236,7 @@ class TestGandalfStep:
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Take a timestep
-        new_state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
+        new_state = gandalf_step(state, dt=0.01, eta=0.01)
 
         # Check reality condition for z_plus
         # For rfft: we only store positive kx frequencies
@@ -308,7 +308,7 @@ class TestCFLCalculator:
     """Test CFL condition calculator."""
 
     def test_cfl_zero_velocity(self):
-        """CFL should depend only on v_A for zero flow."""
+        """With no flow dt = cfl_safety·min(Δx, Δy, Δz): the Alfvén speed is 1."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Zero state → zero flow
@@ -325,34 +325,29 @@ class TestCFLCalculator:
             grid=grid,
         )
 
-        v_A = 1.0
         cfl_safety = 0.3
 
-        dt = compute_cfl_timestep(state, v_A, cfl_safety)
+        dt = compute_cfl_timestep(state, cfl_safety)
 
-        # dt should be cfl_safety * min_spacing / v_A
         dx = grid.Lx / grid.Nx
         dy = grid.Ly / grid.Ny
         dz = grid.Lz / grid.Nz
         min_spacing = min(dx, dy, dz)
-        expected_dt = cfl_safety * min_spacing / v_A
-
-        assert jnp.isclose(dt, expected_dt, rtol=1e-6)
+        assert jnp.isclose(dt, cfl_safety * min_spacing, rtol=1e-6)
 
     def test_cfl_grid_dependence(self):
         """CFL timestep should scale with grid spacing."""
-        v_A = 1.0
         cfl_safety = 0.3
 
         # Coarse grid
         grid_coarse = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         state_coarse = initialize_alfven_wave(grid_coarse, M=20, kz=1, amplitude=0.01)
-        dt_coarse = compute_cfl_timestep(state_coarse, v_A, cfl_safety)
+        dt_coarse = compute_cfl_timestep(state_coarse, cfl_safety)
 
         # Fine grid (2x resolution)
         grid_fine = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
         state_fine = initialize_alfven_wave(grid_fine, M=20, kz=1, amplitude=0.01)
-        dt_fine = compute_cfl_timestep(state_fine, v_A, cfl_safety)
+        dt_fine = compute_cfl_timestep(state_fine, cfl_safety)
 
         # dt should scale linearly with spacing (halve when doubling resolution)
         # Allow some tolerance due to different velocity amplitudes
@@ -366,11 +361,11 @@ class TestCFLCalculator:
 
         # Small amplitude wave
         state_small = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.01)
-        dt_small = compute_cfl_timestep(state_small, v_A=1.0, cfl_safety=cfl_safety)
+        dt_small = compute_cfl_timestep(state_small, cfl_safety=cfl_safety)
 
         # Larger amplitude wave (stronger flows)
         state_large = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.5)
-        dt_large = compute_cfl_timestep(state_large, v_A=1.0, cfl_safety=cfl_safety)
+        dt_large = compute_cfl_timestep(state_large, cfl_safety=cfl_safety)
 
         # Larger amplitude → stronger flows → smaller timestep
         assert dt_large <= dt_small
@@ -379,10 +374,9 @@ class TestCFLCalculator:
         """CFL timestep should scale linearly with safety factor."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
-        v_A = 1.0
 
-        dt_conservative = compute_cfl_timestep(state, v_A, cfl_safety=0.1)
-        dt_aggressive = compute_cfl_timestep(state, v_A, cfl_safety=0.5)
+        dt_conservative = compute_cfl_timestep(state, cfl_safety=0.1)
+        dt_aggressive = compute_cfl_timestep(state, cfl_safety=0.5)
 
         # dt should scale linearly with safety factor
         ratio = dt_aggressive / dt_conservative
@@ -394,21 +388,20 @@ class TestCFLCalculator:
         In the Elsasser system z⁺ is advected by ẑ×∇z⁻ and vice versa, so the
         relevant speeds are |∇⊥z±|, not |∇⊥φ|. The imbalanced state
         z⁺ = f, z⁻ = -f has φ = (z⁺+z⁻)/2 ≡ 0 while the nonlinear advection
-        is finite — a φ-based estimate returns the v_A-limited dt, blind to
+        is finite — a φ-based estimate returns the Alfvén-limited dt, blind to
         arbitrarily fast magnetic (Ψ-gradient) advection.
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        v_A = 1.0
         cfl_safety = 0.3
 
-        # Amplitude large enough that max|∇⊥f| >> v_A
+        # Amplitude large enough that max|∇⊥f| >> 1, the Alfvén speed
         state = _imbalanced_state(grid, M=0, beta_i=1.0, amplitude=50.0)
 
         # φ vanishes identically for this state
         phi = (state.z_plus + state.z_minus) / 2.0
         assert jnp.allclose(phi, 0.0, atol=1e-4)
 
-        dt = compute_cfl_timestep(state, v_A, cfl_safety)
+        dt = compute_cfl_timestep(state, cfl_safety)
 
         dx = grid.Lx / grid.Nx
         dy = grid.Ly / grid.Ny
@@ -420,10 +413,10 @@ class TestCFLCalculator:
             _max_perp_gradient(state.z_plus, grid),
             _max_perp_gradient(state.z_minus, grid),
         )
-        assert v_advect > 10.0 * v_A  # sanity: advection dominates v_A
+        assert v_advect > 10.0
 
         expected_dt = cfl_safety * min_spacing / v_advect
-        dt_alfven_only = cfl_safety * min_spacing / v_A
+        dt_alfven_only = cfl_safety * min_spacing
 
         assert jnp.isclose(dt, expected_dt, rtol=1e-5)
         assert dt < dt_alfven_only
@@ -439,7 +432,6 @@ class TestCFLCalculator:
         should return a ~3x larger dt.
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        v_A = 1.0
         cfl_safety = 0.3
         beta_i = 9.0
 
@@ -447,8 +439,8 @@ class TestCFLCalculator:
         state_kinetic = _imbalanced_state(grid, M=4, beta_i=beta_i, amplitude=50.0)
         state_fluid = _imbalanced_state(grid, M=0, beta_i=beta_i, amplitude=50.0)
 
-        dt_kinetic = compute_cfl_timestep(state_kinetic, v_A, cfl_safety)
-        dt_fluid = compute_cfl_timestep(state_fluid, v_A, cfl_safety)
+        dt_kinetic = compute_cfl_timestep(state_kinetic, cfl_safety)
+        dt_fluid = compute_cfl_timestep(state_fluid, cfl_safety)
 
         dx = grid.Lx / grid.Nx
         dy = grid.Ly / grid.Ny
@@ -479,7 +471,6 @@ class TestCFLCalculator:
         by brute force over every eigenvalue.
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=8, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        v_A = 1.0
         cfl_safety = 0.3
         beta_i = 1.0
         Lambda = 5.0 ** 0.5
@@ -498,7 +489,7 @@ class TestCFLCalculator:
             "Lambda": Lambda,
         })
 
-        dt = compute_cfl_timestep(state, v_A, cfl_safety, closure=closure)
+        dt = compute_cfl_timestep(state, cfl_safety, closure=closure)
 
         phi = (state.z_plus + state.z_minus) / 2.0
         psi = (state.z_plus - state.z_minus) / 2.0
@@ -510,7 +501,7 @@ class TestCFLCalculator:
             _max_perp_gradient(state.z_plus, grid),
             _max_perp_gradient(state.z_minus, grid),
         )
-        v_max = max(v_A, v_elsasser, v_hermite)
+        v_max = max(1.0, v_elsasser, v_hermite)
         assert v_hermite > v_elsasser  # the ladder term sets the bound
 
         min_spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
@@ -524,7 +515,7 @@ class TestCFLCalculator:
         eigs = np.linalg.eigvals(compute_streaming_matrix(16, 0.5))
         assert np.abs(eigs.imag).max() > 1e-3  # sanity: complex pair present
 
-        dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3)
+        dt = compute_cfl_timestep(state, cfl_safety=0.3)
 
         psi = (state.z_plus - state.z_minus) / 2.0
         v_bound = np.abs(eigs).max() * _max_perp_gradient(psi, grid)
@@ -543,8 +534,7 @@ class TestAlfvenWavePropagation:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=Lz)
 
         kz = 2.0 * jnp.pi / Lz  # k∥ = 1 in code units
-        v_A = 1.0
-        omega_expected = kz * v_A  # ω = k∥v_A = 1.0
+        omega_expected = kz  # ω = k∥v_A with v_A = 1
 
         # Initialize Alfvén wave
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
@@ -559,7 +549,7 @@ class TestAlfvenWavePropagation:
         dt = T_period / n_steps
 
         for _ in range(n_steps):
-            state = gandalf_step(state, dt, eta=0.0, v_A=v_A)  # Inviscid
+            state = gandalf_step(state, dt, eta=0.0)  # Inviscid
 
         # After one period, energy should be conserved
         E_dict_1 = energy(state)
@@ -580,7 +570,7 @@ class TestAlfvenWavePropagation:
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # CFL-limited timestep
-        dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3)
+        dt = compute_cfl_timestep(state, cfl_safety=0.3)
 
         # Track energy over time
         energies = []
@@ -590,7 +580,7 @@ class TestAlfvenWavePropagation:
             E_dict = energy(state)
             energies.append(float(E_dict['total']))
             times.append(float(state.time))
-            state = gandalf_step(state, dt, eta=0.0, v_A=1.0)
+            state = gandalf_step(state, dt, eta=0.0)
 
         energies = jnp.array(energies)
 
@@ -642,7 +632,7 @@ class TestAlfvenWavePropagation:
         expected_decay_fraction = 1.0 - jnp.exp(-2.0 * eta * normalized_rate * total_time)
 
         for _ in range(n_steps):
-            state = gandalf_step(state, dt, eta=eta, v_A=1.0)
+            state = gandalf_step(state, dt, eta=eta)
 
         E_dict_1 = energy(state)
         E_1 = E_dict_1['total']
@@ -682,7 +672,6 @@ class TestConvergence:
         """
         # Simple test: single Alfvén wave over short time
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        v_A = 1.0
         eta = 0.0  # Inviscid for cleaner convergence test
 
         # Reference solution: very small timestep (effectively "exact")
@@ -692,7 +681,7 @@ class TestConvergence:
         n_steps_ref = int(t_final / dt_ref)
 
         for _ in range(n_steps_ref):
-            state_ref = gandalf_step(state_ref, dt_ref, eta=eta, v_A=v_A)
+            state_ref = gandalf_step(state_ref, dt_ref, eta=eta)
 
         # Extract reference z_plus field
         z_plus_ref = state_ref.z_plus
@@ -706,7 +695,7 @@ class TestConvergence:
             n_steps = int(t_final / dt)
 
             for _ in range(n_steps):
-                state = gandalf_step(state, dt, eta=eta, v_A=v_A)
+                state = gandalf_step(state, dt, eta=eta)
 
             # L2 error in z_plus
             error = jnp.sqrt(jnp.mean(jnp.abs(state.z_plus - z_plus_ref)**2))
@@ -760,7 +749,6 @@ class TestConvergence:
         transfer while leaving 2D (kz=0) benchmarks untouched.
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        v_A = 1.0
         eta = 0.0  # Inviscid: isolate time-integration error
         scheme = "imex_rk222"  # Pin scheme (both share the Elsasser update)
 
@@ -783,7 +771,7 @@ class TestConvergence:
         dt_ref = 1e-3
         state_ref = make_state()
         for _ in range(round(t_final / dt_ref)):
-            state_ref = gandalf_step(state_ref, dt_ref, eta=eta, v_A=v_A, scheme=scheme)
+            state_ref = gandalf_step(state_ref, dt_ref, eta=eta, scheme=scheme)
         z_plus_ref = state_ref.z_plus
 
         timesteps = [0.02, 0.01, 0.005]
@@ -791,7 +779,7 @@ class TestConvergence:
         for dt in timesteps:
             state = make_state()
             for _ in range(round(t_final / dt)):
-                state = gandalf_step(state, dt, eta=eta, v_A=v_A, scheme=scheme)
+                state = gandalf_step(state, dt, eta=eta, scheme=scheme)
             error = jnp.sqrt(jnp.mean(jnp.abs(state.z_plus - z_plus_ref) ** 2))
             errors.append(float(error))
 
@@ -827,7 +815,7 @@ class TestHermiteMomentIntegration:
         # Take several timesteps
         dt = 0.01
         for _ in range(10):
-            state = gandalf_step(state, dt, eta=0.01, v_A=1.0)
+            state = gandalf_step(state, dt, eta=0.01)
 
         # Verify g evolved (changed from initial)
         final_g_norm = jnp.linalg.norm(state.g)
@@ -849,7 +837,7 @@ class TestHermiteMomentIntegration:
         state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1, beta_i=1.0)
 
         # Compute initial RHS
-        rhs = krmhd_rhs(state, eta=0.0, v_A=1.0)
+        rhs = krmhd_rhs(state, eta=0.0)
 
         # Verify g RHS is non-zero (coupling exists)
         g_rhs_norm = jnp.linalg.norm(rhs.g)
@@ -877,13 +865,12 @@ class TestHyperdissipation:
         # Standard call (no hyper parameters)
         dt = 0.01
         eta = 0.01
-        v_A = 1.0
 
         # Evolve with defaults (hyper_r=1, hyper_n=1)
-        state_default = gandalf_step(state, dt, eta=eta, v_A=v_A)
+        state_default = gandalf_step(state, dt, eta=eta)
 
         # Evolve with explicit hyper_r=1, hyper_n=1 (should be identical)
-        state_explicit = gandalf_step(state, dt, eta=eta, v_A=v_A, hyper_r=1, hyper_n=1)
+        state_explicit = gandalf_step(state, dt, eta=eta, hyper_r=1, hyper_n=1)
 
         # Should be exactly the same
         assert jnp.allclose(state_default.z_plus, state_explicit.z_plus, atol=1e-10), \
@@ -905,28 +892,27 @@ class TestHyperdissipation:
         dt = 0.01
         eta = 1.0   # Stronger for normalized dissipation (eta·dt = 0.01 << 50)
         nu = 1.0    # Stronger collision frequency (nu·dt = 0.01 << 50)
-        v_A = 1.0
         n_steps = 10  # Multiple steps to accumulate measurable dissipation
 
         # Evolve with BOTH hyper-resistivity (r=2) and hyper-collisions (n=2)
         state_dual = state
         for _ in range(n_steps):
             state_dual = gandalf_step(
-                state_dual, dt, eta=eta, v_A=v_A, nu=nu, hyper_r=2, hyper_n=2
+                state_dual, dt, eta=eta, nu=nu, hyper_r=2, hyper_n=2
             )
 
         # Also evolve with ONLY resistivity for comparison.
         state_resist_only = state
         for _ in range(n_steps):
             state_resist_only = gandalf_step(
-                state_resist_only, dt, eta=eta, v_A=v_A, nu=0.0, hyper_r=2, hyper_n=1
+                state_resist_only, dt, eta=eta, nu=0.0, hyper_r=2, hyper_n=1
             )
 
         # Also evolve with ONLY collisions for comparison.
         state_collide_only = state
         for _ in range(n_steps):
             state_collide_only = gandalf_step(
-                state_collide_only, dt, eta=0.0, v_A=v_A, nu=nu, hyper_r=1, hyper_n=2
+                state_collide_only, dt, eta=0.0, nu=nu, hyper_r=1, hyper_n=2
             )
 
         # Compute Hermite moment energy (excluding m=0,1 which are conserved by collisions)
@@ -964,7 +950,7 @@ class TestHyperdissipationValidation:
 
         for r in invalid_r_values:
             with pytest.raises(ValueError, match="hyper_r must be 1, 2, 4, or 8"):
-                gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, hyper_r=r)
+                gandalf_step(state, dt=0.01, eta=0.01, hyper_r=r)
 
     def test_invalid_hyper_n(self):
         """Invalid hyper_n should raise ValueError."""
@@ -976,14 +962,14 @@ class TestHyperdissipationValidation:
 
         for n in invalid_n_values:
             with pytest.raises(ValueError, match="hyper_n must be 1, 2, 3, 4, or 6"):
-                gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, hyper_n=n)
+                gandalf_step(state, dt=0.01, eta=0.01, hyper_n=n)
 
     def test_hyper_n_thesis_value_6(self):
         """hyper_n=6 should be accepted for the validated thesis benchmark."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
-        result = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, hyper_n=6)
+        result = gandalf_step(state, dt=0.01, eta=0.01, hyper_n=6)
 
         assert result.time > state.time
         assert jnp.isfinite(result.g).all()
@@ -999,7 +985,7 @@ class TestHyperdissipationValidation:
         state.nu = nu_overflow
 
         with pytest.raises(ValueError, match="Hyper-collision rate too high: nu·dt = 600"):
-            gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, hyper_n=4, scheme="lawson_rk4")
+            gandalf_step(state, dt=dt, eta=0.01, hyper_n=4, scheme="lawson_rk4")
 
     def test_hypercollision_overflow_warning(self):
         """Moderate hyper-collision rate should emit warning."""
@@ -1016,7 +1002,7 @@ class TestHyperdissipationValidation:
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             # Lawson-specific warning (see overflow-error comment above).
-            gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, hyper_n=4, scheme="lawson_rk4")
+            gandalf_step(state, dt=dt, eta=0.01, hyper_n=4, scheme="lawson_rk4")
 
             # Check that a warning was issued
             assert len(w) == 1
@@ -1033,7 +1019,7 @@ class TestHyperdissipationValidation:
         eta_overflow = 60.0 / dt  # eta·dt = 60 > 50, triggers overflow
 
         with pytest.raises(ValueError, match="Hyper-resistivity rate too high: eta·dt = 600"):
-            gandalf_step(state, dt=dt, eta=eta_overflow, v_A=1.0, hyper_r=8)
+            gandalf_step(state, dt=dt, eta=eta_overflow, hyper_r=8)
 
     def test_hyperresistivity_overflow_warning(self):
         """Moderate hyper-resistivity rate should emit warning or succeed."""
@@ -1048,7 +1034,7 @@ class TestHyperdissipationValidation:
         import warnings
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            result = gandalf_step(state, dt=dt, eta=eta_moderate, v_A=1.0, hyper_r=2)
+            result = gandalf_step(state, dt=dt, eta=eta_moderate, hyper_r=2)
 
             # Should complete successfully (may or may not warn depending on implementation)
             assert result.time > state.time
@@ -1072,7 +1058,7 @@ class TestHyperdissipationValidation:
             warnings.simplefilter("always")
 
             # Even with r=8 and n=4, normalized constraint allows reasonable eta/nu
-            result = gandalf_step(state, dt=dt, eta=eta_safe, nu=nu_safe, v_A=1.0, hyper_r=8, hyper_n=4)
+            result = gandalf_step(state, dt=dt, eta=eta_safe, nu=nu_safe, hyper_r=8, hyper_n=4)
 
             # Verify no warnings were issued
             hyper_warnings = [warning for warning in w
@@ -1101,7 +1087,7 @@ class TestHyperdissipationEdgeCases:
         state.nu = 0.05
 
         # Should work without errors
-        state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2)
+        state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2)
 
         # Verify shapes are preserved
         assert state_new.z_plus.shape == (grid.Nz, grid.Ny, grid.Nx//2+1)
@@ -1122,7 +1108,7 @@ class TestHyperdissipationEdgeCases:
         state.nu = 0.05
 
         # Should work without errors
-        state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2)
+        state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2)
 
         # Verify physics is correct
         # k_max should be 2π/dx = 2π/(Lx/Nx) = 2πNx/Lx
@@ -1148,7 +1134,7 @@ class TestHyperdissipationEdgeCases:
 
         # Evolve with dual dissipation
         for _ in range(n_steps):
-            state = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=4)
+            state = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=4)
 
         # Verify state remains finite (no overflow with moderate parameters)
         assert jnp.isfinite(state.z_plus).all(), "z_plus should remain finite"
@@ -1173,7 +1159,7 @@ class TestHyperdissipationEdgeCases:
 
         # Evolve with dual dissipation
         for _ in range(n_steps):
-            state = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=4, hyper_n=2)
+            state = gandalf_step(state, dt, eta=eta, hyper_r=4, hyper_n=2)
 
         # Verify state remains finite (no overflow)
         assert jnp.isfinite(state.z_plus).all(), "z_plus should remain finite"
@@ -1195,7 +1181,7 @@ class TestHyperdissipationEdgeCases:
         state.nu = 0.05
 
         # Should work without errors
-        state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2)
+        state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2)
 
         # Verify wavenumber grids are correctly scaled
         # For Lx = 8π, kx grid should be denser (smaller dk)
@@ -1233,7 +1219,7 @@ class TestHyperdissipationDegenerateCases:
         # Apply hyper-dissipation
         dt = 0.01
         eta = 0.01
-        state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2)
+        state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2)
 
         # Should remain zero (dissipation of zero is zero)
         assert jnp.allclose(state_new.z_plus, 0.0, atol=1e-15)
@@ -1266,7 +1252,7 @@ class TestHyperdissipationDegenerateCases:
         # Test with standard dissipation (r=1, n=1)
         state_r1 = state
         for _ in range(n_steps):
-            state_r1 = gandalf_step(state_r1, dt, eta=0.01, v_A=1.0, hyper_r=1, hyper_n=1)
+            state_r1 = gandalf_step(state_r1, dt, eta=0.01, hyper_r=1, hyper_n=1)
 
         # Verify no spurious modes generated
         assert jnp.allclose(state_r1.z_plus, 0.0, atol=1e-15), "Spurious modes in z_plus (r=1)"
@@ -1276,7 +1262,7 @@ class TestHyperdissipationDegenerateCases:
         # Test with hyper-dissipation (r=2, n=2)
         state_r2 = state
         for _ in range(n_steps):
-            state_r2 = gandalf_step(state_r2, dt, eta=0.0001, v_A=1.0, hyper_r=2, hyper_n=2)
+            state_r2 = gandalf_step(state_r2, dt, eta=0.0001, hyper_r=2, hyper_n=2)
 
         # Verify no spurious modes generated
         assert jnp.allclose(state_r2.z_plus, 0.0, atol=1e-15), "Spurious modes in z_plus (r=2)"
@@ -1305,7 +1291,7 @@ class TestHyperdissipationDegenerateCases:
         import warnings
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2)
+            state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2)
 
             # Should not crash and produce finite results
             assert jnp.isfinite(state_new.z_plus).all()
@@ -1351,7 +1337,7 @@ class TestHyperdissipationDegenerateCases:
         dt = 0.01
         eta = 0.01
         with pytest.raises(ValueError, match="M must be >= 2"):
-            gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=4)
+            gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=4)
 
     def test_warning_threshold_exact(self):
         """Verify warnings trigger at exactly the documented threshold (20.0)."""
@@ -1371,7 +1357,7 @@ class TestHyperdissipationDegenerateCases:
             warnings.simplefilter("always")
 
             # Should trigger warning (rate >= 20.0)
-            state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2,
+            state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2,
                                      scheme="lawson_rk4")
 
             # Verify warning was triggered
@@ -1386,7 +1372,7 @@ class TestHyperdissipationDegenerateCases:
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
 
-            state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=2, hyper_n=2,
+            state_new = gandalf_step(state, dt, eta=eta, hyper_r=2, hyper_n=2,
                                      scheme="lawson_rk4")
 
             # Verify no warning below threshold
@@ -1409,7 +1395,7 @@ class TestExtremeHyperDissipation:
         hyper_r = 8  # Maximum thesis value
 
         # Should not produce NaN or Inf, even at k = k_max
-        state_new = gandalf_step(state, dt, eta=eta, v_A=1.0, hyper_r=hyper_r, hyper_n=2)
+        state_new = gandalf_step(state, dt, eta=eta, hyper_r=hyper_r, hyper_n=2)
 
         # Check all fields are finite
         assert jnp.all(jnp.isfinite(state_new.z_plus)), "z_plus contains NaN/Inf with r=8"
@@ -1432,7 +1418,7 @@ class TestExtremeHyperDissipation:
         hyper_n = 4  # Maximum value
 
         # Should not produce NaN or Inf at highest moment m=M
-        state_new = gandalf_step(state, dt, eta=0.01, nu=nu, v_A=1.0, hyper_r=2, hyper_n=hyper_n)
+        state_new = gandalf_step(state, dt, eta=0.01, nu=nu, hyper_r=2, hyper_n=hyper_n)
 
         # Check all moments are finite
         assert jnp.all(jnp.isfinite(state_new.g)), "g moments contain NaN/Inf with n=4"
@@ -1454,7 +1440,7 @@ class TestExtremeHyperDissipation:
         hyper_n = 4
 
         # Should handle both extreme dissipations without overflow
-        state_new = gandalf_step(state, dt, eta=eta, nu=nu, v_A=1.0, hyper_r=hyper_r, hyper_n=hyper_n)
+        state_new = gandalf_step(state, dt, eta=eta, nu=nu, hyper_r=hyper_r, hyper_n=hyper_n)
 
         # All fields must remain finite
         assert jnp.all(jnp.isfinite(state_new.z_plus)), "z_plus overflow with r=8, n=4"
@@ -1476,7 +1462,7 @@ class TestExtremeHyperDissipation:
         # Run at 32³
         grid_32 = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         state_32 = initialize_alfven_wave(grid_32, M=10, kz=1, amplitude=0.1)
-        state_32_new = gandalf_step(state_32, dt, eta=eta, nu=0.0, v_A=1.0, hyper_r=hyper_r)
+        state_32_new = gandalf_step(state_32, dt, eta=eta, nu=0.0, hyper_r=hyper_r)
         E_32_initial = energy(state_32)['total']
         E_32_final = energy(state_32_new)['total']
         decay_32 = E_32_final / E_32_initial
@@ -1484,7 +1470,7 @@ class TestExtremeHyperDissipation:
         # Run at 64³ with SAME eta (this is the key test!)
         grid_64 = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
         state_64 = initialize_alfven_wave(grid_64, M=10, kz=1, amplitude=0.1)
-        state_64_new = gandalf_step(state_64, dt, eta=eta, nu=0.0, v_A=1.0, hyper_r=hyper_r)
+        state_64_new = gandalf_step(state_64, dt, eta=eta, nu=0.0, hyper_r=hyper_r)
         E_64_initial = energy(state_64)['total']
         E_64_final = energy(state_64_new)['total']
         decay_64 = E_64_final / E_64_initial
@@ -1550,7 +1536,7 @@ class TestHermiteIntegratingFactor:
         dt = 0.01
         current = state
         for _ in range(100):
-            current = gandalf_step(current, dt=dt, eta=0.0, v_A=1.0, nu=0.0)
+            current = gandalf_step(current, dt=dt, eta=0.0, nu=0.0)
 
         E_g_final = float(jnp.sum(jnp.abs(current.g) ** 2))
 
@@ -1590,7 +1576,7 @@ class TestHermiteIntegratingFactor:
         dt = 0.005
         current = state
         for _ in range(50):
-            current = gandalf_step(current, dt=dt, eta=0.0, v_A=1.0, nu=0.0)
+            current = gandalf_step(current, dt=dt, eta=0.0, nu=0.0)
 
         E_final = float(jnp.sum(jnp.abs(current.g) ** 2))
         ratio = E_final / E_initial
@@ -1626,7 +1612,7 @@ class TestHermiteIntegratingFactor:
 
         current = state
         for _ in range(5):
-            current = gandalf_step(current, dt=0.01, eta=0.0, v_A=1.0, nu=0.0)
+            current = gandalf_step(current, dt=0.01, eta=0.0, nu=0.0)
 
         high_k = current.g * (~grid.dealias_mask)[..., jnp.newaxis]
         assert jnp.allclose(high_k, 0.0, atol=1e-6), "Timestepping should preserve dealiased g support"
@@ -1659,7 +1645,7 @@ class TestHermiteIntegratingFactor:
             grid=grid,
         )
 
-        updated = gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.0)
+        updated = gandalf_step(state, dt=0.01, eta=0.0, nu=0.0)
         high_k = updated.g * (~grid.dealias_mask)[..., jnp.newaxis]
         assert jnp.allclose(high_k, 0.0, atol=1e-6), "Timestepper should project g back into the resolved band"
 
@@ -1699,7 +1685,7 @@ class TestHermiteIntegratingFactor:
             grid=grid,
         )
 
-        updated = gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.0)
+        updated = gandalf_step(state, dt=0.01, eta=0.0, nu=0.0)
         in_band = updated.g * grid.dealias_mask[..., jnp.newaxis]
         high_k = updated.g * (~grid.dealias_mask)[..., jnp.newaxis]
         assert jnp.any(jnp.abs(in_band) > 1e-10), \
@@ -1745,7 +1731,7 @@ class TestHermiteIntegratingFactor:
 
         current = state
         for _ in range(200):
-            current = gandalf_step(current, dt=0.1, eta=0.0, v_A=1.0, nu=0.0)
+            current = gandalf_step(current, dt=0.1, eta=0.0, nu=0.0)
 
         ratio = float(jnp.sum(jnp.abs(current.g) ** 2) / jnp.sum(jnp.abs(state.g) ** 2))
         assert ratio < 2.0, f"Hermite energy grew too much under external advection: {ratio:.3f}"
@@ -1759,7 +1745,7 @@ class TestM0RMHDOnly:
         """gandalf_step should succeed with M=0 and nu=0."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=0, amplitude=0.1)
-        new_state = gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.0)
+        new_state = gandalf_step(state, dt=0.01, eta=0.0, nu=0.0)
         assert jnp.all(jnp.isfinite(new_state.z_plus))
         assert jnp.all(jnp.isfinite(new_state.z_minus))
 
@@ -1767,7 +1753,7 @@ class TestM0RMHDOnly:
         """Hermite moments should remain identically zero for M=0 runs."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=0, amplitude=0.1)
-        new_state = gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.0)
+        new_state = gandalf_step(state, dt=0.01, eta=0.0, nu=0.0)
         assert jnp.allclose(new_state.g, 0.0), "g should remain zero for M=0"
 
     def test_m0_energy_conservation(self):
@@ -1779,7 +1765,7 @@ class TestM0RMHDOnly:
 
         current = state
         for _ in range(10):
-            current = gandalf_step(current, dt=0.001, eta=0.0, v_A=1.0, nu=0.0)
+            current = gandalf_step(current, dt=0.001, eta=0.0, nu=0.0)
 
         E_final = energy(current)["total"]
         rel_err = abs(float(E_final - E0)) / float(E0)
@@ -1790,13 +1776,13 @@ class TestM0RMHDOnly:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=0, amplitude=0.1)
         with pytest.raises(ValueError, match="M must be >= 2 when collisions are enabled"):
-            gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.1)
+            gandalf_step(state, dt=0.01, eta=0.0, nu=0.1)
 
     def test_m0_with_resistivity(self):
         """M=0 with eta > 0 (resistive fluid RMHD) should work."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=0, amplitude=0.1)
-        new_state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, nu=0.0)
+        new_state = gandalf_step(state, dt=0.01, eta=0.01, nu=0.0)
         assert jnp.all(jnp.isfinite(new_state.z_plus))
         assert jnp.all(jnp.isfinite(new_state.z_minus))
 
@@ -1804,7 +1790,7 @@ class TestM0RMHDOnly:
         """M=0 with hyper-resistivity (r>1) should work."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=0, amplitude=0.1)
-        new_state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, nu=0.0, hyper_r=2)
+        new_state = gandalf_step(state, dt=0.01, eta=0.01, nu=0.0, hyper_r=2)
         assert jnp.all(jnp.isfinite(new_state.z_plus))
         assert jnp.all(jnp.isfinite(new_state.z_minus))
 
@@ -1812,7 +1798,7 @@ class TestM0RMHDOnly:
         """M=1 with nu=0 should run (degenerate but allowed for fluid-only use)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=1, amplitude=0.1)
-        new_state = gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.0)
+        new_state = gandalf_step(state, dt=0.01, eta=0.0, nu=0.0)
         assert jnp.all(jnp.isfinite(new_state.z_plus))
         assert jnp.all(jnp.isfinite(new_state.z_minus))
 
@@ -1821,7 +1807,7 @@ class TestM0RMHDOnly:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_alfven_wave(grid, M=1, amplitude=0.1)
         with pytest.raises(ValueError, match="M must be >= 2 when collisions are enabled"):
-            gandalf_step(state, dt=0.01, eta=0.0, v_A=1.0, nu=0.1)
+            gandalf_step(state, dt=0.01, eta=0.0, nu=0.1)
 
 
 class TestIMEX222:
@@ -1867,7 +1853,7 @@ class TestIMEX222:
     def test_imex222_runs_and_is_finite(self):
         """Basic smoke test: IMEX scheme completes a step and produces finite output."""
         state = self._make_random_state()
-        new = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, scheme="imex_rk222")
+        new = gandalf_step(state, dt=0.01, eta=0.01, scheme="imex_rk222")
         assert jnp.all(jnp.isfinite(new.z_plus))
         assert jnp.all(jnp.isfinite(new.z_minus))
         assert jnp.all(jnp.isfinite(new.g))
@@ -1876,34 +1862,7 @@ class TestIMEX222:
         """Unknown scheme kwarg raises."""
         state = self._make_random_state()
         with pytest.raises(ValueError, match="scheme must be"):
-            gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, scheme="bogus")
-
-    def test_imex222_nontrivial_vA_matches_lawson(self):
-        """z+/z- Elsasser phase and nonlinear coupling at v_A=2.0 must match
-        the Lawson path over a long trajectory (T=1.0 ~ one parallel Alfven
-        crossing time). Locks down the claim that both schemes use the same
-        Elsasser integrating-factor convention end-to-end, not just for the
-        first few short steps where an O(v_A*kz*dt^2) discrepancy would be
-        below tolerance.
-        """
-        # Even M: lawson_rk4 refuses Λ = 1 with odd M (Issue #192). z± do not see g.
-        state0 = self._make_random_state(M=4, nu=0.0, z_amp=0.02, g_amp=0.01)
-        v_A = 2.0
-        dt = 0.005
-        n_steps = 200  # T = 1.0, ~ one parallel Alfven crossing
-        state_l = state0
-        state_i = state0
-        for _ in range(n_steps):
-            state_l = gandalf_step(state_l, dt=dt, eta=0.0, v_A=v_A,
-                                   nu=0.0, scheme="lawson_rk4")
-            state_i = gandalf_step(state_i, dt=dt, eta=0.0, v_A=v_A,
-                                   nu=0.0, scheme="imex_rk222")
-        diff_plus = float(jnp.max(jnp.abs(state_l.z_plus - state_i.z_plus)))
-        diff_minus = float(jnp.max(jnp.abs(state_l.z_minus - state_i.z_minus)))
-        # Tight tolerance over a long trajectory: if either scheme silently
-        # mishandled v_A, the divergence would grow to O(v_A*kz*T*<nl>) ~ 1e-2+.
-        assert diff_plus < 5e-4, f"z_plus divergence at v_A={v_A} over T={n_steps*dt}: {diff_plus}"
-        assert diff_minus < 5e-4, f"z_minus divergence at v_A={v_A} over T={n_steps*dt}: {diff_minus}"
+            gandalf_step(state, dt=0.01, eta=0.01, scheme="bogus")
 
     def test_imex222_fluid_limit_regression(self):
         """M=2, nu=0, eta=0: IMEX z+/z- trajectory matches Lawson path closely.
@@ -1918,9 +1877,9 @@ class TestIMEX222:
         state_l = state0
         state_i = state0
         for _ in range(20):
-            state_l = gandalf_step(state_l, dt=0.005, eta=0.0, v_A=1.0,
+            state_l = gandalf_step(state_l, dt=0.005, eta=0.0,
                                    nu=0.0, scheme="lawson_rk4")
-            state_i = gandalf_step(state_i, dt=0.005, eta=0.0, v_A=1.0,
+            state_i = gandalf_step(state_i, dt=0.005, eta=0.0,
                                    nu=0.0, scheme="imex_rk222")
         diff_plus = float(jnp.max(jnp.abs(state_l.z_plus - state_i.z_plus)))
         diff_minus = float(jnp.max(jnp.abs(state_l.z_minus - state_i.z_minus)))
@@ -1964,7 +1923,7 @@ class TestIMEX222:
         E0 = float(jnp.sum(jnp.abs(state.g) ** 2))
         s = state
         for _ in range(50):
-            s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, scheme="imex_rk222")
+            s = gandalf_step(s, dt=dt, eta=0.0, scheme="imex_rk222")
         assert jnp.all(jnp.isfinite(s.g))
         E = float(jnp.sum(jnp.abs(s.g) ** 2))
         # Damping makes energy monotone non-increasing (D is negative semidefinite on
@@ -1983,9 +1942,9 @@ class TestIMEX222:
         dt = 0.3
         # Lawson must raise
         with pytest.raises(ValueError, match="Hyper-collision rate too high"):
-            gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, nu=200.0, scheme="lawson_rk4")
+            gandalf_step(state, dt=dt, eta=0.01, nu=200.0, scheme="lawson_rk4")
         # IMEX must not raise — solve is unconditionally stable; collision is implicit.
-        new = gandalf_step(state, dt=dt, eta=0.01, v_A=1.0, nu=200.0, scheme="imex_rk222")
+        new = gandalf_step(state, dt=dt, eta=0.01, nu=200.0, scheme="imex_rk222")
         assert jnp.all(jnp.isfinite(new.g))
 
     def test_imex222_damping_bypasses_m0_m1(self):
@@ -2028,7 +1987,7 @@ class TestIMEX222:
 
         s = state
         for _ in range(5):
-            s = gandalf_step(s, dt=0.1, eta=0.0, v_A=1.0, scheme="imex_rk222")
+            s = gandalf_step(s, dt=0.1, eta=0.0, scheme="imex_rk222")
 
         m0_final = complex(s.g[0, 1, 1, 0])
         m1_final = complex(s.g[0, 1, 1, 1])
@@ -2052,7 +2011,7 @@ class TestIMEX222:
         # (normalized resistivity guard).
         s = state
         for _ in range(10):
-            s = gandalf_step(s, dt=0.01, eta=0.5, v_A=1.0, nu=1.0,
+            s = gandalf_step(s, dt=0.01, eta=0.5, nu=1.0,
                              hyper_r=2, hyper_n=2, scheme="imex_rk222")
         assert jnp.all(jnp.isfinite(s.z_plus))
         assert jnp.all(jnp.isfinite(s.z_minus))
@@ -2101,7 +2060,7 @@ class TestIMEX222:
         # is also active at every step.
         s = state
         for _ in range(100):
-            s = gandalf_step(s, dt=0.01, eta=0.005, v_A=1.0, nu=1.5,
+            s = gandalf_step(s, dt=0.01, eta=0.005, nu=1.5,
                              scheme="imex_rk222")
         assert jnp.all(jnp.isfinite(s.z_plus))
         assert jnp.all(jnp.isfinite(s.z_minus))
@@ -2119,9 +2078,9 @@ class TestIMEX222:
         state_l = state0
         state_i = state0
         for _ in range(50):
-            state_l = gandalf_step(state_l, dt=dt, eta=0.0, v_A=1.0,
+            state_l = gandalf_step(state_l, dt=dt, eta=0.0,
                                    nu=2.5, scheme="lawson_rk4")
-            state_i = gandalf_step(state_i, dt=dt, eta=0.0, v_A=1.0,
+            state_i = gandalf_step(state_i, dt=dt, eta=0.0,
                                    nu=2.5, scheme="imex_rk222")
         diff_plus = float(jnp.max(jnp.abs(state_l.z_plus - state_i.z_plus)))
         diff_minus = float(jnp.max(jnp.abs(state_l.z_minus - state_i.z_minus)))
@@ -2135,9 +2094,9 @@ class TestIMEX222:
         state = self._make_random_state(M=4, nu=1.0, z_amp=0.01, g_amp=0.01)
         # Two calls with different dt; both must produce finite output and
         # neither should crash due to a dt-dependent factorization mismatch.
-        s1 = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, scheme="imex_rk222")
-        s2 = gandalf_step(s1,    dt=0.005, eta=0.01, v_A=1.0, scheme="imex_rk222")
-        s3 = gandalf_step(s2,    dt=0.02, eta=0.01, v_A=1.0, scheme="imex_rk222")
+        s1 = gandalf_step(state, dt=0.01, eta=0.01, scheme="imex_rk222")
+        s2 = gandalf_step(s1,    dt=0.005, eta=0.01, scheme="imex_rk222")
+        s3 = gandalf_step(s2,    dt=0.02, eta=0.01, scheme="imex_rk222")
         for s in (s1, s2, s3):
             assert jnp.all(jnp.isfinite(s.g))
             assert jnp.all(jnp.isfinite(s.z_plus))
@@ -2199,7 +2158,7 @@ class TestIMEX222:
             n_steps = int(round(T_final / dt))
             s = state
             for _ in range(n_steps):
-                s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, nu=nu,
+                s = gandalf_step(s, dt=dt, eta=0.0, nu=nu,
                                  hyper_n=1, scheme="imex_rk222")
             g_num = np.asarray(s.g[kz_idx, 0, 0, :])
             errs.append(np.linalg.norm(g_num - g_exact))
@@ -2267,7 +2226,7 @@ class TestIMEX222:
             n_steps = int(round(T_final / dt))
             s = state
             for _ in range(n_steps):
-                s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, nu=0.0,
+                s = gandalf_step(s, dt=dt, eta=0.0, nu=0.0,
                                  scheme="imex_rk222")
             g_num = np.asarray(s.g[kz_idx, 0, 0, :])
             errs.append(np.linalg.norm(g_num - g_exact))
@@ -2334,7 +2293,7 @@ class TestIMEX222:
             def run(dt, scheme):
                 s = state0
                 for _ in range(int(round(T_final / dt))):
-                    s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, nu=0.0,
+                    s = gandalf_step(s, dt=dt, eta=0.0, nu=0.0,
                                      scheme=scheme)
                 return s
 
@@ -2466,7 +2425,7 @@ class TestIMEXARS343:
     def test_ars343_runs_and_is_finite(self):
         """Smoke test with collisions, hyper-resistivity and kz damping."""
         state = TestIMEX222._make_random_state()
-        new = gandalf_step(state, dt=0.01, eta=0.5, v_A=1.0, hyper_r=2, hyper_n=2,
+        new = gandalf_step(state, dt=0.01, eta=0.5, hyper_r=2, hyper_n=2,
                            eta_z=0.5, scheme="imex_ars343")
         assert jnp.all(jnp.isfinite(new.z_plus))
         assert jnp.all(jnp.isfinite(new.z_minus))
@@ -2479,9 +2438,9 @@ class TestIMEXARS343:
         state_l = state0
         state_a = state0
         for _ in range(20):
-            state_l = gandalf_step(state_l, dt=0.005, eta=0.0, v_A=1.0, nu=0.0,
+            state_l = gandalf_step(state_l, dt=0.005, eta=0.0, nu=0.0,
                                    scheme="lawson_rk4")
-            state_a = gandalf_step(state_a, dt=0.005, eta=0.0, v_A=1.0, nu=0.0,
+            state_a = gandalf_step(state_a, dt=0.005, eta=0.0, nu=0.0,
                                    scheme="imex_ars343")
         assert float(jnp.max(jnp.abs(state_l.z_plus - state_a.z_plus))) < 1e-4
         assert float(jnp.max(jnp.abs(state_l.z_minus - state_a.z_minus))) < 1e-4
@@ -2500,7 +2459,7 @@ class TestIMEXARS343:
             g=jnp.zeros(shape + (5,), dtype=jnp.complex64), M=4, beta_i=1.0,
             v_th=1.0, nu=0.0, Lambda=1.5, time=0.0, grid=grid,
         )
-        kw = dict(dt=0.02, eta=2.0, v_A=1.0, nu=0.0, hyper_r=2, eta_z=1.0, hyper_rz=2)
+        kw = dict(dt=0.02, eta=2.0, nu=0.0, hyper_r=2, eta_z=1.0, hyper_rz=2)
         out_222 = gandalf_step(state, scheme="imex_rk222", **kw)
         out_343 = gandalf_step(state, scheme="imex_ars343", **kw)
         np.testing.assert_allclose(np.asarray(out_343.z_plus), np.asarray(out_222.z_plus),
@@ -2519,13 +2478,13 @@ class TestIMEXARS343:
         from krmhd.diagnostics import hermite_free_energy
 
         state0 = self._static_advection_state(M=8)
-        dt_cfl = compute_cfl_timestep(state0, v_A=1.0, cfl_safety=0.3)
+        dt_cfl = compute_cfl_timestep(state0, cfl_safety=0.3)
         W0 = hermite_free_energy(state0)
 
         def W_ratio(scheme, dt, n_steps):
             s = state0
             for _ in range(n_steps):
-                s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme)
+                s = gandalf_step(s, dt=dt, eta=0.0, nu=0.0, scheme=scheme)
             # z⁺ must stay frozen, or the test is not pure advection
             assert float(jnp.max(jnp.abs(s.z_plus - state0.z_plus))) == 0.0
             return hermite_free_energy(s) / W0
@@ -2548,7 +2507,7 @@ class TestIMEXARS343:
         W0 = float(jnp.sum(jnp.abs(state.g) ** 2))
         s = state
         for _ in range(20):
-            s = gandalf_step(s, dt=0.5, eta=0.0, v_A=1.0, nu=0.0, scheme="imex_ars343")
+            s = gandalf_step(s, dt=0.5, eta=0.0, nu=0.0, scheme="imex_ars343")
         assert jnp.all(jnp.isfinite(s.g))
         assert float(jnp.sum(jnp.abs(s.g) ** 2)) <= 1.01 * W0
 
@@ -2584,7 +2543,7 @@ class TestIMEXARS343:
             for dt in dts:
                 s = state
                 for _ in range(int(round(1.0 / dt))):
-                    s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, nu=nu, hyper_n=1,
+                    s = gandalf_step(s, dt=dt, eta=0.0, nu=nu, hyper_n=1,
                                      scheme="imex_ars343")
                 errs.append(np.linalg.norm(np.asarray(s.g[1, 0, 0, :]) - g_exact))
 
@@ -2624,7 +2583,7 @@ class TestIMEXARS343:
             def run(dt, scheme):
                 s = state0
                 for _ in range(int(round(T_final / dt))):
-                    s = gandalf_step(s, dt=dt, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme)
+                    s = gandalf_step(s, dt=dt, eta=0.0, nu=0.0, scheme=scheme)
                 return s
 
             ref = run(T_final / 320, "imex_ars343")
@@ -2752,7 +2711,7 @@ def test_in_place_step_keeps_dtypes(scheme, mixed, M, hermite_in_place):
     nu = 0.7 if M >= 2 else 0.0
 
     def step(state):
-        return gandalf_step(state, dt=2e-3, eta=0.4, v_A=1.0, nu=nu, hyper_r=2,
+        return gandalf_step(state, dt=2e-3, eta=0.4, nu=nu, hyper_r=2,
                             hyper_n=3, scheme=scheme, eta_z=0.3, hyper_rz=2)
 
     with enable_x64():
@@ -2805,7 +2764,7 @@ def test_all_at_once_step_splits_large_inverse_ffts(scheme, hermite_in_place, mo
     all_slices_for_multirate = M + 1 if scheme == "lawson_rk4_multirate" else None
 
     def step():
-        return gandalf_step(state, dt=2e-3, eta=0.4, v_A=1.0, nu=0.7, hyper_r=2,
+        return gandalf_step(state, dt=2e-3, eta=0.4, nu=0.7, hyper_r=2,
                             hyper_n=3, scheme=scheme, hermite_chunk=all_slices_for_multirate)
 
     ref = step()

@@ -20,7 +20,7 @@ Two step rules, each applied to both schemes:
            whose substeps use the same Courant number 0.3 slice by slice.
   exact    P1's rule: a fixed dt of 0.8 times the exact limit at safety 1
            (compute_cfl_timestep(mode="exact")), recomputed every --recal τ_A.
-           The multirate step takes 0.8 times the Elsasser and v_A limit, and
+           The multirate step takes 0.8 times the Elsasser and Alfvén limit, and
            substep Courant numbers from exact_substep_cfl(state, 0.8): every
            slice at 0.8 of its own RK4 limit.
 
@@ -90,7 +90,7 @@ def grid_of(N: int) -> SpectralGrid3D:
 
 def params(scheme: str, ideal: bool = False, substep_cfl=CFL) -> StepParams:
     return StepParams(
-        eta=0.0 if ideal else ETA, v_A=1.0, nu=0.0 if ideal else NU, hyper_r=HYPER_R,
+        eta=0.0 if ideal else ETA, nu=0.0 if ideal else NU, hyper_r=HYPER_R,
         hyper_n=HYPER_N, scheme=scheme, substep_cfl=substep_cfl,
     )
 
@@ -184,8 +184,8 @@ def policy(state: KRMHDState, scheme: str, rule: str, ideal: bool = False, cfl: 
     if rule == "courant":
         return params(scheme, ideal, substep_cfl), CflDt(cfl, every=EVERY)
     if scheme == SR:
-        return params(SR, ideal), FixedDt(P1_SAFETY * compute_cfl_timestep(state, 1.0, 1.0, mode="exact"))
-    H = P1_SAFETY * compute_cfl_timestep(state, 1.0, 1.0, mode="multirate")
+        return params(SR, ideal), FixedDt(P1_SAFETY * compute_cfl_timestep(state, 1.0, mode="exact"))
+    H = P1_SAFETY * compute_cfl_timestep(state, 1.0, mode="multirate")
     C = tuple(float(x) for x in exact_substep_cfl(state, P1_SAFETY))
     return params(MR, ideal, C), FixedDt(H)
 
@@ -287,7 +287,7 @@ def cmd_frozen(a) -> None:
             grid.Nz, grid.Ny, grid.Nx))
         s = state0
         for _ in range(12):
-            s = gandalf_step(s, H, eta=0.0, v_A=1.0, nu=0.0, scheme=MR, substep_cfl=sc)
+            s = gandalf_step(s, H, eta=0.0, nu=0.0, scheme=MR, substep_cfl=sc)
         y = H / counts * rho / RK4_IMAGINARY_AXIS_LIMIT
         rows[str(factor)] = dict(lam=c.tolist(), counts=counts.tolist(), y=y.tolist(),
                                  growth=(norms(s) / n0).tolist())
@@ -316,9 +316,9 @@ def cmd_radii(a) -> None:
         rad = slice_advection_radius(state.z_plus, state.z_minus, jnp.asarray(c), grid.kx, grid.ky,
                                      grid.dealias_mask, grid.Nz, grid.Ny, grid.Nx)
         rho = np.asarray(rad.rho)
-        H = compute_cfl_timestep(state, 1.0, CFL, mode="multirate")
-        dt_sr = compute_cfl_timestep(state, 1.0, CFL)
-        dt_exact = compute_cfl_timestep(state, 1.0, CFL, mode="exact")
+        H = compute_cfl_timestep(state, CFL, mode="multirate")
+        dt_sr = compute_cfl_timestep(state, CFL)
+        dt_exact = compute_cfl_timestep(state, CFL, mode="exact")
         n = substeps(state, H)
         grad_phi = float(np.hypot(dphi_dx, dphi_dy).max())
         grad_psi = float(np.hypot(dpsi_dx, dpsi_dy).max())
@@ -417,8 +417,8 @@ def rel_errors(s: KRMHDState, ref: KRMHDState) -> Dict[str, float]:
 def cmd_accuracy(a) -> None:
     out = Path(a.out)
     state = load(out / a.state)
-    H = compute_cfl_timestep(state, 1.0, CFL, mode="multirate")
-    dt_sr = compute_cfl_timestep(state, 1.0, CFL)
+    H = compute_cfl_timestep(state, CFL, mode="multirate")
+    dt_sr = compute_cfl_timestep(state, CFL)
     n_macro = a.steps
     T = n_macro * H
     result = dict(state=a.state, H=H, dt_sr=dt_sr, T=T, counts=substeps(state, H).tolist())
@@ -501,7 +501,7 @@ def cmd_cost(a) -> None:
         if isinstance(dt, FixedDt):
             return dt.dt
         mode = "multirate" if scheme == MR else "courant"
-        return compute_cfl_timestep(state0, 1.0, dt.cfl_safety, mode=mode)
+        return compute_cfl_timestep(state0, dt.cfl_safety, mode=mode)
 
     dt_sr, H = first_dt(SR), first_dt(MR)
     n_sr = max(10, round(a.window / dt_sr))

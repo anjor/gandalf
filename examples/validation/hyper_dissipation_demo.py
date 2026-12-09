@@ -80,7 +80,7 @@ def run_simulation(state, dt, eta, n_steps, hyper_r=1, label=""):
 
     # Time evolution
     for i in range(n_steps):
-        state = gandalf_step(state, dt=dt, eta=eta, v_A=1.0, hyper_r=hyper_r)
+        state = gandalf_step(state, dt=dt, eta=eta, hyper_r=hyper_r)
         E = compute_energy(state)['total']
         energy_history.append(E)
 
@@ -111,7 +111,6 @@ def main():
     Lx = Ly = Lz = 1.0  # Unit box (standard convention, see Issue #78)
 
     # Physics parameters
-    v_A = 1.0          # Alfvén velocity
     beta_i = 1.0       # Ion plasma beta
     nu = 0.01          # Collision frequency
 
@@ -219,7 +218,7 @@ def main():
     ax.semilogy(times, energy_hyper, 'r-', linewidth=2,
                 label=f'Hyper (r=2, η={eta_hyper})')
 
-    ax.set_xlabel('Time [v_A⁻¹]', fontsize=12)
+    ax.set_xlabel('Time [τ_A]', fontsize=12)
     ax.set_ylabel('Total Energy', fontsize=12)
     ax.set_title('Energy Decay Comparison', fontsize=14, fontweight='bold')
     ax.legend(fontsize=10)

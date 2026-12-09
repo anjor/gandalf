@@ -273,7 +273,7 @@ class TestSharpStabilityLimit:
             state = state0
             for _ in range(60):
                 state = gandalf_step(
-                    state, factor * RK4_IMAGINARY_AXIS_LIMIT / rho, eta=0.0, v_A=1.0,
+                    state, factor * RK4_IMAGINARY_AXIS_LIMIT / rho, eta=0.0,
                     nu=0.0, scheme=scheme,
                 )
             assert float(jnp.max(jnp.abs(state.z_plus - state0.z_plus))) == 0.0
@@ -305,7 +305,7 @@ class TestSharpStabilityLimit:
             if step == n_steps // 2:
                 w_half = hermite_free_energy(state)
             state = gandalf_step(
-                state, dt, eta=eta_nu, v_A=1.0, nu=eta_nu, hyper_r=2, hyper_n=2,
+                state, dt, eta=eta_nu, nu=eta_nu, hyper_r=2, hyper_n=2,
                 scheme="imex_ars343",
             )
         late_growth = hermite_free_energy(state) / w_half
@@ -332,8 +332,8 @@ class TestCFLExactMode:
     def test_exact_dt_is_safety_times_rk4_limit(self):
         state = self._state()
         safety = 0.5
-        dt_exact = compute_cfl_timestep(state, v_A=1.0, cfl_safety=safety, mode="exact")
-        dt_courant = compute_cfl_timestep(state, v_A=1.0, cfl_safety=safety)
+        dt_exact = compute_cfl_timestep(state, cfl_safety=safety, mode="exact")
+        dt_courant = compute_cfl_timestep(state, cfl_safety=safety)
         speeds = _slice_speeds(state.M, state.Lambda, "zero", state.beta_i)
         rho = float(jnp.max(_radius(state.grid, state.z_plus, state.z_minus, speeds).rho))
         assert dt_exact == pytest.approx(safety * RK4_IMAGINARY_AXIS_LIMIT / rho, rel=1e-6)
@@ -343,28 +343,28 @@ class TestCFLExactMode:
     def test_elsasser_and_alfven_terms_still_bind(self):
         """Small β_i: the slices move slower than z±, so both modes agree."""
         state = self._state(beta_i=1e-4)
-        dt_exact = compute_cfl_timestep(state, v_A=1.0, mode="exact")
-        assert dt_exact == pytest.approx(compute_cfl_timestep(state, v_A=1.0), rel=1e-6)
+        dt_exact = compute_cfl_timestep(state, mode="exact")
+        assert dt_exact == pytest.approx(compute_cfl_timestep(state), rel=1e-6)
 
     def test_M0_and_zero_fields_match_courant(self):
         for state in (self._state(M=0), self._state(amplitude=0.0)):
-            assert compute_cfl_timestep(state, v_A=1.0, mode="exact") == pytest.approx(
-                compute_cfl_timestep(state, v_A=1.0), rel=1e-6
+            assert compute_cfl_timestep(state, mode="exact") == pytest.approx(
+                compute_cfl_timestep(state), rel=1e-6
             )
 
     def test_closure_changes_the_radius(self):
         state = self._state(M=8, beta_i=10.0)
-        dt_zero = compute_cfl_timestep(state, v_A=1.0, closure="zero", mode="exact")
-        dt_sym = compute_cfl_timestep(state, v_A=1.0, closure="symmetric", mode="exact")
+        dt_zero = compute_cfl_timestep(state, closure="zero", mode="exact")
+        dt_sym = compute_cfl_timestep(state, closure="symmetric", mode="exact")
         # The symmetric closure has larger |λ| extremes, hence faster slices
         assert dt_sym < dt_zero
 
     def test_rejects_complex_eigenvalues_and_unknown_mode(self):
         message = "complex ones at Lambda = 0.5, as it can only for 0 < Lambda < 1"
         with pytest.raises(ValueError, match=message):
-            compute_cfl_timestep(self._state(Lambda=0.5), v_A=1.0, mode="exact")
+            compute_cfl_timestep(self._state(Lambda=0.5), mode="exact")
         with pytest.raises(ValueError, match="mode"):
-            compute_cfl_timestep(self._state(), v_A=1.0, mode="lanczos")
+            compute_cfl_timestep(self._state(), mode="lanczos")
 
     def test_falls_back_to_courant_without_convergence(self, monkeypatch):
         import krmhd.timestepping as ts
@@ -378,5 +378,5 @@ class TestCFLExactMode:
 
         monkeypatch.setattr(ts, "slice_advection_radius", unconverged)
         with pytest.warns(RuntimeWarning, match="did not converge"):
-            dt = compute_cfl_timestep(state, v_A=1.0, mode="exact")
-        assert dt == pytest.approx(compute_cfl_timestep(state, v_A=1.0), rel=1e-6)
+            dt = compute_cfl_timestep(state, mode="exact")
+        assert dt == pytest.approx(compute_cfl_timestep(state), rel=1e-6)

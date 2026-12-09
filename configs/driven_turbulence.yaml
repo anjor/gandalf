@@ -13,7 +13,6 @@ grid:
   Lz: 6.283185307179586
 
 physics:
-  v_A: 1.0
   eta: 0.02
   nu: 0.02
   beta_i: 1.0

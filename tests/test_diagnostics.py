@@ -1604,7 +1604,7 @@ class TestHermiteFreeEnergy:
 
         # With z± = 0 only streaming remains:
         # dgₘ/dt = -i√βᵢ·kz·Σₙ T[m,n]·gₙ (η irrelevant for g; ν not in RHS)
-        deriv = krmhd_rhs(state, eta=0.0, v_A=1.0)
+        deriv = krmhd_rhs(state, eta=0.0)
 
         # Per-moment dEₘ/dt = Σₖ 2·Re[gₘ*·(dg/dt)ₘ] with rfft weighting
         dE_m = self._rfft_weighted_moment_sum(
@@ -1784,7 +1784,7 @@ class TestHermiteFreeEnergyClosure:
             assert state.g.dtype == jnp.complex128
 
             g = state.g
-            g_dot = krmhd_rhs(state, eta=0.0, v_A=1.0, closure=closure).g
+            g_dot = krmhd_rhs(state, eta=0.0, closure=closure).g
             omega = float(jnp.linalg.norm(g_dot) / jnp.linalg.norm(g))
             assert omega > 0.0
             eps = 0.5 / omega
@@ -1969,7 +1969,7 @@ class TestTurbulenceDiagnostics:
         state = state.model_copy(update={"time": 5.0})  # Set non-zero time
 
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # Check type
         assert isinstance(diag, TurbulenceDiagnostics), f"Expected TurbulenceDiagnostics, got {type(diag)}"
@@ -2009,7 +2009,7 @@ class TestTurbulenceDiagnostics:
         )
 
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # Zero state should give zero diagnostics
         assert diag.max_velocity == 0.0, "Zero state should have zero velocity"
@@ -2035,7 +2035,7 @@ class TestTurbulenceDiagnostics:
         )
 
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # CFL = max_velocity * dt / dx
         # dx = Lx / Nx = 2π / 32 ≈ 0.196
@@ -2056,7 +2056,7 @@ class TestTurbulenceDiagnostics:
 
         # Compute energy via diagnostics
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # Compute energy via physics module (returns dict)
         energy_dict = energy(state)
@@ -2075,7 +2075,7 @@ class TestTurbulenceDiagnostics:
         state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=42)
 
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # FIXED (PR #84): energy_highk is a FRACTION (0-1), not absolute energy
         assert 0 <= diag.energy_highk <= 1.0, \
@@ -2101,7 +2101,7 @@ class TestTurbulenceDiagnostics:
         )
 
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # All diagnostics should be well-defined
         assert diag.max_velocity > 0, "Single mode should have non-zero velocity"
@@ -2116,7 +2116,7 @@ class TestTurbulenceDiagnostics:
         state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=42)
 
         dt = 0.01
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0, k_threshold=0.9)
+        diag = compute_turbulence_diagnostics(state, dt=dt, k_threshold=0.9)
 
         # CRITICAL: energy_highk must be a FRACTION (0-1), not absolute energy
         assert 0.0 <= diag.energy_highk <= 1.0, \
@@ -2136,7 +2136,7 @@ class TestTurbulenceDiagnostics:
         dt = 0.005
         k_threshold = 0.8  # 80% of k_max
 
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0, k_threshold=k_threshold)
+        diag = compute_turbulence_diagnostics(state, dt=dt, k_threshold=k_threshold)
 
         # Compute low-k fraction separately
         # energy_highk is fraction at k > k_threshold * k_max
@@ -2162,8 +2162,7 @@ class TestTurbulenceDiagnostics:
         state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=456)
 
         dt = 0.005
-        v_A = 1.0
-        diag = compute_turbulence_diagnostics(state, dt=dt, v_A=v_A)
+        diag = compute_turbulence_diagnostics(state, dt=dt)
 
         # Critical balance ratio should be computed
         # For turbulent state, expect τ_nl/τ_A ~ O(1) or O(0.1-10)
@@ -2194,7 +2193,7 @@ class TestTurbulenceDiagnostics:
         # The function should either return valid value or 0.0 with warning
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            diag = compute_turbulence_diagnostics(state, dt=dt, v_A=1.0)
+            diag = compute_turbulence_diagnostics(state, dt=dt)
 
             # If warning was raised, critical balance should be set to 0.0
             if len(w) > 0 and "Critical balance ratio unreliable" in str(w[0].message):
@@ -2238,7 +2237,7 @@ class TestCollisionalFreeEnergyLoss:
             )
 
             W0 = hermite_free_energy(state, closure="symmetric")
-            new = gandalf_step(state, dt, eta=0.0, v_A=1.0, nu=nu, hyper_n=hyper_n,
+            new = gandalf_step(state, dt, eta=0.0, nu=nu, hyper_n=hyper_n,
                                scheme=scheme, closure="symmetric")
             dW_dt = (hermite_free_energy(new, closure="symmetric") - W0) / dt
 

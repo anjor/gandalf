@@ -240,7 +240,6 @@ def run_simulation(
         # Validate fixed timestep against CFL
         dt_cfl = compute_cfl_timestep(
             state,
-            v_A=physics.v_A,
             cfl_safety=config.time_integration.cfl_safety,
             closure=physics.closure,
         )
@@ -269,7 +268,6 @@ def run_simulation(
     else:
         dt = compute_cfl_timestep(
             state,
-            v_A=physics.v_A,
             cfl_safety=config.time_integration.cfl_safety,
             closure=physics.closure,
         )
@@ -294,7 +292,6 @@ def run_simulation(
     # config.physics.nu overrides state.nu, as in gandalf_step
     step_params = StepParams(
         eta=physics.eta,
-        v_A=physics.v_A,
         nu=physics.nu,
         hyper_r=physics.hyper_r,
         hyper_n=physics.hyper_n,

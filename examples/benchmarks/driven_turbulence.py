@@ -67,7 +67,6 @@ def main():
     Lx = Ly = Lz = 1.0  # Unit box (standard convention, see Issue #78)
 
     # Physics parameters
-    v_A = 1.0          # Alfvén velocity
     eta = 0.02         # Resistivity
     beta_i = 1.0       # Ion plasma beta
     nu = 0.02          # Collision frequency
@@ -90,7 +89,7 @@ def main():
 
     print(f"\nGrid: {Nx} × {Ny} × {Nz}")
     print(f"Domain: [{Lx:.1f}, {Ly:.1f}, {Lz:.1f}]")
-    print(f"Physics: v_A={v_A}, η={eta}, β_i={beta_i}, ν={nu}")
+    print(f"Physics: η={eta}, β_i={beta_i}, ν={nu}")
     print(f"Forcing: amplitude={force_amplitude}, modes n ∈ [{n_force_min}, {n_force_max}]")
     print(f"Evolution: {n_steps} steps with CFL={cfl_safety}")
 
@@ -140,7 +139,7 @@ def main():
     history.append(state)
 
     # Compute CFL-limited timestep
-    dt = compute_cfl_timestep(state, v_A=v_A, cfl_safety=cfl_safety)
+    dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
     print(f"  Using dt = {dt:.4f} (CFL-limited)")
 
     # Track energy injection
@@ -164,7 +163,7 @@ def main():
         total_injection += eps_inj * dt
 
         # Evolve dynamics (cascade + dissipation)
-        state = gandalf_step(state, dt=dt, eta=eta, v_A=v_A, scheme="imex_rk222")
+        state = gandalf_step(state, dt=dt, eta=eta, scheme="imex_rk222")
 
         # Save diagnostics
         if (i + 1) % save_interval == 0:
