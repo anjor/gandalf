@@ -866,6 +866,32 @@ class TestSpecificModeForcing:
         max_diff = jnp.max(jnp.abs(A_after - A_before))
         assert max_diff < 1e-9  # Should be numerically zero
 
+    @pytest.mark.parametrize("mode", [(0, 0, 1), (0, 16, -1)])
+    def test_mode_with_zero_kperp_is_rejected(self, mode):
+        """|F| ∝ 1/k⊥ has no value at k⊥ = 0, where a clip used to force at ~1e10."""
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        state = initialize_random_spectrum(grid, M=2, amplitude=0.01)
+        with pytest.raises(ValueError, match="k⊥ = 0"):
+            force_alfven_modes_specific(state, [(1, 0, 1), mode], 1.0, 0.005, jax.random.PRNGKey(0))
+
+    def test_draw_keeps_the_precision_of_a_float64_run(self):
+        """Under x64 the increments to z± and g are not rounded to complex64."""
+        from jax.experimental import enable_x64
+        from krmhd.forcing import force_hermite_moments_specific
+
+        with enable_x64():
+            grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+            state = initialize_random_spectrum(grid, M=2, amplitude=0.01)
+            state = state.model_copy(update={"z_plus": state.z_plus.astype(jnp.complex128),
+                                             "z_minus": state.z_minus.astype(jnp.complex128)})
+            modes = [(1, 0, 1), (0, 1, 1), (1, 1, -1)]
+            forced, _ = force_alfven_modes_specific(state, modes, 1.0, 0.005, jax.random.PRNGKey(0))
+            forced_g, _ = force_hermite_moments_specific(state, modes, 1.0, 0.005, jax.random.PRNGKey(0))
+            for increment in (forced.z_plus - state.z_plus, forced_g.g - state.g):
+                assert increment.dtype == jnp.complex128
+                rounded = increment.astype(jnp.complex64).astype(jnp.complex128)
+                assert not jnp.array_equal(increment, rounded)
+
     def test_input_validation_empty_modes(self):
         """Should raise ValueError if mode_triplets is empty."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
