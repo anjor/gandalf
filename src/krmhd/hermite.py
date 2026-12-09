@@ -180,33 +180,21 @@ def check_hermite_convergence(
     }
 
 
-# =============================================================================
-# Hermite Streaming Matrix (for integrating factor timestepping)
-# =============================================================================
-
-
 HERMITE_CLOSURES: tuple[str, ...] = ("zero", "symmetric")
 
-# Advancing g in place (Issue #186) makes the lawson_rk4 slice step,
-# physics.g_rhs and imex_solve work on one slice, moment or k_z plane at a time,
-# so their temporaries do not grow with M. On a GPU it costs time: at 128³,
-# M = 128 on an A100, imex_rk222 takes 0.93 s per step in place against 0.25 s
-# all at once, and lawson_rk4 0.37 s against 0.32 s. So g goes in place only
-# when the all-at-once step does not fit:
-#
-# - None (default): on a device that reports its memory (GPU, TPU), in place
-#   when ALL_AT_ONCE_G_BUFFERS g-sized buffers exceed its limit. On the CPU, in
-#   place above CPU_IN_PLACE_ENTRIES entries, where it is as fast or faster.
-# - An int: in place above that many entries, on any device. Tests and
-#   benchmarks force a path with 0 or 2**62.
-# jit reads it when it traces a step, so set it before the first step or call
-# jax.clear_caches().
+# In place (Issue #186), the lawson_rk4 slice step, physics.g_rhs and imex_solve
+# work on a slice, eight moments or a k_z plane at a time, so their temporaries
+# do not grow with M. It is slower on a GPU, so:
+# - None: on a device that reports its memory, in place when
+#   ALL_AT_ONCE_G_BUFFERS g-sized buffers exceed its limit; otherwise above
+#   CPU_IN_PLACE_ENTRIES entries.
+# - An int: in place above that many entries on any device.
+# jit reads it at trace time: set it before the first step or call jax.clear_caches().
 HERMITE_IN_PLACE_ENTRIES: Optional[int] = None
 
-# The all-at-once imex_rk222 and lawson_rk4 steps both peak at 11.1 g-sized
-# buffers on an A100 (22.7 GiB for a 2.05 GiB g at 128³, M = 128, complex128,
-# through gandalf_step). 14 leaves a fifth of the memory for cuFFT workspace
-# and fragmentation.
+# The all-at-once imex_rk222 and lawson_rk4 steps peak at 11.1 g-sized buffers
+# (A100, 128³, M = 128, complex128, via gandalf_step); 14 leaves a fifth of the
+# memory for cuFFT workspace and fragmentation.
 ALL_AT_ONCE_G_BUFFERS = 14
 CPU_IN_PLACE_ENTRIES = 2**26  # 1 GiB in complex128
 
@@ -241,37 +229,26 @@ def validate_closure(closure: str, M: int) -> None:
 
 @lru_cache(maxsize=None)
 def compute_streaming_matrix(M: int, Lambda: float = 1.0, closure: str = "zero"):
-    """
-    Build the (M+1)x(M+1) parallel streaming coupling matrix T.
+    """(M+1)×(M+1) streaming matrix T of dg/dt = ... - i·√β_i·k_z·T·g, a float64 numpy array.
 
-    The linear streaming term in the Hermite hierarchy is:
-        dg/dt = ... - sqrt(beta_i) * ikz * T @ g + ...
+    From the Hermite recurrence (Thesis Eq. 2.7-2.9), T has a zero diagonal and
 
-    Matrix elements follow from the Hermite recurrence (Thesis Eq. 2.7-2.9):
-        T[0, 1] = sqrt(1/2)                    (g0 couples to g1)
-        T[1, 0] = (1 - 1/Lambda) / sqrt(2)     (g1 kinetic correction)
-        T[1, 2] = sqrt(2/2) = 1                (g1 couples to g2)
-        T[m, m+1] = sqrt((m+1)/2)  for m >= 2  (standard recurrence)
-        T[m, m-1] = sqrt(m/2)      for m >= 2  (standard recurrence)
+        T[m, m+1] = √((m+1)/2)        for m ≥ 0
+        T[m, m-1] = √(m/2)            for m ≥ 2
+        T[1, 0]   = (1 - 1/Λ)/√2      (kinetic correction)
 
-    Note: T is NOT symmetric when Lambda != infinity due to the kinetic
-    correction in the g1 equation.
+    so T is symmetric only for Λ = ∞ and the zero closure. The closure for the
+    unretained g_(M+1) sets the last row:
 
-    The closure for the unretained g_(M+1) sets the last row:
-        "zero":      g_(M+1) = 0        -> T[M, M-1] = sqrt(M/2)
-        "symmetric": g_(M+1) = g_(M-1)  -> T[M, M-1] = sqrt(M/2) + sqrt((M+1)/2)
-    The symmetric closure breaks the symmetry of T in the last row, so the
-    unweighted sum of |g_m|^2 is no longer conserved by streaming alone; the
-    conserved free energy then weights g_M by p_M = sqrt(M)/(sqrt(M)+sqrt(M+1))
-    (see free_energy_weights and diagnostics.hermite_free_energy).
+        "zero":      g_(M+1) = 0        → T[M, M-1] = √(M/2)
+        "symmetric": g_(M+1) = g_(M-1)  → T[M, M-1] = √(M/2) + √((M+1)/2)
 
-    Args:
-        M: Maximum Hermite moment index (array has M+1 moments: g0..gM)
-        Lambda: Kinetic closure parameter (default 1.0)
-        closure: Truncation closure, "zero" (default) or "symmetric"
+    The symmetric closure breaks the symmetry of the last row, so the conserved
+    free energy weights g_M by p_M ≈ 1/2 (free_energy_weights,
+    diagnostics.hermite_free_energy).
 
-    Returns:
-        numpy.ndarray: (M+1, M+1) coupling matrix
+    Raises:
+        ValueError: from validate_closure.
     """
     import numpy as np
 
@@ -281,16 +258,12 @@ def compute_streaming_matrix(M: int, Lambda: float = 1.0, closure: str = "zero")
     T = np.zeros((size, size), dtype=np.float64)
 
     if M >= 1:
-        # g0 equation: couples to g1 with coefficient sqrt(1/2)
         T[0, 1] = np.sqrt(1.0 / 2.0)
-        # g1 equation: couples to g0 with kinetic correction
         T[1, 0] = (1.0 - 1.0 / Lambda) / np.sqrt(2.0)
 
     if M >= 2:
-        # g1 equation: couples to g2
-        T[1, 2] = np.sqrt(2.0 / 2.0)  # = 1.0
+        T[1, 2] = np.sqrt(2.0 / 2.0)
 
-    # Standard Hermite recurrence for m >= 2
     for m in range(2, M + 1):
         if m + 1 <= M:
             T[m, m + 1] = np.sqrt((m + 1) / 2.0)
@@ -303,38 +276,24 @@ def compute_streaming_matrix(M: int, Lambda: float = 1.0, closure: str = "zero")
 
 
 def free_energy_weights(M: int, Lambda: float, closure: str = "zero") -> np.ndarray:
-    """
-    Per-moment weights p_m of the Hermite free energy W = sum_m p_m sum_k |g_m,k|^2.
+    """Weights p_m of the Hermite free energy W = Σ_m p_m Σ_k |g_m,k|², a float64 (M+1,) array.
 
-    W is the quadratic form g^T P g, P = diag(p_0, ..., p_M), conserved by the
-    collisionless streaming dynamics dg/dt = -i sqrt(beta_i) k_par T g. It is
-    conserved iff P T is symmetric (detailed balance p_m T[m,n] = p_n T[n,m]),
-    with T from compute_streaming_matrix(M, Lambda, closure). Normalising
-    p_1 = 1 gives
+    W = gᵀ·diag(p)·g is conserved by collisionless streaming dg/dt = -i√β_i k_z T g
+    iff diag(p)·T is symmetric (detailed balance p_m T[m,n] = p_n T[n,m]), T from
+    compute_streaming_matrix. Λ is the thesis's -1/α. With p_1 = 1:
 
-        p_0 = 1 - 1/Lambda                          (T[1,0] kinetic correction)
-        p_m = 1                  for 1 <= m < M
+        p_0 = 1 - 1/Λ                               (T[1,0] kinetic correction)
+        p_m = 1                  for 1 ≤ m < M
         p_M = 1                                     closure = "zero"
-        p_M = sqrt(M) / (sqrt(M) + sqrt(M+1))       closure = "symmetric"
+        p_M = √M / (√M + √(M+1))                    closure = "symmetric"
 
-    The symmetric value follows from p_(M-1) T[M-1,M] = p_M T[M,M-1] with
-    T[M-1,M] = sqrt(M/2) and T[M,M-1] = sqrt(M/2) + sqrt((M+1)/2); it is
-    close to 1/2 (0.4495 at M = 2, 0.4881 at M = 10). The same weights make
-    the {Psi, .} field-line part of grad_par conserve W, because the closure
-    enters that term through the same combination of g_(M+1) and g_(M-1).
-
-    Args:
-        M: Maximum Hermite moment index (weights for g_0..g_M)
-        Lambda: Kinetic closure parameter Lambda (alpha = -1/Lambda)
-        closure: Truncation closure, "zero" (default) or "symmetric"
-
-    Returns:
-        numpy.ndarray: (M+1,) float64 weights p_m. For M = 0 this is [p_0].
+    The symmetric p_M follows from p_(M-1) T[M-1,M] = p_M T[M,M-1]; it is near 1/2
+    (0.4495 at M = 2, 0.4881 at M = 10). The same weights make the {Ψ, ·}
+    field-line part of ∇∥ conserve W, because the closure enters that term through
+    the same combination of g_(M+1) and g_(M-1).
 
     Raises:
-        ValueError: If closure is unknown, or "symmetric" with M < 2 (the
-            code defines the symmetric closure only for M >= 2; see
-            validate_closure).
+        ValueError: from validate_closure (unknown closure, or "symmetric" with M < 2).
     """
     validate_closure(closure, M)
 
@@ -345,45 +304,26 @@ def free_energy_weights(M: int, Lambda: float, closure: str = "zero") -> np.ndar
     return weights
 
 
-# Largest cond(P) of T's eigenvector matrix that compute_streaming_eigensystem
-# accepts (Issue #192). A Lawson step built on P loses about cond(P)·eps: measured
-# 6.5e-8·cond(P) in float32 and 1.3e-16·cond(P) in float64 against scipy expm, so
-# 1e3 caps the float32 loss near 1e-4. For M <= 256, cond(P) <= 15 at Lambda >= 1.01,
-# Lambda < 0, and Lambda = 1 with even M; it is 4e14 or more at Lambda = 1 with odd M.
+# Largest cond(P) compute_streaming_eigensystem accepts (Issue #192). A Lawson step
+# on P loses about cond(P)·eps (measured against scipy expm: 6.5e-8·cond(P) in
+# float32, 1.3e-16·cond(P) in float64), so 1e3 caps the float32 loss near 1e-4.
+# For M ≤ 256, cond(P) ≤ 15 at Λ ≥ 1.01, Λ < 0 and Λ = 1 with even M; it is
+# 4e14 or more at Λ = 1 with odd M.
 _MAX_EIGENVECTOR_COND = 1e3
 
 
 def compute_streaming_eigensystem(
     M: int, Lambda: float = 1.0, closure: str = "zero"
 ) -> tuple[Array, Array, Array, Array]:
-    """
-    Precompute eigendecomposition of the streaming matrix T = P @ diag(evals) @ P_inv.
+    """(T, λ, P, P⁻¹) with T = P·diag(λ)·P⁻¹, for the Lawson schemes.
 
-    Used by the integrating factor timestepper to apply exact phase rotation
-    for the linear streaming operator exp(-i * sqrt(beta_i) * kz * T * dt).
-
-    Uses eigh (symmetric solver) when T is symmetric (guaranteed real eigenvalues,
-    better conditioned), falling back to eig (general solver) for asymmetric T.
-
-    The arrays are in the default precision of the call: float32, or float64
-    under jax_enable_x64. The cache is keyed on that precision, so a process
-    that switches it gets arrays of the new precision (Issue #194).
-
-    Args:
-        M: Maximum Hermite moment index
-        Lambda: Kinetic closure parameter
-        closure: Truncation closure, "zero" (default) or "symmetric"
-
-    Returns:
-        T_jax: (M+1, M+1) JAX array of the streaming matrix
-        eigenvalues: (M+1,) array of eigenvalues
-        P: (M+1, M+1) matrix of right eigenvectors
-        P_inv: (M+1, M+1) inverse of P
+    The JAX arrays are in the default float precision of the call (float32, or
+    float64 under jax_enable_x64); the cache is keyed on it (Issue #194).
 
     Raises:
-        ValueError: If T has complex eigenvalues (Lambda < 1), or if cond(P)
-            exceeds 1e3, as at Lambda = 1 with odd M, where T is defective
-            (Issue #192). Both Lawson schemes then refuse to step.
+        ValueError: If T has complex eigenvalues (as for some 0 < Λ < 1; Λ < 0
+            gives real ones), or if cond(P) > _MAX_EIGENVECTOR_COND, as at Λ = 1
+            with odd M, where T is defective (Issue #192).
     """
     return _streaming_eigensystem(M, Lambda, closure, jnp.result_type(float))
 
@@ -395,10 +335,9 @@ def _streaming_eigensystem(
     """compute_streaming_eigensystem, cached per default float dtype."""
     T = compute_streaming_matrix(M, Lambda, closure)
 
-    # Use symmetric solver when T is symmetric (real eigenvalues guaranteed)
     if np.allclose(T, T.T, atol=1e-14):
         eigenvalues, P = np.linalg.eigh(T)
-        P_inv = P.T  # Orthogonal for symmetric T
+        P_inv = P.T
     else:
         eigenvalues, P = np.linalg.eig(T)
         if np.any(np.abs(np.imag(eigenvalues)) > 1e-6):
@@ -424,39 +363,20 @@ def _streaming_eigensystem(
     return jnp.array(T), jnp.array(eigenvalues), jnp.array(P), jnp.array(P_inv)
 
 
-# =============================================================================
-# IMEX implicit operator (Issues #137, #187)
-# =============================================================================
-
-
-# Bounded cache: (M, hyper_n) are small integers drawn from a handful of
-# supported values, so 32 entries easily covers any realistic set of runs
-# and guards against unbounded growth if someone does exploration sweeps.
 @lru_cache(maxsize=32)
 def _damping_diag(M: int, hyper_n: int) -> "np.ndarray":
-    """
-    Per-moment hyper-collisional damping rates normalized to max-rate unity.
+    """Hyper-collision rates normalized to 1 at m = M, a read-only float64 (M+1,) array.
 
-    Returns a length-(M+1) float64 numpy array where entry m is:
-        -(m/M)^hyper_n  for m >= 2
-        0               for m = 0, 1 (conserves particle number and momentum)
-
-    The damping operator D is diag(nu * _damping_diag(M, hyper_n)) in the
-    implicit-stage matrix L. Matches the damping block the Lawson path
-    applies as exp(-nu * (m/M)^n * dt).
+    Entry m is -(m/M)^hyper_n for m ≥ 2 and 0 for m = 0, 1 (particle number and
+    momentum conserved).
     """
     m = np.arange(M + 1, dtype=np.float64)
-    # Safe even for M=0,1: we only use m>=2 entries, and zero them out below.
-    # Avoid division by zero for M=0: float division would produce inf/nan,
-    # but the mask discards those values anyway.
     if M >= 2:
         rates = -((m / M) ** hyper_n)
     else:
         rates = np.zeros_like(m)
     rates[:2] = 0.0
-    # Freeze the cached array: lru_cache returns the same object on every
-    # call, so an accidental in-place edit by a caller would silently corrupt
-    # future results.
+    # lru_cache hands every caller this array, so an edit would corrupt the cache.
     rates.setflags(write=False)
     return rates
 
@@ -464,12 +384,11 @@ def _damping_diag(M: int, hyper_n: int) -> "np.ndarray":
 def _streaming_diagonals(
     M: int, Lambda: float, closure: str, dtype: Any
 ) -> tuple[Array, Array]:
-    """Off-diagonals of the streaming matrix T as device arrays.
+    """Off-diagonals of T as device arrays (upper, lower), each of length M.
 
-    Returns (upper, lower), each of length M: upper[m] = T[m, m+1] and
-    lower[m] = T[m+1, m]. T has a zero diagonal. Lambda may be a traced
-    value: it enters only lower[0] = T[1, 0] = (1 - 1/Λ)/√2, and the rest
-    comes from compute_streaming_matrix at trace time.
+    upper[m] = T[m, m+1] and lower[m] = T[m+1, m]. Lambda may be traced: it
+    enters only lower[0] = (1 - 1/Λ)/√2, and the rest comes from
+    compute_streaming_matrix at trace time.
     """
     T = compute_streaming_matrix(M, 1.0, closure)  # Λ = 1 gives T[1, 0] = 0
     upper = jnp.asarray(np.diag(T, 1), dtype)
@@ -489,13 +408,10 @@ def apply_implicit_operator(
     hyper_n: int,
     closure: str = "zero",
 ) -> Array:
-    """
-    Return L·g for the IMEX implicit operator L = -i·√β_i·k_z·T + ν·D.
+    """L·g for the IMEX implicit operator L = -i·√β_i·k_z·T + ν·D, D = diag(_damping_diag).
 
-    T is the tridiagonal streaming matrix (compute_streaming_matrix) and D
-    is diag(_damping_diag(M, hyper_n)), so L·g is a three-point stencil in
-    m. g is moment-major, (M+1, Nz, Ny, Nx//2+1). M, hyper_n and closure
-    must be static under jit; the other arguments may be traced.
+    A three-point stencil in m on moment-major g, (M+1, Nz, Ny, Nx//2+1). M,
+    hyper_n and closure must be static under jit; the rest may be traced.
     """
     upper, lower = _streaming_diagonals(M, Lambda, closure, kz.dtype)
     per_moment = (slice(None), None, None, None)
@@ -509,24 +425,23 @@ def apply_implicit_operator(
 
 
 class ImexFactor(NamedTuple):
-    """
-    Factors of A = I - γ·dt·L for every k_z, built by imex_factor.
+    """Factors of A = I - γ·dt·L for every k_z, from imex_factor; each field is (M+1, Nz).
 
     A is tridiagonal in m with A[m, m] = 1 - γ·dt·ν·D_m ≥ 1 and
-    A[m, m±1] = i·a·T[m, m±1], a = γ·dt·√β_i·k_z. Each field has shape
-    (M+1, Nz). imex_solve eliminates upward from m = M and substitutes
-    downward from m = 0:
+    A[m, m±1] = i·a·T[m, m±1], a = γ·dt·√β_i·k_z. imex_solve eliminates from
+    m = M down and substitutes from m = 0 up:
 
         b'_M = b_M,   b'_m = b_m + eliminate[m]·b'_(m+1)          (m < M)
         x_0 = inv_pivot[0]·b'_0,   x_m = inv_pivot[m]·(b'_m + substitute[m]·x_(m-1))
 
-    with eliminate[m] = -A[m, m+1]/q_(m+1), substitute[m] = -A[m, m-1] and
-    pivots q_M = A[M, M], q_m = A[m, m] + a²·T[m, m+1]·T[m+1, m]/q_(m+1).
+    with complex eliminate[m] = -A[m, m+1]/q_(m+1) (0 at m = M) and
+    substitute[m] = -A[m, m-1] (0 at m = 0), real inv_pivot = 1/q, and pivots
+    q_M = A[M, M], q_m = A[m, m] + a²·T[m, m+1]·T[m+1, m]/q_(m+1).
     """
 
-    eliminate: Array  # complex, (M+1, Nz); eliminate[M] = 0
-    substitute: Array  # complex, (M+1, Nz); substitute[0] = 0
-    inv_pivot: Array  # real, (M+1, Nz); 1/q_m
+    eliminate: Array
+    substitute: Array
+    inv_pivot: Array
 
 
 def imex_factor(
@@ -540,50 +455,28 @@ def imex_factor(
     hyper_n: int,
     closure: str = "zero",
 ) -> ImexFactor:
-    """
-    Factor A = I - γ·dt·L, L = -i·√β_i·k_z·T + ν·D, for each k_z.
+    """Factor A = I - γ·dt·L, L = -i·√β_i·k_z·T + ν·D, for each k_z (Issues #137, #187).
 
-    A is tridiagonal along m for both closures and every Λ, because T is
-    tridiagonal and D diagonal, so the factorization costs O(M) per k_z.
-    It runs on the device: M, hyper_n and closure must be static under jit,
-    and kz, dt, beta_i, nu and Lambda may be traced (dt can change every
-    step).
+    A is tridiagonal in m for both closures and every Λ, so the factorization
+    costs O(M) per k_z and runs on the device. M, hyper_n and closure must be
+    static under jit; kz, dt, beta_i, nu and Lambda may be traced, so dt can
+    change every step. gamma is the implicit tableau's diagonal coefficient.
 
-    Pivots. The elimination runs from m = M up to m = 0 without row
-    exchanges. Every pivot q_m is real, because a²·T[m, m+1]·T[m+1, m] is
-    real. For m ≥ 1 the product T[m, m+1]·T[m+1, m] is positive, so
-    q_m ≥ A[m, m] ≥ 1 for every Λ. Λ enters only the last pivot,
-    q_0 = 1 + a²·(1 - 1/Λ)/(2·q_1). It is ≥ 1 for Λ ≥ 1 and Λ < 0. For
-    0 < Λ < 1 it can approach zero, but det A = q_0·q_1·…·q_M, so q_0
-    vanishes only where A itself is singular, i.e. where 1/(γ·dt) is an
-    eigenvalue of L. That range of Λ has a growing mode, so this can
-    happen, and any solver fails there. A top-down sweep instead has the
-    pivot 1 - a²·(1/Λ - 1)/2 at m = 1, which vanishes at a finite a even
-    where A is nonsingular.
+    Pivots. The elimination runs from m = M to m = 0 without row exchanges. Every
+    q_m is real, because a²·T[m, m+1]·T[m+1, m] is. For m ≥ 1 that product is
+    positive, so q_m ≥ A[m, m] ≥ 1 for every Λ. Λ enters only
+    q_0 = 1 + a²·(1 - 1/Λ)/(2·q_1), which is ≥ 1 for Λ ≥ 1 and Λ < 0. For
+    0 < Λ < 1 it can approach zero, but det A = q_0·q_1·…·q_M, so q_0 vanishes
+    only where A is singular, i.e. where 1/(γ·dt) is an eigenvalue of L. That
+    range of Λ has a growing mode, so this can happen, and any solver fails
+    there. A top-down sweep would instead have the pivot 1 - a²·(1/Λ - 1)/2 at
+    m = 1, which vanishes at a finite a even where A is nonsingular.
 
-    Precision. The factors and the solve run in the dtype of kz:
-    float32/complex64 by default and float64/complex128 when JAX's x64
-    mode is on (JAX_ENABLE_X64=1 in the environment, or
-    jax.config.update("jax_enable_x64", True) before any array is
-    created). x64 mode makes the whole run float64; there is no separate
-    switch for the solve. In complex64 at M = 128 the forward error of
-    imex_solve is below 2e-7 (relative) for √β_i·k_z·dt ≤ 1 and below 7e-7
-    up to √β_i·k_z·dt = 30, for both closures and Λ ∈ {1, ±√5, 0.5}. The
-    batched dense LU it replaced reached 2.2e-6 there (Issue #140).
-
-    Args:
-        kz: (Nz,) parallel wavenumbers.
-        dt: Timestep (may be traced).
-        gamma: Diagonal coefficient of the implicit tableau.
-        beta_i: Ion plasma beta.
-        nu: Collision frequency (the rates in D are normalized to 1 at m = M).
-        Lambda: Kinetic parameter Λ (enters T[1, 0]).
-        M: Maximum Hermite moment index.
-        hyper_n: Hyper-collision exponent.
-        closure: Truncation closure, "zero" (default) or "symmetric".
-
-    Returns:
-        ImexFactor for imex_solve.
+    Precision. The factors and the solve run in the dtype of kz: complex64 by
+    default, complex128 under JAX's x64 mode (no separate switch for the solve).
+    In complex64 at M = 128 the relative forward error of imex_solve is below
+    2e-7 for √β_i·k_z·dt ≤ 1 and below 7e-7 up to √β_i·k_z·dt = 30, for both
+    closures and Λ ∈ {1, ±√5, 0.5}.
     """
     upper, lower = _streaming_diagonals(M, Lambda, closure, kz.dtype)
     dt_gamma = dt * gamma
@@ -607,17 +500,11 @@ def imex_factor(
 
 
 def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
-    """
-    Solve (I - γ·dt·L)·x = rhs for every Fourier point, with factors from imex_factor.
+    """Solve (I - γ·dt·L)·x = rhs at every Fourier point, with factors from imex_factor.
 
-    rhs is moment-major, (M+1, Nz, Ny, Nx//2+1). Both sweeps run over m, so
-    each step reads one contiguous (Nz, Ny, Nx//2+1) slab, and update the
-    solution in place. Cost is O(M) per Fourier point. When
-    advance_in_place(rhs) (Issue #186), the solve runs one k_z plane at a
-    time and overwrites rhs in place.
-
-    Returns:
-        x with the shape and dtype of rhs.
+    rhs is moment-major, (M+1, Nz, Ny, Nx//2+1); x has its shape and the dtype
+    rhs promotes to with the factors. When advance_in_place(rhs) (Issue #186),
+    the solve runs one k_z plane at a time and overwrites rhs.
     """
     if advance_in_place(rhs):
 
@@ -632,7 +519,7 @@ def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
 
 
 def _imex_solve_all(factor: ImexFactor, x: Array) -> Array:
-    """imex_solve for all of the right-hand side x at once (factor fields (M+1, Nz) match its Nz)."""
+    """imex_solve on all of x at once; the factor fields (M+1, Nz) match x's Nz."""
     M = x.shape[0] - 1
 
     def row(a: Array, m: Array) -> Array:
