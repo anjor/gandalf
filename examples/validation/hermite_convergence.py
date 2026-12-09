@@ -53,7 +53,6 @@ def demonstrate_convergence_check():
         g = initialize_hermite_moments(
             grid=grid,
             M=M,
-            v_th=1.0,
             perturbation_amplitude=0.1,
             seed=42,
         )
@@ -84,7 +83,7 @@ def compare_closures():
 
     # Initialize moments
     g = initialize_hermite_moments(
-        grid=grid, M=M, v_th=1.0, perturbation_amplitude=0.1, seed=42
+        grid=grid, M=M, perturbation_amplitude=0.1, seed=42
     )
 
     print(f"\nComparing closures for M = {M}:")
@@ -128,7 +127,7 @@ def monitor_convergence_during_evolution():
 
     # Initialize
     g = initialize_hermite_moments(
-        grid=grid, M=M, v_th=1.0, perturbation_amplitude=0.1, seed=42
+        grid=grid, M=M, perturbation_amplitude=0.1, seed=42
     )
 
     # Collision parameters
@@ -208,7 +207,7 @@ def visualize_moment_decay():
 
     # Initialize
     g = initialize_hermite_moments(
-        grid=grid, M=M, v_th=1.0, perturbation_amplitude=0.1, seed=42
+        grid=grid, M=M, perturbation_amplitude=0.1, seed=42
     )
 
     print(f"\nComputing energy in each moment (M = {M})...")

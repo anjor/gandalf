@@ -42,7 +42,6 @@ def run_orszag_tang_simulation(save_file: str = "orszag_tang_history.pkl"):
     # Grid and parameters (matching examples/orszag_tang.py)
     Nx, Ny, Nz = 64, 64, 2
     Lx = Ly = Lz = 1.0  # Unit box (standard convention, see Issue #78)
-    B0 = 1.0 / np.sqrt(4 * np.pi)
     v_A = 1.0
     eta = 0.001
     cfl_safety = 0.3
@@ -54,7 +53,6 @@ def run_orszag_tang_simulation(save_file: str = "orszag_tang_history.pkl"):
     state = initialize_orszag_tang(
         grid=grid,
         M=10,
-        B0=B0,
         v_th=1.0,
         beta_i=1.0,
         nu=0.01,

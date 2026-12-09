@@ -25,7 +25,7 @@ def main():
 
     # Create grid and initial state
     grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-    state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+    state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
 
     # Initialize random key for forcing
     key = jax.random.PRNGKey(42)

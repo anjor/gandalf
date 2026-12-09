@@ -530,7 +530,7 @@ def g_rhs(
 def initialize_hermite_moments(
     grid: SpectralGrid3D,
     M: int,
-    v_th: float = 1.0,
+    *,
     perturbation_amplitude: float = 0.0,
     seed: int = 42,
 ) -> Array:
@@ -540,7 +540,7 @@ def initialize_hermite_moments(
     real-space Gaussian noise of standard deviation perturbation_amplitude,
     projected onto the 2/3 band. The noise is drawn and selected with jnp.where
     whatever the amplitude, so the function vmaps over perturbation_amplitude
-    and seed (Issue #83). v_th is unused.
+    and seed (Issue #83).
     """
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
 
@@ -564,12 +564,24 @@ def initialize_hermite_moments(
     return g
 
 
+def _add_mode_and_partner(field: Array, index: tuple, value: complex, Nx: int) -> Array:
+    """Add value at index = (iz, iy, ix) and, on the kx = 0 or Nyquist plane, conj(value)
+    at its stored partner (-kz, -ky). A self-partnered entry gets 2·Re(value).
+    """
+    iz, iy, ix = index
+    Nz, Ny = field.shape[:2]
+    partner = ((Nz - iz) % Nz, (Ny - iy) % Ny, ix)
+    paired = (ix == 0) | (ix == Nx // 2)
+    field = field.at[index].add(value)
+    return field.at[partner].add(jnp.where(paired, jnp.conj(value), 0.0))
+
+
 def initialize_alfven_wave(
     grid: SpectralGrid3D,
     M: int,
-    kx_mode: float = 1.0,
-    ky_mode: float = 0.0,
-    kz_mode: float = 1.0,
+    kx: float = 1.0,
+    ky: float = 0.0,
+    kz: float = 1.0,
     amplitude: float = 0.1,
     v_th: float = 1.0,
     beta_i: float = 1.0,
@@ -578,33 +590,26 @@ def initialize_alfven_wave(
 ) -> KRMHDState:
     """Single Fourier mode for linear validation: φ̂ = i·amplitude, Â∥ = amplitude.
 
-    The mode sits at the grid wavenumber nearest (kx_mode, ky_mode, kz_mode);
-    these are wavenumbers, not mode numbers. φ and A∥ in quadrature give
+    The mode sits at the grid wavenumber nearest (kx, ky, kz); these are
+    wavenumbers, not mode numbers. φ and A∥ in quadrature give
     |ξ̂⁺| = |ξ̂⁻|. g is initialize_hermite_moments with g_1 noise of 0.01·amplitude.
 
     A mode on the kx=0 (or Nyquist) plane is stored together with its conjugate
     partner (kx, -ky, -kz), so it has the real-space amplitude and energy of a
     kx > 0 mode of equal amplitude (Issue #165).
     """
-    phi = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-    A_parallel = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-
-    ikx = jnp.argmin(jnp.abs(grid.kx - kx_mode))
-    iky = jnp.argmin(jnp.abs(grid.ky - ky_mode))
-    ikz = jnp.argmin(jnp.abs(grid.kz - kz_mode))
-
-    phi = phi.at[ikz, iky, ikx].set(amplitude * 1.0j)
-    A_parallel = A_parallel.at[ikz, iky, ikx].set(amplitude * 1.0)
-
-    on_paired_plane = (ikx == 0) | ((grid.Nx % 2 == 0) & (ikx == grid.Nx // 2))
-    phi = jnp.where(on_paired_plane, 2.0 * enforce_hermitian(phi, grid.Nx), phi)
-    A_parallel = jnp.where(
-        on_paired_plane, 2.0 * enforce_hermitian(A_parallel, grid.Nx), A_parallel
+    zeros = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=complex)
+    index = (
+        jnp.argmin(jnp.abs(grid.kz - kz)),
+        jnp.argmin(jnp.abs(grid.ky - ky)),
+        jnp.argmin(jnp.abs(grid.kx - kx)),
     )
+    phi = _add_mode_and_partner(zeros, index, amplitude * 1.0j, grid.Nx)
+    A_parallel = _add_mode_and_partner(zeros, index, amplitude * 1.0, grid.Nx)
 
     z_plus, z_minus = physical_to_elsasser(phi, A_parallel)
 
-    g = initialize_hermite_moments(grid, M, v_th, perturbation_amplitude=0.01 * amplitude)
+    g = initialize_hermite_moments(grid, M, perturbation_amplitude=0.01 * amplitude)
 
     return KRMHDState(
         z_plus=z_plus,
@@ -701,11 +706,7 @@ def initialize_random_spectrum(
 
     g_key = jax.random.fold_in(jax.random.PRNGKey(seed), 1)
     g_seed = int(jax.random.randint(g_key, (), 0, 2**31 - 1))
-    g = initialize_hermite_moments(
-        grid, M, v_th,
-        perturbation_amplitude=g_perturbation_amplitude,
-        seed=g_seed,
-    )
+    g = initialize_hermite_moments(grid, M, perturbation_amplitude=g_perturbation_amplitude, seed=g_seed)
 
     return KRMHDState(
         z_plus=z_plus,
@@ -754,7 +755,7 @@ def energy(state: KRMHDState) -> Dict[str, float]:
 def initialize_orszag_tang(
     grid: SpectralGrid3D,
     M: int = 0,
-    B0: float = None,
+    *,
     v_th: float = 1.0,
     beta_i: float = 1.0,
     nu: float = 0.0,
@@ -768,24 +769,13 @@ def initialize_orszag_tang(
     with kx = 2π/Lx and ky = 2π/Ly. The Fourier coefficients are the original
     GANDALF's (init_func.cu:111-141) times Nx, so energy() gives E_total = 4
     (thesis Fig. 3.1) when Nx = Ny and Lx = Ly = 2π; the real-space fields are
-    the ones above divided by Ny·Nz. B0 is unused: A∥ has the thesis amplitude.
+    the ones above divided by Ny·Nz. A∥ has the thesis amplitude.
 
     g = 0, the fluid limit. The modes are not dealiased; they lie inside the 2/3
     band once Nx ≥ 8 and Ny ≥ 4.
 
     Reference: Orszag & Tang (1979) J. Fluid Mech. 90:129.
     """
-    if B0 is None:
-        B0 = 1.0 / jnp.sqrt(4 * jnp.pi)
-
-    x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-    y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-    z = jnp.linspace(-grid.Lz / 2, grid.Lz / 2, grid.Nz, endpoint=False)
-    Z, Y, X = jnp.meshgrid(z, y, x, indexing="ij")
-
-    kx = 2 * jnp.pi / grid.Lx  # Fundamental wavenumber in x
-    ky = 2 * jnp.pi / grid.Ly  # Fundamental wavenumber in y
-
     z_plus_k = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=complex)
     z_minus_k = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=complex)
 

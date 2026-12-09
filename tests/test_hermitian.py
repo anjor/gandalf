@@ -279,14 +279,14 @@ def test_alfven_wave_hermitian(Nx, Ny, Nz, kx_mode, ky_mode, kz_mode):
     grid = SpectralGrid3D.create(Nx=Nx, Ny=Ny, Nz=Nz)
     if kx_mode == "nyquist":
         kx_mode = float(grid.kx[-1])
-    state = initialize_alfven_wave(grid, M=4, kx_mode=kx_mode, ky_mode=ky_mode, kz_mode=kz_mode)
+    state = initialize_alfven_wave(grid, M=4, kx=kx_mode, ky=ky_mode, kz=kz_mode)
     _assert_state_hermitian(state)
 
 
 def test_alfven_wave_kx0_sets_conjugate_partner():
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
     a = 0.1
-    state = initialize_alfven_wave(grid, M=2, kx_mode=0.0, ky_mode=2.0, kz_mode=1.0, amplitude=a)
+    state = initialize_alfven_wave(grid, M=2, kx=0.0, ky=2.0, kz=1.0, amplitude=a)
     phi = np.asarray(state.phi)
     A = np.asarray(state.A_parallel)
     # Mode (kx, ky, kz) = (0, 2, 1) and its stored partner (0, -2, -1)
@@ -300,8 +300,8 @@ def test_alfven_wave_kx0_sets_conjugate_partner():
 def test_alfven_wave_kx0_matches_kx_positive_wave():
     """Same |k⊥|, kz and amplitude: same energy and real-space amplitude."""
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
-    wave_x = initialize_alfven_wave(grid, M=2, kx_mode=2.0, ky_mode=0.0, kz_mode=1.0)
-    wave_y = initialize_alfven_wave(grid, M=2, kx_mode=0.0, ky_mode=2.0, kz_mode=1.0)
+    wave_x = initialize_alfven_wave(grid, M=2, kx=2.0, ky=0.0, kz=1.0)
+    wave_y = initialize_alfven_wave(grid, M=2, kx=0.0, ky=2.0, kz=1.0)
 
     E_x, E_y = energy(wave_x), energy(wave_y)
     for key in ("magnetic", "kinetic", "total"):
@@ -319,7 +319,7 @@ def test_alfven_wave_self_conjugate_mode_is_real():
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
     a = 0.1
     state = initialize_alfven_wave(
-        grid, M=2, kx_mode=0.0, ky_mode=float(grid.ky[grid.Ny // 2]), kz_mode=0.0, amplitude=a
+        grid, M=2, kx=0.0, ky=float(grid.ky[grid.Ny // 2]), kz=0.0, amplitude=a
     )
     A = np.asarray(state.A_parallel)
     assert A[0, grid.Ny // 2, 0] == pytest.approx(2.0 * a)

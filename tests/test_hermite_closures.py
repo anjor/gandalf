@@ -349,7 +349,6 @@ class TestMDependence:
         g = initialize_hermite_moments(
             grid=grid,
             M=M,
-            v_th=1.0,
             perturbation_amplitude=0.1,
             seed=42
         )
@@ -420,7 +419,6 @@ class TestClosureIntegration:
         g = initialize_hermite_moments(
             grid=grid,
             M=M,
-            v_th=1.0,
             perturbation_amplitude=0.1,
             seed=42
         )
@@ -447,7 +445,6 @@ class TestClosureIntegration:
         g_init = initialize_hermite_moments(
             grid=grid,
             M=M,
-            v_th=1.0,
             perturbation_amplitude=0.1,
             seed=42
         )

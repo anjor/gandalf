@@ -376,9 +376,9 @@ class SimulationConfig(BaseModel):
             return initialize_alfven_wave(
                 grid,
                 M=ic.M,
-                kx_mode=kx,
-                ky_mode=ky,
-                kz_mode=kz,
+                kx=kx,
+                ky=ky,
+                kz=kz,
                 amplitude=ic.amplitude,
                 beta_i=self.physics.beta_i,
                 nu=self.physics.nu,

@@ -51,7 +51,7 @@ class TestEnergySpectrum1D:
         in the bin containing |k| = √(kx² + ky² + kz²).
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k, E_k = energy_spectrum_1d(state, n_bins=32)
 
@@ -240,7 +240,7 @@ class TestEnergySpectrumPerpendicularKinetic:
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Initialize pure Alfvén wave: z+ and z- have same amplitude → pure velocity
-        state = initialize_alfven_wave(grid, M=10, kx_mode=2.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=2.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k_perp, E_kin = energy_spectrum_perpendicular_kinetic(state, n_bins=32)
 
@@ -334,7 +334,7 @@ class TestEnergySpectrumPerpendicularMagnetic:
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Initialize pure Alfvén wave
-        state = initialize_alfven_wave(grid, M=10, kx_mode=2.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=2.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k_perp, E_mag = energy_spectrum_perpendicular_magnetic(state, n_bins=32)
 
@@ -401,7 +401,7 @@ class TestAlfvenicEquipartition:
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
 
         # Pure Alfvén wave: z+ propagates, z- = 0 → equal E_kin and E_mag
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k_perp_kin, E_kin = energy_spectrum_perpendicular_kinetic(state, n_bins=32)
         k_perp_mag, E_mag = energy_spectrum_perpendicular_magnetic(state, n_bins=32)
@@ -514,7 +514,7 @@ class TestEnergySpectrumParallel:
         Energy should be concentrated in the kz bin corresponding to the mode.
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=2.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=2.0, amplitude=0.1)
 
         kz, E_parallel = energy_spectrum_parallel(state)
 
@@ -2029,9 +2029,9 @@ class TestTurbulenceDiagnostics:
         state = initialize_alfven_wave(
             grid=grid,
             M=10,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=1.0,
+            kx=1.0,
+            ky=0.0,
+            kz=1.0,
             amplitude=0.5,  # Velocity amplitude
         )
 
@@ -2095,9 +2095,9 @@ class TestTurbulenceDiagnostics:
         state = initialize_alfven_wave(
             grid=grid,
             M=10,
-            kx_mode=2.0,
-            ky_mode=2.0,
-            kz_mode=1.0,
+            kx=2.0,
+            ky=2.0,
+            kz=1.0,
             amplitude=0.1,
         )
 

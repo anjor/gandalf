@@ -63,7 +63,6 @@ Lx = Ly = 1.0            # Match thesis box size (Eqs. 2.31-2.32)
 Lz = 1.0                 # Match thesis normalization
 
 # Physics parameters
-B0 = 1.0 / np.sqrt(4 * np.pi)  # Magnetic field amplitude (~0.282)
 v_A = 1.0           # Alfvén velocity
 eta = 0.0           # NO resistivity (test inviscid with higher resolution)
 nu = 0.0            # NO collisions (M=0, not used)
@@ -79,7 +78,7 @@ save_interval = 0.05 * tau_A  # Save every 0.05 τ_A
 
 print(f"\nGrid: {Nx} × {Ny} (2D)")
 print(f"Domain: {Lx:.2f} × {Ly:.2f}")
-print(f"Physics: B0={B0:.3f}, v_A={v_A}, η={eta}")
+print(f"Physics: v_A={v_A}, η={eta}")
 print(f"Time normalization: τ_A = {tau_A:.4f} time units")
 print(f"Evolution: t ∈ [0, {t_final:.2f}] = [0, {t_final/tau_A:.1f}] τ_A")
 
@@ -91,7 +90,7 @@ print("\nInitializing...")
 grid = SpectralGrid3D.create(Nx=Nx, Ny=Ny, Nz=Nz, Lx=Lx, Ly=Ly, Lz=Lz)
 
 # Initialize Orszag-Tang vortex: PURE FLUID (M=0, nu=0.0 defaults)
-state = initialize_orszag_tang(grid=grid, B0=B0)
+state = initialize_orszag_tang(grid=grid)
 
 E0 = compute_energy(state)
 

@@ -359,13 +359,13 @@ class TestKRMHDState:
         M = 10
 
         # Test equilibrium (zero perturbation)
-        g = initialize_hermite_moments(grid, M, v_th=1.0, perturbation_amplitude=0.0)
+        g = initialize_hermite_moments(grid, M, perturbation_amplitude=0.0)
 
         assert g.shape == (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
         assert jnp.all(g == 0.0), "Equilibrium should be all zeros in Fourier space"
 
         # Test with perturbation
-        g_pert = initialize_hermite_moments(grid, M, v_th=1.0, perturbation_amplitude=0.1)
+        g_pert = initialize_hermite_moments(grid, M, perturbation_amplitude=0.1)
 
         assert g_pert.shape == (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
         # Zeroth moment should still be zero
@@ -431,6 +431,12 @@ class TestKRMHDState:
         high_k = g[:, :, :, 1] * (~grid.dealias_mask)
         assert jnp.allclose(high_k, 0.0, atol=1e-6), "g_1 perturbation should be dealiased"
 
+    def test_initialize_alfven_wave_follows_x64(self):
+        """Under x64 the Elsasser fields start complex128, like g."""
+        with enable_x64():
+            state = initialize_alfven_wave(SpectralGrid3D.create(Nx=16, Ny=16, Nz=8), M=2)
+            assert state.z_plus.dtype == state.z_minus.dtype == state.g.dtype == jnp.complex128
+
     def test_initialize_alfven_wave(self):
         """Test Alfvén wave initialization."""
         from krmhd.physics import initialize_alfven_wave
@@ -441,9 +447,9 @@ class TestKRMHDState:
         state = initialize_alfven_wave(
             grid,
             M,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=1.0,
+            kx=1.0,
+            ky=0.0,
+            kz=1.0,
             amplitude=0.1,
             v_th=1.0,
             beta_i=1.0,
@@ -551,8 +557,8 @@ class TestKRMHDState:
         state = initialize_alfven_wave(
             grid,
             M,
-            kx_mode=2.0,
-            kz_mode=1.0,
+            kx=2.0,
+            kz=1.0,
             amplitude=0.1,
         )
 
@@ -697,9 +703,9 @@ class TestKRMHDState:
         state = initialize_alfven_wave(
             grid,
             M,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=1.0,
+            kx=1.0,
+            ky=0.0,
+            kz=1.0,
             amplitude=0.05,  # Small amplitude for linear regime
         )
 
@@ -760,7 +766,7 @@ class TestKRMHDState:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         M = 10
 
-        state = initialize_alfven_wave(grid, M, kx_mode=2.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M, kx=2.0, kz=1.0, amplitude=0.1)
 
         # Check reality condition for phi: transform to real space and back
         phi_real = rfftn_inverse(state.phi, grid.Nz, grid.Ny, grid.Nx)
@@ -1586,9 +1592,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1629,9 +1635,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1668,9 +1674,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1695,9 +1701,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1720,9 +1726,9 @@ class TestKRMHDStatePytree:
         def create_state(amp):
             return initialize_alfven_wave(
                 grid=grid,
-                kx_mode=1.0,
-                ky_mode=0.0,
-                kz_mode=2.0,
+                kx=1.0,
+                ky=0.0,
+                kz=2.0,
                 amplitude=amp,
                 M=3,
                 beta_i=1.0,
@@ -1784,9 +1790,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=3,
             beta_i=1.0,

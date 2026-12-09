@@ -320,7 +320,7 @@ class TestAlfvenForcing:
     def test_alfven_forcing_identical(self):
         """z⁺ and z⁻ should receive IDENTICAL forcing."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
 
         state_forced, key = force_alfven_modes(
@@ -337,7 +337,7 @@ class TestAlfvenForcing:
     def test_phi_forced_A_parallel_unchanged(self):
         """Forcing should drive φ only, leaving A∥ unchanged."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
 
         # Compute φ and A∥ before forcing
@@ -361,7 +361,7 @@ class TestAlfvenForcing:
     def test_energy_injection_positive(self):
         """Forcing should inject energy (E_after > E_before)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         key = jax.random.PRNGKey(42)
 
         E_before = energy(state)["total"]
@@ -378,7 +378,7 @@ class TestAlfvenForcing:
     def test_forcing_concentrated_at_k_band(self):
         """Forcing should be concentrated at specified mode number band."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.0)  # Zero initial
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.0)  # Zero initial
         key = jax.random.PRNGKey(42)
         n_min, n_max = 1, 2
 
@@ -413,7 +413,7 @@ class TestAlfvenForcing:
     def test_deterministic_with_fixed_seed(self):
         """Fixed seed should produce deterministic forcing."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         key1 = jax.random.PRNGKey(42)
         state_forced1, _ = force_alfven_modes(
@@ -456,7 +456,7 @@ class TestAlfvenForcingBand:
     @staticmethod
     def _increment(band_kwargs, seed=7, Nx=32, Nz=16):
         grid = SpectralGrid3D.create(Nx=Nx, Ny=Nx, Nz=Nz)
-        state = initialize_alfven_wave(grid, M=4, kz_mode=1, amplitude=0.0)
+        state = initialize_alfven_wave(grid, M=4, kz=1, amplitude=0.0)
         state_forced, _ = force_alfven_modes(
             state, amplitude=1.0, n_min=1, n_max=2, dt=0.01,
             key=jax.random.PRNGKey(seed), **band_kwargs
@@ -523,7 +523,7 @@ class TestAlfvenForcingBand:
     def test_invalid_band_arguments(self):
         """Band options are rejected with the shell and for unknown bands."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_alfven_wave(grid, M=4, kz_mode=1, amplitude=0.0)
+        state = initialize_alfven_wave(grid, M=4, kz=1, amplitude=0.0)
         key = jax.random.PRNGKey(0)
         for kwargs in ({"max_nz": 1}, {"include_nz0": False}, {"band": "perp"}):
             with pytest.raises(ValueError):
@@ -543,7 +543,7 @@ class TestEnergyInjection:
     def test_energy_injection_rate_positive(self):
         """Energy injection rate should be positive for forcing."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -565,7 +565,7 @@ class TestEnergyInjection:
         see driven_turbulence.py example (~200 steps, ensemble averaging).
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         dt = 0.01
 
         # Weak forcing
@@ -591,7 +591,7 @@ class TestEnergyInjection:
     def test_cumulative_energy_over_multiple_steps(self):
         """Cumulative energy injection over multiple steps."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -620,7 +620,7 @@ class TestIntegrationWithTimestepping:
     def test_forcing_plus_timestepping(self):
         """Forcing followed by timestepping should work correctly."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -639,7 +639,7 @@ class TestIntegrationWithTimestepping:
     def test_forced_evolution_loop(self):
         """Run forced evolution loop (forcing + evolution repeatedly)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 

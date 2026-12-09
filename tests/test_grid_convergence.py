@@ -39,8 +39,8 @@ class TestL2ErrorComputation:
     def test_l2_error_symmetry(self):
         """L2 error should be symmetric: error(a, b) == error(b, a)."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
-        state1 = initialize_alfven_wave(grid, M=2, kz_mode=1, amplitude=0.1)
-        state2 = initialize_alfven_wave(grid, M=2, kz_mode=2, amplitude=0.15)
+        state1 = initialize_alfven_wave(grid, M=2, kz=1, amplitude=0.1)
+        state2 = initialize_alfven_wave(grid, M=2, kz=2, amplitude=0.15)
 
         error_12 = compute_l2_error(state1, state2)
         error_21 = compute_l2_error(state2, state1)
@@ -84,7 +84,7 @@ class TestAnalyticalSolution:
         M = 2
 
         # Get initial condition
-        state0 = initialize_alfven_wave(grid, M=M, kz_mode=kz_mode, amplitude=amplitude)
+        state0 = initialize_alfven_wave(grid, M=M, kz=kz_mode, amplitude=amplitude)
 
         # Get analytical solution at t=0
         state_analytical = analytical_alfven_solution(grid, t=0.0, kz_mode=kz_mode,
