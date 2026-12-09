@@ -13,7 +13,7 @@ the Λ± Hermite hierarchies (thesis; dne_dbpar.cu in the original GANDALF),
 not independently evolved fields.
 
 Key features:
-- Fourier spectral methods (2D and 3D) with 2/3 dealiasing
+- Fourier spectral methods with 2/3 dealiasing
 - JAX-based implementation with Metal GPU acceleration
 - Functional programming style for clarity and composability
 - Full type annotations for correctness

@@ -188,7 +188,6 @@ class TestPoissonBracket3D:
         """
         Test that ∫ f · {g, f} dx = 0 in 3D (advection conserves L2 norm).
 
-        This ensures energy conservation in KRMHD.
         The Poisson bracket is perpendicular-only, so conservation holds at all z.
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
@@ -230,8 +229,6 @@ class TestPoissonBracket3D:
     def test_mean_preserving_3d(self):
         """
         Test that Poisson bracket preserves spatial mean in 3D: bracket_k[0, 0, 0] = 0.
-
-        Derivatives kill constants, so the k=0 mode must be zero.
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
 
@@ -906,7 +903,6 @@ class TestElsasserConversions:
         assert jnp.allclose(z_m_sum, z_m_linear, rtol=1e-5), "Linearity violated for z_minus"
 
     def test_jit_compilation(self):
-        """Test that physical_to_elsasser is JIT-compiled correctly."""
         from krmhd.physics import physical_to_elsasser
 
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)

@@ -2198,15 +2198,9 @@ class TestTurbulenceDiagnostics:
 
 
 class TestCollisionalFreeEnergyLoss:
-    """Hyper-collisions remove free energy at the rate the closure weights give."""
-
     @pytest.mark.parametrize("scheme", ["imex_rk222", "lawson_rk4"])
     def test_collisional_rate_is_free_energy_loss_symmetric_closure(self, scheme):
         """
-        Under closure="symmetric", -dW/dt from one short gandalf_step equals
-        2 Σ_m ν (m/M)^n w_m E_m when both W and the weights w_m use
-        closure="symmetric" (Issue #164).
-
         z± = 0 and η = 0, so W changes only through streaming (which conserves
         the symmetric-closure W) and hyper-collisions. hyper_n = 4 puts most of
         the collisional loss on g_M, where the closure weight p_M ≈ 1/2 differs

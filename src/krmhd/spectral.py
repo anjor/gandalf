@@ -458,9 +458,6 @@ def laplacian(field_fourier: Array, kx: Array, ky: Array, kz: Optional[Array] = 
     For 2D: ∇²f → -(kx² + ky²)·f̂(k)
     For 3D: ∇²f → -(kx² + ky² + kz²)·f̂(k)
 
-    This is a fundamental operation in KRMHD for the Poisson solver and
-    dissipation terms. More efficient than computing individual second derivatives.
-
     Args:
         field_fourier: Fourier-space field (shape: [Ny, Nx//2+1] or [Nz, Ny, Nx//2+1])
         kx: Wavenumber array in x (shape: [Nx//2+1])
@@ -473,14 +470,12 @@ def laplacian(field_fourier: Array, kx: Array, ky: Array, kz: Optional[Array] = 
     Example:
         >>> # 2D: For f(x,y) = sin(kx*x)·sin(ky*y), ∇²f = -(kx² + ky²)·f
         >>> lap_fourier = laplacian(f_fourier, grid.kx, grid.ky)
-        >>> lap_real = rfftn_inverse(lap_fourier, grid.Nz, grid.Ny, grid.Nx)
 
         >>> # 3D: Include kz for full 3D Laplacian
         >>> lap_fourier_3d = laplacian(f_fourier_3d, grid.kx, grid.ky, grid.kz)
 
     Note:
         **When to use kz=None:**
-        - KRMHD Poisson solver: k²φ = ∇²⊥A∥ requires perpendicular Laplacian only
         - Perpendicular dynamics: Use kz=None for ∇²⊥ = ∂²/∂x² + ∂²/∂y²
         - Dissipation in 3D: Use kz=grid.kz for full 3D Laplacian ∇² = ∇²⊥ + ∂²/∂z²
 
@@ -519,11 +514,11 @@ def dealias(field_fourier: Array, dealias_mask: Array) -> Array:
     This is CRITICAL for stability in nonlinear spectral codes.
 
     Args:
-        field_fourier: Fourier-space field (shape: [Ny, Nx//2+1])
-        dealias_mask: Boolean mask for dealiasing (shape: [Ny, Nx//2+1])
+        field_fourier: Fourier-space field (shape: [Nz, Ny, Nx//2+1])
+        dealias_mask: Boolean mask for dealiasing (shape: [Nz, Ny, Nx//2+1])
 
     Returns:
-        Dealiased Fourier-space field (shape: [Ny, Nx//2+1])
+        Dealiased Fourier-space field (shape: [Nz, Ny, Nx//2+1])
 
     Example:
         >>> # After computing nonlinear term: f * g

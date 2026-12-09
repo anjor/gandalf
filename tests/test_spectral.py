@@ -41,13 +41,13 @@ class TestDealiasing:
         field_dealiased = dealias(field_fourier, grid.dealias_mask)
 
         # High-k modes should be zero
-        assert field_dealiased[0, 0, -1] == 0.0  # kx = Nyquist
-        assert field_dealiased[0, 32, 0] == 0.0  # ky = Nyquist (index Ny//2)
-        assert field_dealiased[32, 0, 0] == 0.0  # kz = Nyquist (index Nz//2)
+        assert field_dealiased[0, 0, -1] == 0.0
+        assert field_dealiased[0, 32, 0] == 0.0
+        assert field_dealiased[32, 0, 0] == 0.0
 
         # Low-k modes should be unchanged
-        assert field_dealiased[0, 0, 0] == 1.0  # k=0 mode
-        assert field_dealiased[1, 1, 1] == 1.0  # Low-k mode
+        assert field_dealiased[0, 0, 0] == 1.0
+        assert field_dealiased[1, 1, 1] == 1.0
 
     def test_dealias_preserves_low_k(self):
         """Test that dealiasing preserves low-wavenumber physics."""
@@ -55,11 +55,10 @@ class TestDealiasing:
             Nx=128, Ny=128, Nz=16, Lx=2 * jnp.pi, Ly=2 * jnp.pi, Lz=2 * jnp.pi
         )
 
-        # Create low-k field: f = sin(2x) + cos(3y) + sin(z)
         x = jnp.linspace(0, 2 * jnp.pi, 128, endpoint=False)
         y = jnp.linspace(0, 2 * jnp.pi, 128, endpoint=False)
         z = jnp.linspace(0, 2 * jnp.pi, 16, endpoint=False)
-        Z, Y, X = jnp.meshgrid(z, y, x, indexing="ij")  # Shape [Nz, Ny, Nx]
+        Z, Y, X = jnp.meshgrid(z, y, x, indexing="ij")
 
         field_real = jnp.sin(2 * X) + jnp.cos(3 * Y) + jnp.sin(Z)
         field_fourier = rfftn_forward(field_real)
@@ -119,7 +118,6 @@ class TestDealiasMaskAliasFree:
     @pytest.mark.parametrize("N", [24, 32, 48])
     @pytest.mark.parametrize("L", [2 * jnp.pi, 1.0])
     def test_retained_set_is_3n_less_than_N(self, N, L):
-        """Kept modes are exactly the box 3|n| < N in every direction."""
         n_keep = (N - 1) // 3
         nx = _mode_numbers(N, rfft=True)
         ny = _mode_numbers(N)
@@ -510,8 +508,6 @@ class TestDerivatives3D:
         dfdx_fourier = derivative_x(field_fourier, grid.kx)
         dfdx_real = rfftn_inverse(dfdx_fourier, 128, 128, 128)
         dfdx_exact = kx * jnp.cos(kx * X) * jnp.cos(ky * Y) * jnp.sin(kz * Z)
-        # Looser tolerance for 3D: 128³ grid → more accumulated rounding error
-        # from 6 FFT operations (3 forward + 3 inverse) compared to 2D (4 ops)
         assert jnp.allclose(dfdx_real, dfdx_exact, rtol=1e-4, atol=1e-4)
 
         # Test ∂y
@@ -583,7 +579,6 @@ class TestDerivatives3D:
         assert jnp.allclose(lap_perp_real, lap_perp_exact, rtol=1e-4, atol=1e-2)
 
     def test_perpendicular_vs_full_laplacian(self):
-        """Test difference between perpendicular and full 3D Laplacian solves."""
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=64)
 
         x = jnp.linspace(0, 2 * jnp.pi, 64, endpoint=False)
@@ -610,7 +605,6 @@ class TestDerivatives3D:
         assert not jnp.allclose(omega_perp, omega_full)
 
     def test_derivatives_non_square_grid(self):
-        """Test derivatives on non-square grid (Nx != Ny) to verify broadcasting."""
         grid = SpectralGrid3D.create(
             Nx=256, Ny=128, Nz=4, Lx=2 * jnp.pi, Ly=2 * jnp.pi, Lz=2 * jnp.pi
         )
@@ -618,7 +612,7 @@ class TestDerivatives3D:
         x = jnp.linspace(0, 2 * jnp.pi, 256, endpoint=False)
         y = jnp.linspace(0, 2 * jnp.pi, 128, endpoint=False)
         z = jnp.linspace(0, 2 * jnp.pi, 4, endpoint=False)
-        _, Y, X = jnp.meshgrid(z, y, x, indexing="ij")  # Shape [Nz=4, Ny=128, Nx=256]
+        _, Y, X = jnp.meshgrid(z, y, x, indexing="ij")
 
         n = 3
         field_fourier = rfftn_forward(jnp.sin(n * X))
@@ -631,40 +625,30 @@ class TestDerivatives3D:
 
 
 class TestNegativeCases:
-    """Test suite for error handling and edge cases."""
-
     def test_derivative_z_on_2d_field_raises(self):
-        """Test that derivative_z fails gracefully on 2D fields."""
         field_2d = jnp.ones((64, 33), dtype=jnp.complex64)
 
         with pytest.raises(ValueError, match="Unsupported field dimensionality: 2"):
             derivative_z(field_2d, jnp.ones(64))
 
     def test_derivative_x_invalid_ndim(self):
-        """Test that derivative_x fails on 1D or 4D fields."""
-        # 1D field should fail
         field_1d = jnp.ones(64, dtype=jnp.complex64)
         with pytest.raises(ValueError, match="Unsupported field dimensionality"):
             derivative_x(field_1d, jnp.ones(33))
 
-        # 4D field should fail
         field_4d = jnp.ones((32, 32, 32, 17), dtype=jnp.complex64)
         with pytest.raises(ValueError, match="Unsupported field dimensionality"):
             derivative_x(field_4d, jnp.ones(33))
 
     def test_laplacian_3d_without_kz(self):
-        """Test that perpendicular Laplacian works correctly (kz=None on 3D field)."""
         grid = SpectralGrid3D.create(64, 64, 64)
         field_fourier = jnp.ones((64, 64, 33), dtype=jnp.complex64)
 
-        # Should work without error (perpendicular Laplacian only)
         lap_perp = laplacian(field_fourier, grid.kx, grid.ky, kz=None)
         assert lap_perp.shape == field_fourier.shape
 
 
 class TestPytreeRegistration:
-    """Test suite for JAX pytree registration of spectral grids."""
-
     def test_spectral_grid_3d_tree_flatten_unflatten(self):
         """Test that SpectralGrid3D can be flattened and unflattened."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32, Lx=1.0, Ly=2.0, Lz=3.0)

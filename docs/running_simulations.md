@@ -347,8 +347,7 @@ state, metadata = load_checkpoint("output/checkpoint_t10.h5")
 Energy history for post-processing:
 ```python
 from krmhd.io import load_timeseries
-history = load_timeseries("output/energy_history.h5")
-# history.times, history.E_total, history.E_magnetic, history.E_kinetic
+history, metadata = load_timeseries("output/energy_history.h5")
 ```
 
 ### 5. Turbulence Diagnostics (HDF5)

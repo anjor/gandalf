@@ -48,7 +48,6 @@ For ε = 0.1 and L_z = 2π, field lines wander by ~0.2π ≈ 0.6 units (always <
 Compute the perturbation amplitude:
 
 ```python
-# Physical fields from the Elsasser variables
 phi, A_parallel = state.phi, state.A_parallel
 
 # Compute perpendicular magnetic field

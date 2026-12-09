@@ -9,7 +9,6 @@ Run with: pytest tests/test_performance.py -v -s
 
 Baseline performance (M1 Pro, macOS 13.5, JAX 0.4.20 with Metal):
 
-3D Poisson Bracket:
 - 32³:  ~0.57 ms/call, ~1770 calls/sec
 - 64³:  ~3.46 ms/call, ~289 calls/sec
 - 128³: ~28.2 ms/call, ~35.5 calls/sec
@@ -130,7 +129,7 @@ def format_timing_results(
 
 
 # ============================================================================
-# 3D Poisson Bracket Benchmarks (Primary Focus)
+# 3D Poisson Bracket Benchmarks
 # ============================================================================
 
 
