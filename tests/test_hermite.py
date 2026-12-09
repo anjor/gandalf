@@ -636,9 +636,6 @@ class TestAdvanceInPlace:
         assert not hermite.advance_in_place(jax.ShapeDtypeStruct(large.shape, jnp.complex64))
 
     def test_imex_mesh_raises_when_its_share_does_not_fit(self, monkeypatch):
-        """On a mesh imex_ars343 holds up to 15 shares of g, imex_rk222 11: a 1 GiB
-        share on a 14.5 GiB device fits the one-device rule (14) and imex_rk222, but
-        imex_ars343 must raise rather than run out of memory."""
         from krmhd.timestepping import _imex_mesh_all_at_once
 
         hermite = self._with_device(monkeypatch, self._Device("gpu", int(14.5 * 2**30)))

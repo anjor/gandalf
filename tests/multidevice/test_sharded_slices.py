@@ -1,7 +1,4 @@
 """
-g sharded over several devices: Lawson-RK4's Hermite slices (Issue #191) and
-the IMEX schemes' k_z planes.
-
 These tests need four devices. tests/test_multidevice.py runs them in a
 subprocess with four virtual CPU devices
 (XLA_FLAGS=--xla_force_host_platform_device_count=4); in a one-device session
@@ -9,10 +6,6 @@ they skip. To run them directly:
 
     XLA_FLAGS=--xla_force_host_platform_device_count=4 JAX_PLATFORMS=cpu \\
         uv run pytest tests/multidevice -q
-
-The reference for every test is the same step or loop on one device: a sharded
-step must match it to round-off, return g split along k_z and z± whole, and
-communicate only through two all-to-alls per step.
 """
 
 import math
@@ -255,8 +248,6 @@ def test_mesh_rejects_what_it_cannot_shard(kw, match):
                                                     mesh=mesh), dt=CflDt()))
 
 
-# (scheme, devices, M, closure): M + 1 divisible by the device count or not, fewer
-# moments than devices (M = 1 and 2 on 4), both closures.
 IMEX_CASES = [
     ("imex_rk222", 2, 1, "zero"),
     ("imex_rk222", 4, 2, "symmetric"),
@@ -275,8 +266,6 @@ def _imex_step(scheme: str, M: int, closure: str = "zero") -> dict:
 
 @pytest.mark.parametrize("scheme,n_devices,M,closure", IMEX_CASES)
 def test_imex_sharded_step_matches_one_device(scheme, n_devices, M, closure):
-    """Three float64 IMEX steps on a mesh equal three on one device to round-off,
-    and g comes back split along k_z."""
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=12, Nz=8)
         kw = _imex_step(scheme, M, closure)
@@ -293,10 +282,6 @@ def test_imex_sharded_step_matches_one_device(scheme, n_devices, M, closure):
 
 @pytest.mark.parametrize("threshold,fits", [(2000, True), (1000, False)])
 def test_imex_mesh_in_place_threshold(threshold, fits):
-    """M = 7 on four devices: each share of g has 1728 entries, and the moments a
-    device regroups for the advection 3456. Above the share the step still matches
-    one device, g_rhs running the regrouped moments in place; below it the step
-    has no in-place path and raises."""
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=12, Nz=8)
         kw = _imex_step("imex_rk222", 7)
@@ -316,6 +301,40 @@ def test_imex_mesh_in_place_threshold(threshold, fits):
             jax.clear_caches()
 
 
+class _Gpu:
+    platform = "gpu"
+
+    def __init__(self, bytes_limit):
+        self._stats = {"bytes_limit": bytes_limit}
+
+    def memory_stats(self):
+        return self._stats
+
+
+@pytest.mark.parametrize("scheme,shares,fits", [
+    ("imex_rk222", 12.5, True),  # fits 11 shares, not the one-device 14
+    ("imex_ars343", 14.5, False),  # fits 14 shares, not the 15 it holds on a mesh
+])
+def test_imex_mesh_sizes_its_share_by_the_scheme(monkeypatch, scheme, shares, fits):
+    with enable_x64():
+        grid = SpectralGrid3D.create(Nx=16, Ny=12, Nz=8)
+        kw = _imex_step(scheme, 7)
+        state = _random_state(grid, 7, 1.0, seed=11)
+        one = gandalf_step(state, **kw)
+        share_bytes = (8 // 4) * 12 * 9 * 8 * 16
+        monkeypatch.setattr(hermite.jax, "local_devices", lambda: [_Gpu(int(shares * share_bytes))])
+        jax.clear_caches()
+        try:
+            if fits:
+                many = gandalf_step(state, mesh=_mesh(4), **kw)
+                assert _rel_diff(many.g, one.g) < 1e-13
+            else:
+                with pytest.raises(ValueError, match="in-place"):
+                    gandalf_step(state, mesh=_mesh(4), **kw)
+        finally:
+            jax.clear_caches()
+
+
 def _imex_loop_config(scheme, mesh) -> RunConfig:
     return RunConfig(
         step=StepParams(eta=2.0, v_A=1.0, nu=1.0, hyper_r=2, hyper_n=6, scheme=scheme,
@@ -328,8 +347,6 @@ def _imex_loop_config(scheme, mesh) -> RunConfig:
 
 @pytest.mark.parametrize("scheme", ["imex_rk222", "imex_ars343"])
 def test_imex_device_loop_on_mesh_matches_one_device(scheme):
-    """A forced DeviceLoop with an adaptive dt, on a mesh, matches one device to
-    round-off across advance() calls."""
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
         results = []
@@ -347,8 +364,6 @@ def test_imex_device_loop_on_mesh_matches_one_device(scheme):
 
 @pytest.mark.parametrize("scheme,n_all_to_all", [("imex_rk222", 4), ("imex_ars343", 8)])
 def test_imex_device_loop_on_mesh_communicates_only_for_the_advection(scheme, n_all_to_all):
-    """Each evaluation of the explicit advection regroups g by moments and back;
-    the forced, adaptive-dt loop body adds no other collective."""
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
         loop = DeviceLoop(_random_state(grid, 4, 1.0, seed=13), _imex_loop_config(scheme, _mesh(4)),

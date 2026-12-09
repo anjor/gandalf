@@ -730,7 +730,7 @@ def _hermite_advection(
     On a mesh of D devices, g is this device's k_z planes, but a bracket needs
     every k_z plane of a moment. One all-to-all gives device d all k_z planes of
     moments d·n - 1 to d·n + n, its own n = ⌈(M+1)/D⌉ and a neighbour on each
-    side for T g (zero moments pad M + 1 to D·n and stand in for g_(-1)). It
+    side for T g (zero moments stand in for g_(-1) and g_(M+1) to g_(D·n)). It
     takes N of its own moments, and a second all-to-all returns N on its k_z
     planes.
     """
@@ -770,8 +770,8 @@ def _imex_mesh_all_at_once(scheme: str, g: Array, mesh: Mesh | None) -> None:
 
     On a mesh the IMEX schemes run all at once. Their in-place path would save
     little there: the regrouping of g by moments needs its own g-sized buffers.
-    At 64³, M = 31 on two CPU devices the compiled peak per device was 8.5 shares
-    of g with the solve and g_rhs in place against 9.1 all at once.
+    At 64³, M = 31 on two CPU devices imex_rk222's compiled peak per device was
+    8.5 shares of g with the solve and g_rhs in place against 9.1 all at once.
     """
     if mesh is not None and advance_in_place(g, _IMEX_MESH_G_BUFFERS[scheme]):
         raise ValueError(
@@ -887,7 +887,6 @@ def _imex222_step(
     closure: str,
     mesh: Mesh | None,
 ) -> KRMHDFields:
-    """The step of _gandalf_step_imex222_jit (see there), on one device or on one device of a mesh."""
     _imex_mesh_all_at_once("imex_rk222", fields.g, mesh)
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
@@ -917,7 +916,7 @@ def _imex222_step(
     # Explicit L*g^(1): a three-point stencil in m
     L_g1 = apply_implicit_operator(g_1, kz_g, beta_i, nu, Lambda, M, hyper_n, closure)
 
-    if advance_in_place(fields.g) and M > 0:
+    if mesh is None and advance_in_place(fields.g) and M > 0:
         rhs_2 = g_rhs(
             g_1, z_plus_gamma, z_minus_gamma, kx, ky, jnp.zeros_like(kz), dealias_mask,
             beta_i, Lambda, Nz, Ny, Nx, closure=closure,
@@ -1065,10 +1064,7 @@ def _gandalf_step_imex343_jit(
     Order: third for the coupled (z±, g) system with η = η_z = 0. The damping
     (_post_step_dissipation) is the first-order split of imex_rk222.
 
-    mesh (static): one-axis Mesh to split g over along k_z, z± replicated, in
-    and out, as lawson_rk4 does (validate_mesh). The implicit solves and the
-    damping are local to each device's k_z planes; each evaluation of N
-    regroups g by moments and back (_hermite_advection), two all-to-alls.
+    mesh (static): as in _gandalf_step_imex222_jit.
     """
     step = partial(
         _imex343_step, M=M, Nz=Nz, Ny=Ny, Nx=Nx, hyper_r=hyper_r, hyper_n=hyper_n, hyper_rz=hyper_rz,
@@ -1100,7 +1096,6 @@ def _imex343_step(
     closure: str,
     mesh: Mesh | None,
 ) -> KRMHDFields:
-    """The step of _gandalf_step_imex343_jit (see there), on one device or on one device of a mesh."""
     _imex_mesh_all_at_once("imex_ars343", fields.g, mesh)
     gam = _ARS343_GAMMA
     c3 = _ARS343_C3
