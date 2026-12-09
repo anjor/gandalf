@@ -470,7 +470,7 @@ class DeviceLoop:
             nu=nu,
         )
         self._acc0 = () if config.accounting is None else config.accounting.init
-        self._snapshot_g: Optional[Array] = None  # loop.state's g until the next advance()
+        self._snapshot_g: Optional[Array] = None
         # The step runs in the precision of z±: wavenumbers, eigensystem and dt in
         # its real dtype. A complex64 state then stays complex64 under float64,
         # where the accounting hook can sum in float64 (Issue #191).
@@ -502,8 +502,6 @@ class DeviceLoop:
         z_minus = jnp.asarray(state.z_minus)
         if z_minus is z_plus:
             z_minus = jnp.copy(z_minus)
-        # The loop's g is a moment-major copy, so the caller's g goes now rather
-        # than by donation at the first advance().
         g = jnp.moveaxis(state.g, -1, 0)
         if isinstance(state.g, jax.Array):
             state.g.delete()
@@ -553,7 +551,7 @@ class DeviceLoop:
         loop.state snapshot is invalid afterwards.
         """
         if self._snapshot_g is not None:
-            self._snapshot_g.delete()  # so a snapshot kept across advance() costs no memory
+            self._snapshot_g.delete()
             self._snapshot_g = None
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=_NO_DONATION_WARNING)

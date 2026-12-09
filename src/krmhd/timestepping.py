@@ -233,7 +233,6 @@ def _krmhd_rhs_jit(
     # Hermite moment evolution (Issue #49 - now fully implemented!)
     # **OPTIMIZATION**: For M=0 (pure fluid mode), skip all kinetic physics computation.
     # This is critical for benchmarks like Orszag-Tang that test fluid-only dynamics.
-    # When M=0, fields.g has shape (1, Nz, Ny, Nx//2+1) and should remain zero.
     if M == 0:
         # Pure fluid mode: no kinetic response, g = 0 throughout evolution
         dg_dt = jnp.zeros_like(fields.g)
@@ -1232,8 +1231,7 @@ def _gandalf_step_imex222_jit(
     # Resistive damping on g (from coupling to z+/-, kept exponential).
     # Hyper-collisional damping is already inside L, so no collision factor
     # here. Reuses perp_dissipation_factor computed above for the z+/- damping
-    # — the resistive kernel is identical across all three fields, and the
-    # (Nz, Ny, Nxh) kernel broadcasts over the leading m-axis of g.
+    # — the resistive kernel is identical across all three fields.
     g_new = g_new * perp_dissipation_factor
 
     # Parallel (kz) hyper-dissipation, the parallel analogue of the normalized

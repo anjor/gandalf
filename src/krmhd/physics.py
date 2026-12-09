@@ -192,6 +192,8 @@ class KRMHDState(BaseModel):
             f"M={self.M}, β_i={self.beta_i:.2f})"
         )
 
+G_RHS_IN_PLACE_GROUP = 8
+
 
 # Register KRMHDState as JAX pytree
 def _krmhd_state_flatten(state: KRMHDState):
@@ -782,9 +784,6 @@ def g_rhs(
             rhs_m = -(jnp.fft.rfftn(bracket) + sqrt_beta * (1j * kz_3d) * T_g) * dealias_mask
             return rhs_m.at[0, 0, 0].set(0.0), ((dx_m, dy_m), (dx_up, dy_up))
 
-        # Moments go through in groups: a group's neighbourhood gⱼ₀₋₁ .. gⱼ₀₊ₛ is
-        # read once and its results are written back together. One moment at a
-        # time held about half a g more in DeviceLoop's compiled in-place step.
         def group(j0: Array | int, size: int, carry: tuple) -> tuple:
             rhs, grads = carry
             # Indices out of range are clamped: T[0, -1] = T[M, M+1] = 0 ignore them.
@@ -809,14 +808,13 @@ def g_rhs(
         else:  # the dtype of acc + scale·∂g/∂t, as below
             start = acc.astype(jnp.result_type(acc, scale, dtype))
         carry = (start, ((zero, zero), gradient(g[0])))
-        size = min(8, M + 1)
+        size = min(G_RHS_IN_PLACE_GROUP, M + 1)
         n_full, rem = divmod(M + 1, size)
         carry = jax.lax.fori_loop(0, n_full, lambda i, c: group(i * size, size, c), carry)
         if rem:
             carry = group(n_full * size, rem, carry)
         return carry[0]
 
-    # Each moment is a contiguous 3D field: the transforms batch over the leading axis.
     dg_dx = to_real(1j * kx_3d * g)
     dg_dy = to_real(1j * ky_3d * g)
 
