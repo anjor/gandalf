@@ -961,19 +961,17 @@ def _imex222_step(
     )
 
 
-def _by_plane(f, outs: Tuple[Array, ...], ins: Tuple[Array, ...]) -> Tuple[Array, ...]:
-    """Write f(*outs, *ins), elementwise, over outs, one k_z plane (axis 1) at a time.
+def _by_moment(f, outs: Tuple[Array, ...], ins: Tuple[Array, ...]) -> Tuple[Array, ...]:
+    """Write f(*outs, *ins), elementwise, over outs, one moment (axis 0) at a time.
 
-    f returns a tuple of planes, one per out. Each plane f writes must be made
-    from its own out and from ins only, else XLA copies an out whole per plane.
+    f returns a tuple of moments, one per out. Each moment f writes must be made
+    from its own out and from ins only, else XLA copies an out whole per moment.
     """
-    def plane(iz: Array, outs: Tuple[Array, ...]) -> Tuple[Array, ...]:
-        new = f(*(jax.lax.dynamic_slice_in_dim(a, iz, 1, axis=1) for a in outs + ins))
-        return tuple(
-            jax.lax.dynamic_update_slice_in_dim(out, x, iz, axis=1) for out, x in zip(outs, new)
-        )
+    def moment(m: Array, outs: Tuple[Array, ...]) -> Tuple[Array, ...]:
+        new = f(*(jax.lax.dynamic_slice_in_dim(a, m, 1) for a in outs + ins))
+        return tuple(jax.lax.dynamic_update_slice_in_dim(out, x, m, 0) for out, x in zip(outs, new))
 
-    return jax.lax.fori_loop(0, outs[0].shape[1], plane, outs)
+    return jax.lax.fori_loop(0, outs[0].shape[0], moment, outs)
 
 
 def _ars343_gamma() -> float:
@@ -1099,8 +1097,8 @@ def _gandalf_step_imex343_jit(
 
     Memory: when hermite.advance_in_place(g), g_rhs and imex_solve run in place
     as in imex_rk222, and each solve returns γ·dt·L·Gᵢ in its rhs's buffer.
-    rhs_4 and Σⱼ (b̂ⱼ - â₄ⱼ)·Nⱼ, but for their N_3 and N_4 terms, are made one k_z
-    plane at a time right after the stage-3 solve, and g_rhs adds N_3 and N_4
+    rhs_4 and Σⱼ (b̂ⱼ - â₄ⱼ)·Nⱼ, but for their N_3 and N_4 terms, are made one
+    moment at a time right after the stage-3 solve, and g_rhs adds N_3 and N_4
     into them. The most g-sized buffers alive at once, during the stage-3 solve,
     are gⁿ, N_1, N_2, γ·dt·L·G_2, rhs_3 and G_3: rhs_4 adds L·G_3 before N_1 and
     N_2, and summing in another order would change the answers' last bits. The
@@ -1204,10 +1202,10 @@ def _imex343_step(
 
     if mesh is None and advance_in_place(g_n):
         # XLA would fuse these sums into their later uses and keep their terms
-        # alive. Loops over k_z planes make them now, into dying buffers; the
+        # alive. Loops over the moments make them now, into dying buffers; the
         # second loop needs the first's rhs_4, so it overwrites N_1 after.
-        (rhs_4,) = _by_plane(rhs_4_to_N_1, (gam_dtLG_3,), (g_n, gam_dtLG_2, N_1))
-        rhs_4, sum_N = _by_plane(rhs_4_to_N_2_and_sum_N, (rhs_4, N_1), (N_2,))
+        (rhs_4,) = _by_moment(rhs_4_to_N_1, (gam_dtLG_3,), (g_n, gam_dtLG_2, N_1))
+        rhs_4, sum_N = _by_moment(rhs_4_to_N_2_and_sum_N, (rhs_4, N_1), (N_2,))
     else:
         (rhs_4,) = rhs_4_to_N_1(gam_dtLG_3, g_n, gam_dtLG_2, N_1)
         rhs_4, sum_N = rhs_4_to_N_2_and_sum_N(rhs_4, N_1, N_2)
