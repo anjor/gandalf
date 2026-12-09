@@ -267,33 +267,21 @@ def compute_streaming_matrix(M: int, Lambda: float = 1.0, closure: str = "zero")
 
     The symmetric closure breaks the symmetry of the last row, so the conserved
     free energy weights g_M by p_M ≈ 1/2 (free_energy_weights,
-    diagnostics.hermite_free_energy).
+    diagnostics.hermite_free_energy). The array is cached and read-only.
 
     Raises:
         ValueError: from validate_closure.
     """
-    import numpy as np
-
     validate_closure(closure, M)
 
-    size = M + 1
-    T = np.zeros((size, size), dtype=np.float64)
-
+    m = np.arange(1, M + 1)
+    T = np.zeros((M + 1, M + 1))
+    T[m - 1, m] = T[m, m - 1] = np.sqrt(m / 2.0)
     if M >= 1:
-        T[0, 1] = np.sqrt(1.0 / 2.0)
         T[1, 0] = (1.0 - 1.0 / Lambda) / np.sqrt(2.0)
-
-    if M >= 2:
-        T[1, 2] = np.sqrt(2.0 / 2.0)
-
-    for m in range(2, M + 1):
-        if m + 1 <= M:
-            T[m, m + 1] = np.sqrt((m + 1) / 2.0)
-        T[m, m - 1] = np.sqrt(m / 2.0)
-
     if closure == "symmetric":
         T[M, M - 1] += np.sqrt((M + 1) / 2.0)
-
+    T.setflags(write=False)
     return T
 
 

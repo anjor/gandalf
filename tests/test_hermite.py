@@ -296,6 +296,17 @@ def test_jit_compilation():
 class TestStreamingMatrix:
     """Test Hermite streaming matrix construction and eigendecomposition."""
 
+    def test_editing_the_returned_matrix_cannot_change_later_calls(self):
+        """The matrix is cached: a caller's in-place edit must not reach the next caller."""
+        from krmhd.hermite import compute_streaming_matrix
+
+        T = compute_streaming_matrix(4, 2.0)
+        try:
+            T[0, 1] = 99.0
+        except ValueError:
+            pass
+        assert compute_streaming_matrix(4, 2.0)[0, 1] == 0.5 ** 0.5
+
     def test_streaming_matrix_shape(self):
         """Streaming matrix should be (M+1) x (M+1)."""
         from krmhd.hermite import compute_streaming_matrix
