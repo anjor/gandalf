@@ -308,7 +308,6 @@ class TestCFLCalculator:
     """Test CFL condition calculator."""
 
     def test_cfl_zero_velocity(self):
-        """With no flow dt = cfl_safety·min(Δx, Δy, Δz): the Alfvén speed is 1."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Zero state → zero flow
@@ -394,7 +393,6 @@ class TestCFLCalculator:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
         cfl_safety = 0.3
 
-        # Amplitude large enough that max|∇⊥f| >> 1, the Alfvén speed
         state = _imbalanced_state(grid, M=0, beta_i=1.0, amplitude=50.0)
 
         # φ vanishes identically for this state
@@ -534,7 +532,7 @@ class TestAlfvenWavePropagation:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=Lz)
 
         kz = 2.0 * jnp.pi / Lz  # k∥ = 1 in code units
-        omega_expected = kz  # ω = k∥v_A with v_A = 1
+        omega_expected = kz
 
         # Initialize Alfvén wave
         state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)

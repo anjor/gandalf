@@ -100,7 +100,6 @@ class TestPhysicsConfig:
         assert config.hyper_n == 2
 
     def test_v_A_rejected_at_load(self, tmp_path):
-        """A config that still sets physics.v_A fails at load: τ_A = L_z/v_A = 1 fixes it."""
         path = tmp_path / "old.yaml"
         path.write_text(yaml.safe_dump({"physics": {"v_A": 1.0, "eta": 0.01}}))
         with pytest.raises(ValueError, match="fixes v_A = 1"):

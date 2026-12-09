@@ -68,9 +68,8 @@ nu = 0.0            # NO collisions (M=0, not used)
 cfl_safety = 0.3    # CFL safety factor
 
 # Time evolution
-# Time normalization: τ_A = Lz/v_A with v_A = 1 (thesis Section 2.3)
 # Thesis Figure 2.1 shows full oscillation over ~2 Alfvén times
-tau_A = Lz  # = 1.0 time units (matches thesis)
+tau_A = Lz
 t_final = 4.0 * tau_A  # Four Alfvén times to see full oscillation
 save_interval = 0.05 * tau_A  # Save every 0.05 τ_A
 

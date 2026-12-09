@@ -474,7 +474,6 @@ def main():
             overridden_params['hyper_n'] = (resumed_metadata['hyper_n'], args.hyper_n)
         hyper_n = args.hyper_n
 
-    # nu and the forcing band have no command-line args; a resumed run takes them from the checkpoint
     if resumed_metadata:
         if 'nu' in resumed_metadata:
             nu = float(resumed_metadata['nu'])
@@ -499,7 +498,7 @@ def main():
     k_max = 15.0
 
     # Time integration
-    tau_A = Lz  # Alfvén crossing time Lz/v_A, v_A = 1
+    tau_A = Lz
     total_time = args.total_time * tau_A  # Total simulation time
     averaging_start = args.averaging_start * tau_A  # When to start averaging
     cfl_safety = 0.3

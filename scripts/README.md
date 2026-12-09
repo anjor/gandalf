@@ -116,7 +116,7 @@ Creates a plot showing:
 - **Kinetic Energy** (dashed red line) - decreases over time
 - **Magnetic Energy** (dotted green line) - increases over time (selective decay)
 
-Time axis is normalized by Alfvén crossing time: τ_A = L/v_A
+Time axis is normalized by Alfvén crossing time: τ_A = Lz/v_A
 
 **Example Plot:**
 
@@ -134,7 +134,7 @@ Energy history is saved as a Python pickle file containing:
     'E_total': np.array,      # Total energy
     'E_magnetic': np.array,   # Magnetic energy
     'E_kinetic': np.array,    # Kinetic energy
-    'Lx': float,              # Domain size
+    'Lz': float,              # Parallel box size; τ_A = Lz with v_A = 1
 }
 ```
 
