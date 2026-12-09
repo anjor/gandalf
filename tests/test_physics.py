@@ -29,6 +29,7 @@ from krmhd.physics import (
     g_rhs,
     KRMHDState,
     initialize_alfven_wave,
+    energy,
 )
 
 
@@ -660,64 +661,30 @@ class TestKRMHDState:
         assert E["kinetic"] == 0.0
         assert E["total"] == 0.0
 
-    def test_energy_parseval_validation(self):
-        """Test Parseval's theorem: energy in Fourier space matches direct calculation."""
-        from krmhd.physics import initialize_alfven_wave, energy
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        M = 10
-
-        state = initialize_alfven_wave(
-            grid,
-            M,
-            kx_mode=2.0,
-            kz_mode=1.0,
-            amplitude=0.1,
+    def test_energy_matches_real_space_parseval_on_any_box(self):
+        """energy() is the full-FFT sum of the real-space fields at Lx ≠ 2π, the kx Nyquist plane counted once."""
+        grid = SpectralGrid3D.create(Nx=16, Ny=8, Nz=4, Lx=1.0, Ly=3.0, Lz=1.0)
+        rng = np.random.default_rng(0)
+        shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1)
+        z_plus, z_minus = (
+            enforce_hermitian(jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape)), grid.Nx)
+            for _ in range(2)
         )
-
-        # Compute energy using energy() function
-        E_auto = energy(state)
-
-        # Manually compute energy in Fourier space for validation.
-        # energy() normalizes perpendicular gradient energies by Nx*Ny only,
-        # summing over all z-planes (convention set in PR #77).
-        Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-        norm_factor = 1.0 / (Nx * Ny)
-
-        kx_3d = grid.kx[jnp.newaxis, jnp.newaxis, :]
-        ky_3d = grid.ky[jnp.newaxis, :, jnp.newaxis]
-        k_perp_squared = kx_3d**2 + ky_3d**2
-
-        # rfft double-counting: factor 2 for 0 < kx < Nyquist (implicit negative-kx
-        # partner), factor 1 for kx=0 and the real-valued kx=Nyquist plane —
-        # mirrors the kx_middle mask in energy()
-        kx_zero = (kx_3d == 0.0)
-        kx_nyquist = (
-            (kx_3d == Nx // 2) if (Nx % 2 == 0)
-            else jnp.zeros_like(kx_3d, dtype=bool)
+        state = KRMHDState(
+            z_plus=z_plus, z_minus=z_minus, g=jnp.zeros(shape + (1,), dtype=complex), M=0,
+            beta_i=1.0, v_th=1.0, nu=0.0, Lambda=1.0, time=0.0, grid=grid,
         )
-        kx_middle = ~(kx_zero | kx_nyquist)
+        kx = 2 * np.pi * np.fft.fftfreq(grid.Nx, grid.Lx / grid.Nx)
+        ky = 2 * np.pi * np.fft.fftfreq(grid.Ny, grid.Ly / grid.Ny)
+        k_perp_squared = kx[None, None, :] ** 2 + ky[None, :, None] ** 2
 
-        # Manual calculation
-        A_mag_sq = k_perp_squared * jnp.abs(state.A_parallel) ** 2
-        E_mag_manual = 0.5 * norm_factor * jnp.sum(
-            jnp.where(kx_middle, 2.0 * A_mag_sq, A_mag_sq)
-        ).real
+        def parseval(field):
+            full = np.fft.fftn(np.fft.irfftn(np.asarray(field), s=(grid.Nz, grid.Ny, grid.Nx)))
+            return 0.5 * np.sum(k_perp_squared * np.abs(full) ** 2) / (grid.Nx * grid.Ny)
 
-        phi_mag_sq = k_perp_squared * jnp.abs(state.phi) ** 2
-        E_kin_manual = 0.5 * norm_factor * jnp.sum(
-            jnp.where(kx_middle, 2.0 * phi_mag_sq, phi_mag_sq)
-        ).real
-
-        # Should match exactly (same calculation)
-        assert jnp.isclose(E_auto["magnetic"], E_mag_manual, rtol=1e-10), \
-            f"Magnetic energy mismatch: auto={E_auto['magnetic']}, manual={E_mag_manual}"
-        assert jnp.isclose(E_auto["kinetic"], E_kin_manual, rtol=1e-10), \
-            f"Kinetic energy mismatch: auto={E_auto['kinetic']}, manual={E_kin_manual}"
-
-        # Also check that energy values are reasonable (not zero, not too large)
-        assert E_auto["total"] > 0.0, "Total energy should be positive"
-        assert E_auto["total"] < 1.0, f"Total energy suspiciously large: {E_auto['total']}"
+        E = energy(state)
+        assert E["kinetic"] == pytest.approx(parseval(state.phi), rel=1e-5)
+        assert E["magnetic"] == pytest.approx(parseval(state.A_parallel), rel=1e-5)
 
     def test_energy_alfven_equipartition(self):
         """Test equipartition E_mag ≈ E_kin for Alfvén wave with precise check."""

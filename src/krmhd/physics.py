@@ -25,6 +25,7 @@ from krmhd.spectral import (
     enforce_hermitian,
     irfftn_batched,
     _rfft_paired_planes,
+    rfft_weights,
 )
 from krmhd.hermite import advance_in_place, compute_streaming_matrix, scratch_like, vary_like
 
@@ -735,33 +736,12 @@ def energy(state: KRMHDState) -> Dict[str, float]:
     diagnostics.hermite_moment_energy.
     """
     grid = state.grid
+    norm_factor = 1.0 / (grid.Nx * grid.Ny)
+    k_perp_squared = grid.kx[jnp.newaxis, jnp.newaxis, :]**2 + grid.ky[jnp.newaxis, :, jnp.newaxis]**2
+    weights = rfft_weights(grid.Nx)
 
-    Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-    N_perp = Nx * Ny
-    norm_factor = 1.0 / N_perp
-
-    kx_3d = grid.kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = grid.ky[jnp.newaxis, :, jnp.newaxis]
-
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == Nx // 2) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)  # All other positive kx values
-
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    phi_3d = 0.5 * (state.z_plus + state.z_minus)  # Shape: (Nz, Ny, Nx//2+1)
-    A_par_3d = 0.5 * (state.z_plus - state.z_minus)
-
-    phi_grad_squared = k_perp_squared * jnp.abs(phi_3d) ** 2
-    A_par_grad_squared = k_perp_squared * jnp.abs(A_par_3d) ** 2
-
-    E_kinetic = 0.5 * norm_factor * (
-        jnp.sum(jnp.where(kx_middle, 2.0 * phi_grad_squared, phi_grad_squared))
-    ).real
-    E_magnetic = 0.5 * norm_factor * (
-        jnp.sum(jnp.where(kx_middle, 2.0 * A_par_grad_squared, A_par_grad_squared))
-    ).real
-
+    E_kinetic = 0.5 * norm_factor * jnp.sum(weights * (k_perp_squared * jnp.abs(state.phi) ** 2))
+    E_magnetic = 0.5 * norm_factor * jnp.sum(weights * (k_perp_squared * jnp.abs(state.A_parallel) ** 2))
     E_total = E_magnetic + E_kinetic
 
     return {
