@@ -19,7 +19,7 @@ def _dealias_keep_1d(N: int, rfft: bool = False) -> Array:
     """Boolean 2/3-rule keep-mask along one periodic axis of N points: |n| <= (N-1)//3.
 
     n is the integer mode number in FFT ordering: [0, ..., N//2] on the rfft axis
-    (rfft=True, length N//2+1), [0, ..., N/2-1, -N/2, ..., -1] otherwise.
+    (rfft=True, length N//2+1), fftfreq(N)·N otherwise.
 
     Why 3|n| < N: a product of kept modes n1, n2 (|n1|, |n2| <= K) has
     |n1 + n2| <= 2K and aliases to n1 + n2 ∓ N, of magnitude >= N - 2K. That lands
@@ -37,7 +37,7 @@ def _dealias_keep_1d(N: int, rfft: bool = False) -> Array:
         n = jnp.arange(N // 2 + 1)
     else:
         idx = jnp.arange(N)
-        n = jnp.where(idx < N // 2, idx, idx - N)  # fftfreq ordering, integers
+        n = jnp.where(idx < (N + 1) // 2, idx, idx - N)
     return jnp.abs(n) <= n_keep
 
 
