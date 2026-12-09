@@ -1,47 +1,17 @@
-"""
-Time integration for KRMHD simulations using a mixed integrating-factor scheme.
+"""Time stepping for KRMHD: gandalf_step, its schemes, and the CFL timestep.
 
-This module implements the original GANDALF time-stepping algorithm from the thesis
-Chapter 2, Equations 2.13-2.19:
-- Integrating factor for linear propagation term (analytically exact)
-- RK2 (midpoint method) for Elsasser nonlinear terms
-- RK4 (Lawson form) for Hermite nonlinear terms
-- Exponential integration for dissipation
+Elsasser equations (thesis Eq. 2.12, physics.elsasser_rhs), with uncoupled
+linear terms (ξ⁺ uses ξ⁺, ξ⁻ uses ξ⁻):
+    ∂ξ±/∂t = NL± ± ikz·ξ± + η∇²ξ±
+The integrating factor e^(±ikz·t) integrates the linear term exactly (thesis
+§2.4, Eqs. 2.13-2.25). v_A never enters a step: in the thesis normalization
+τ_A = L_z/v_A = 1. The Hermite moments g (physics.g_rhs) are passive: they
+sample Φ and Ψ and do not feed back on ξ±.
 
-The integrating factor e^(±ikz*t) removes the stiff linear term. The Elsasser
-sector uses the midpoint RK2 update in the interaction picture (Lawson form):
-with w(s) = e^(∓ikz*s)·ξ±(s), dw/ds = e^(∓ikz*s)·NL, so each nonlinear
-increment is propagated by exactly one phase factor covering the remaining
-sub-interval. The passive Hermite sector uses a Lawson-form RK4 update for
-stable externally driven advection. It runs in the eigenbasis of the streaming
-matrix (the phase-velocity slices), where both the streaming factor and the
-perpendicular advection are diagonal (Issue #184).
-
-gandalf_step(scheme=...) selects the Hermite integrator. The default
-"imex_rk222" (ARS(2,2,2)) treats streaming and hyper-collisions implicitly.
-"imex_ars343" (ARS(3,4,3), Issue #166) does the same with a third-order
-pair and advances z± with the same explicit stages. Its explicit part is
-stable for advection, but once g streams the pair is not, and like
-imex_rk222 it needs hyper-collisions and hyper-resistivity (Issue #200).
-"lawson_rk4" is the integrating-factor path above.
-
-Example usage:
-    >>> grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-    >>> state = initialize_alfven_wave(grid, kz=1, amplitude=0.1)
-    >>> dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3)
-    >>> new_state = gandalf_step(state, dt, eta=0.01, v_A=1.0)
-
-Physics context:
-    The KRMHD equations in Elsasser form (thesis Eq. 2.12, UNCOUPLED linear terms):
-    - ∂ξ⁺/∂t - ikz*ξ⁺ = (1/k²⊥)[NL] + η∇²ξ⁺
-    - ∂ξ⁻/∂t + ikz*ξ⁻ = (1/k²⊥)[NL] + η∇²ξ⁻
-
-    Note: Linear terms are UNCOUPLED (ξ⁺ uses ξ⁺, ξ⁻ uses ξ⁻, not crossed).
-    The integrating factor e^(∓ikz*t) removes the linear propagation terms exactly.
-
-References:
-    - Thesis Chapter 2, §2.4 - GANDALF Algorithm
-    - Eqs. 2.13-2.25 - Integrating factor + RK2 timestepping
+gandalf_step documents the public contract and lists the schemes; each kernel
+documents its own algorithm. Every scheme applies _damping_factor (resistive
+and k_z) after the step; hyper-collisions sit in the IMEX operator L
+(hermite.imex_factor) or in _collision_factors.
 """
 
 import functools
@@ -77,38 +47,28 @@ from krmhd.hermite import (
 from krmhd.spectral import SpectralGrid3D, irfftn_batched
 
 
-# =============================================================================
-# Module Constants
-# =============================================================================
-
 # Closure for the unretained g_(M+1) (see hermite.compute_streaming_matrix).
 HermiteClosure = Literal["zero", "symmetric"]
 
-# Maximum safe damping rate threshold for exp() operations
-# Beyond this value, exp(-rate) underflows to zero (causes numerical issues)
-# Used for both hyper-resistivity and hyper-collision validation
+# Bounds on the normalized damping rates η·dt, η_z·dt and ν·dt (_validate_step_args):
+# ValueError from 50, RuntimeWarning from 20. A guard, not an underflow limit:
+# exp(-50) ≈ 2e-22 is a normal float32, which underflows only past a rate of 87.
 MAX_DAMPING_RATE_THRESHOLD = 50.0
-
-# Warning threshold for moderate damping rates (triggers RuntimeWarning)
 DAMPING_RATE_WARNING_THRESHOLD = 20.0
 
 
 class KRMHDFields(NamedTuple):
-    """
-    JAX-compatible lightweight container for KRMHD fields (hot path).
+    """JAX pytree of the Fourier-space fields for the jitted hot path; convert to and from KRMHDState at the boundary.
 
-    This is a PyTree-compatible structure for JIT compilation.
-    Use this in inner loops; convert to/from KRMHDState at boundaries.
-
-    All fields are in Fourier space. z± have shape [Nz, Ny, Nx//2+1]. g is
-    moment-major, [M+1, Nz, Ny, Nx//2+1], so that each moment is a contiguous
-    3D field for the batched FFTs and the sweeps along m; KRMHDState.g keeps
-    the moment last.
+    z± are [Nz, Ny, Nx//2+1]. g is moment-major, [M+1, Nz, Ny, Nx//2+1], so each
+    moment is a contiguous 3D field for the batched FFTs and the sweeps along m;
+    KRMHDState.g keeps the moment last. time is a Python float at the public API
+    and a traced scalar inside jit.
     """
     z_plus: Array
     z_minus: Array
-    g: Array  # Shape: [M+1, Nz, Ny, Nx//2+1]
-    time: float  # Python float at public API; JAX Array inside JIT context
+    g: Array
+    time: float
 
 
 def _fields_from_state(state: KRMHDState) -> KRMHDFields:
@@ -161,10 +121,9 @@ def validate_mesh(mesh: Mesh | None, scheme: str, M: int, Nz: int) -> None:
 
 
 def _state_from_fields(fields: KRMHDFields, state_template: KRMHDState) -> KRMHDState:
-    """Reconstruct KRMHDState from JAX fields (validates at boundary).
+    """Rebuild a KRMHDState from fields (Pydantic validation at the boundary).
 
-    This function MUST remain outside any jit-compiled scope because
-    float() materializes a JAX scalar into a Python float for Pydantic.
+    Must stay outside jit: float(fields.time) materializes a traced scalar.
     """
     return KRMHDState(
         z_plus=fields.z_plus,
@@ -198,12 +157,7 @@ def _krmhd_rhs_jit(
     Nx: int,
     closure: str = "zero",
 ) -> KRMHDFields:
-    """
-    JIT-compiled RHS function operating on lightweight KRMHDFields.
-
-    This is the hot-path function that gets JIT-compiled for performance.
-    All array operations happen here with no Pydantic overhead.
-    """
+    """Jitted body of krmhd_rhs on KRMHDFields. v_A and nu are unused."""
     dz_plus_dt, dz_minus_dt, grads = elsasser_rhs(
         fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx
     )
@@ -229,37 +183,16 @@ def krmhd_rhs(
     v_A: float,
     closure: HermiteClosure = "zero",
 ) -> KRMHDState:
-    """
-    Compute time derivatives for all KRMHD fields.
+    """Time derivatives of z± and g at state, as a KRMHDState with time 0.
 
-    This is a thin wrapper that converts KRMHDState to lightweight KRMHDFields,
-    calls the JIT-compiled RHS function, and converts back.
-
-    Currently implements:
-    - Elsasser fields: z⁺, z⁻ (Alfvénic sector)
-    - g: Hermite moments (Issues #22-24, #49 - fully implemented!)
-
-    Args:
-        state: Current KRMHD state with all fields
-        eta: Resistivity coefficient for dissipation
-        v_A: Alfvén velocity (for normalization)
-        closure: Hermite closure for g_(M+1), "zero" (default) or "symmetric"
-
-    Returns:
-        KRMHDState with time derivatives (time field set to 0.0)
-
-    Example:
-        >>> state = initialize_alfven_wave(grid, M=20, kz_mode=1)
-        >>> derivatives = krmhd_rhs(state, eta=0.01, v_A=1.0)
-
-    Performance:
-        The inner computation is JIT-compiled via _krmhd_rhs_jit().
-        Conversion overhead is minimal (boundary operation only).
+    z±: physics.elsasser_rhs, with plain resistivity η∇²ξ± (the full 3D
+    Laplacian, not the normalized hyper-resistivity of the steppers). g:
+    physics.g_rhs, without collisions (state.nu is not read). v_A is unused
+    (τ_A = 1). closure: "zero" or "symmetric" for g_(M+1).
     """
     grid = state.grid
     fields = _fields_from_state(state)
 
-    # Call JIT-compiled kernel
     deriv_fields = _krmhd_rhs_jit(
         fields,
         grid.kx,
@@ -278,29 +211,19 @@ def krmhd_rhs(
         closure=closure,
     )
 
-    # Convert back to KRMHDState (Pydantic validation at boundary)
     return _state_from_fields(deriv_fields, state)
 
 
-# =============================================================================
-# GANDALF Integrating Factor + RK2 Timestepping (Thesis Eq. 2.13-2.19)
-# =============================================================================
-
-
 def _apply_moment_matrix(g: Array, A: Array) -> Array:
-    """
-    Replace g_m by Σ_n A[m, n]·g_n at every Fourier point, for moment-major g [M+1, ...].
+    """g_m → Σ_n A[m, n]·g_n at every Fourier point, for moment-major g [M+1, ...].
 
-    A = P⁻¹ projects the Hermite moments onto the slices, the eigenvectors of
-    the streaming matrix T = P·diag(λ)·P⁻¹ (hermite.compute_streaming_eigensystem),
-    and A = P projects back. Passing P with its rows scaled by per-moment
-    factors applies those factors (the hyper-collisions) in the same matmul.
-
-    A must be real (the Lawson kernel checks this). It is applied to the
-    real and imaginary parts of g separately, which takes half the flops of a
-    complex matmul, and each slice stays the transform of a real field.
-    Precision.HIGHEST keeps float32 runs off reduced-precision (TF32) matmul
-    paths on GPUs.
+    A = P⁻¹ projects the moments onto the slices, the eigenvectors of the
+    streaming matrix T = P·diag(λ)·P⁻¹ (hermite.compute_streaming_eigensystem);
+    A = P projects back, and P with its rows scaled by per-moment factors also
+    applies those factors (the hyper-collisions). A must be real: it acts on
+    Re g and Im g separately, half the flops of a complex matmul, and each slice
+    stays the transform of a real field. Precision.HIGHEST keeps float32 off
+    reduced-precision (TF32) matmuls on GPUs.
     """
     hi = jax.lax.Precision.HIGHEST
     return jax.lax.complex(
@@ -310,11 +233,9 @@ def _apply_moment_matrix(g: Array, A: Array) -> Array:
 
 
 def _apply_moment_matrix_in_place(g: Array, A: Array) -> Array:
-    """
-    _apply_moment_matrix one k_z plane at a time, for large g (Issue #186).
+    """_apply_moment_matrix one k_z plane at a time, in place, for large g (Issue #186).
 
-    Each plane g[:, iz] is overwritten in place, so the matmul needs one plane
-    of workspace instead of a second g-sized array.
+    The matmul then needs one plane of workspace instead of a second g.
     """
 
     def plane(iz: Array, g: Array) -> Array:
@@ -335,38 +256,23 @@ def _slice_advection_rhs(
     Ny: int,
     Nx: int,
 ) -> Array:
-    """
-    Explicit Hermite right-hand side in the slice basis, for a group of slices.
+    """Explicit Hermite right-hand side in the slice basis, for a group of slices.
 
-    Physics: the Hermite hierarchy (physics.g_rhs) reads
-        ∂g/∂t = -{Φ, g} - √β_i (∂z + {Ψ, ·})(T g),
-    with T the streaming matrix (hermite.compute_streaming_matrix, including
-    the (1 - 1/Λ) coupling and the closure). T acts on the moment index and
-    the Poisson bracket on space, so they commute. In the eigenbasis of T,
-    h = P⁻¹g, the explicit (perpendicular) part is therefore diagonal: slice j
-    is a passive scalar advected by the stream function Φ + √β_i λ_j Ψ,
+    physics.g_rhs reads ∂g/∂t = -{Φ, g} - √β_i (∂z + {Ψ, ·})(T g), with T the
+    streaming matrix (hermite.compute_streaming_matrix, with Λ and the closure).
+    T acts on m and the bracket on space, so they commute, and in the eigenbasis
+    h = P⁻¹g of T the perpendicular part is diagonal: slice j is a passive scalar
+    advected by Φ + √β_i λ_j Ψ,
         N_j(h) = -{Φ + √β_i λ_j Ψ, h_j}.
-    The streaming part -i√β_i k_z λ_j h_j is diagonal too and is integrated
-    exactly by the Lawson integrating factor in _gandalf_step_lawson_rk4_jit.
+    The streaming part -i√β_i k_z λ_j h_j is diagonal too;
+    _gandalf_step_lawson_rk4_jit integrates it exactly.
 
-    Cost: the gradients of Φ and Ψ (physics.PhiPsiGradients) are shared by
-    all slices; each slice then needs ∂x h_j and ∂y h_j (2 inverse
-    FFTs) and one forward FFT of its bracket, batched over the group. The
-    Hermite-basis RHS needs 6 FFTs per moment instead (two brackets per
-    moment).
+    grads: real-space ∇Φ, ∇Ψ (physics.PhiPsiGradients), shared by all slices.
+    h: [C, Nz, Ny, Nx//2+1]. slice_speeds: √β_i λ_j [C], real. Each slice costs
+    2 inverse FFTs and 1 forward, batched over the group, as a moment of
+    physics.g_rhs does.
 
-    Args:
-        grads: Real-space (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ) (physics.PhiPsiGradients)
-        h: Slices in Fourier space, moment-major [C, Nz, Ny, Nx//2+1]
-        slice_speeds: √β_i λ_j, the coefficient of Ψ in slice j's stream
-            function [C] (real)
-        kx, ky: Wavenumber arrays
-        dealias_mask: 2/3 dealiasing mask [Nz, Ny, Nx//2+1]
-        Nz, Ny, Nx: Grid dimensions (static)
-
-    Returns:
-        ∂h/∂t from perpendicular advection, dealiased, with the k = 0 mode of
-        every slice set to zero (as in physics.g_rhs).
+    Returns ∂h/∂t, dealiased, with the k = 0 mode of every slice zero.
     """
     dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
@@ -417,122 +323,59 @@ def _gandalf_step_lawson_rk4_jit(
     hermite_chunk: int | None = None,
     mesh: Mesh | None = None,
 ) -> KRMHDFields:
-    """
-    JIT-compiled mixed integrating-factor timestepper (scheme="lawson_rk4").
+    """Jitted scheme="lawson_rk4": integrating factor, midpoint RK2 for z±, Lawson-RK4 for g.
 
-    Implements thesis Equations 2.13-2.25:
-    1. Elsasser half-step: Apply integrating factor and advance with initial RHS
-    2. Elsasser midpoint: Compute midpoint nonlinear terms
-    3. Hermite RK4: Advance passive Hermite moments in Lawson form
-    4. Full step: Use midpoint/RK4 updates for final state
-    5. Apply dissipation exactly using exponential factors
+    Thesis Eqs. 2.13-2.25. z± take _elsasser_midpoint. g takes classical RK4 in
+    the interaction picture, since the midpoint update amplifies every advected
+    mode (|R(iy)|² = 1 + y⁴/4). Resistive and k_z damping (_damping_factor) and
+    hyper-collisions (_collision_factors) are exact exponential factors applied
+    after the stages.
 
-    The integrating factor e^(±ikz*dt) handles the linear propagation term
-    ∓ikz*ξ∓ analytically, removing stiffness. The Elsasser sector keeps the
-    original midpoint RK2 update, while the passive Hermite sector uses a
-    classical RK4 update in the interaction picture to avoid the unconditional
-    midpoint-instability for externally advected Hermite modes.
+    Slice basis (Issue #184): g is advanced in the eigenbasis of the streaming
+    matrix, T = P·diag(λ)·P⁻¹, where both the streaming factor
+    exp(-i√β_i k_z λ_j t) and the advection (_slice_advection_rhs) are diagonal.
+    The step projects g onto the slices once, runs the four stages there
+    (_lawson_rk4_step), and projects back once with the hyper-collision factors
+    folded into P. Per step: two Elsasser evaluations (physics.elsasser_nonlinear,
+    which also give ∇Φ and ∇Ψ at t and t + dt/2), ∇Φ and ∇Ψ at t + dt, 3 FFTs per
+    slice per stage batched over the slices, and 2 dense (M+1)² matmuls. The
+    compile time does not grow with M. At M = 0 (pure fluid) g is only damped
+    and dealiased.
 
-    Slice basis (Issue #184): the Hermite sector is advanced in the eigenbasis
-    of the streaming matrix, T = P·diag(λ)·P⁻¹. There the streaming
-    integrating factor exp(-i√β_i k_z λ_j t) is diagonal, and so is the
-    explicit term: slice j is advected by Φ + √β_i λ_j Ψ (see
-    _slice_advection_rhs). The step projects g onto the slices once, runs the
-    four RK4 stages there, and projects back once, folding the hyper-collision
-    factors into the back-projection. The Hermite-basis form of the same scheme
-    rotated into and out of the eigenbasis at every stage (10 dense (M+1)²
-    matmuls per step) and evaluated the right-hand side moment by moment (6
-    FFTs per moment per stage, a graph unrolled M+1 times). The slice form
-    makes 2 matmuls and 3 FFTs per slice per stage, batched over slices, and
-    adds each RK4 stage into the result as soon as it is computed. It is the
-    same scheme: the two forms agree to round-off.
+    Memory (Issue #186): all at once, the step holds about six g-sized
+    temporaries. When hermite.advance_in_place(g), or hermite_chunk < M+1, it
+    runs in place: the projections go one k_z plane at a time, and each group of
+    hermite_chunk slices (default one) runs all four stages and is written back
+    to the moment slots it came from. One g-sized array then holds g, the slices
+    and g^(n+1) in turn, and the other temporaries do not grow with M: about
+    twenty real-space fields, ∇Φ and ∇Ψ at the three stage times, and one
+    group's stage arrays.
 
-    Memory (Issue #186): small g goes through all at once, and the step then
-    holds about six g-sized temporaries. When hermite.advance_in_place(g)
-    (the all-at-once step does not fit the device), or hermite_chunk is smaller
-    than M+1, the step runs in place instead: the projections go one k_z
-    plane at a time, and because the slices are independent, each group of
-    hermite_chunk slices (default one) runs all four stages and is written
-    back to the moment slots it was read from. One g-sized array then holds
-    g, the slices and g^(n+1) in turn, and the other temporaries do not grow
-    with M: about twenty real-space fields, the gradients of Φ and Ψ at the
-    three stage times and the stage arrays of one group.
+    The eigensystem must be
+    - real, so that each slice is the transform of a real field (the real FFTs
+      of _slice_advection_rhs). T has complex eigenvalues at some Λ < 1; a
+      complex eigensystem raises ValueError at trace time.
+    - well conditioned: the step loses about cond(P)·eps. cond(P) ≈ 1.4 at
+      Λ = √5 for every M ≤ 768. For odd M it grows like (Λ - 1)^(-1/2) as Λ → 1
+      (about 10 at Λ = 1.01, 100 at Λ = 1.0001). At Λ = 1 with odd M, T is
+      defective (λ = 0 is a double root with one eigenvector), cond(P) ≥ 4e14,
+      and compute_streaming_eigensystem raises for cond(P) > 1e3 (Issue #192).
+      Use an IMEX scheme there, or Λ ≠ 1.
 
-    Conditions on the eigensystem:
-    - It must be real. Each slice is then the transform of a real field, which
-      the real FFTs of _slice_advection_rhs assume. A complex eigensystem
-      (T has complex eigenvalues for Λ < 1) raises a ValueError at trace time.
-    - It must be well conditioned: the step loses about cond(P)·eps. cond(P)
-      ≈ 1.4 at Λ = √5 for every M ≤ 768. For odd M, cond(P) grows like
-      (Λ - 1)^(-1/2) as Λ → 1 (about 10 at Λ = 1.01 and 100 at Λ = 1.0001). At
-      Λ = 1 with odd M, T is defective (λ = 0 is a double root with one
-      eigenvector) and cond(P) is 4e14 or more, so compute_streaming_eigensystem
-      raises a ValueError for cond(P) > 1e3 (Issue #192). Use an IMEX scheme
-      there, or Λ ≠ 1.
+    At M = 1 the step integrates the T of the zero closure, (Tg)_1 = T[1,0]·g_0,
+    as _krmhd_rhs_jit and the IMEX schemes do (Issue #193).
 
-    At M = 1 the step integrates the system defined by T with the zero
-    closure, (Tg)_1 = T[1,0]·g_0, as _krmhd_rhs_jit and the IMEX schemes do
-    (Issue #193).
-
-    Args:
-        fields: Current KRMHD fields
-        dt: Timestep
-        kx, ky, kz: Wavenumbers
-        dealias_mask: 2/3 dealiasing mask
-        eta: Resistivity (or hyper-resistivity coefficient)
-        v_A: Alfvén velocity
-        beta_i: Ion plasma beta
-        nu: Collision frequency (or hyper-collision coefficient)
-        Lambda: Kinetic closure parameter (enters through the eigensystem of T)
-        M: Number of Hermite moments
-        Nz, Ny, Nx: Grid dimensions (static)
-        hyper_r: Hyper-resistivity order (default: 1)
-            - r=1: Standard resistivity -ηk⊥² (default, backward compatible)
-            - r=2: Moderate hyper-resistivity -ηk⊥⁴ (recommended for most cases)
-            - r=4: Strong hyper-resistivity -ηk⊥⁸ (expert use, requires small eta)
-            - r=8: Maximum hyper-resistivity -ηk⊥¹⁶ (expert use, requires tiny eta)
-        hyper_n: Hyper-collision order (default: 1)
-            - n=1: Standard collision -νm (default, backward compatible)
-            - n=2: Moderate hyper-collision -νm² (recommended for most cases)
-            - n=3: Strong hyper-collision -νm³ (matches original GANDALF alpha_m=3)
-            - n=4: Very strong hyper-collision -νm⁴ (expert use, requires small nu)
-            - n=6: Thesis Figure 3.3 benchmark value for strong high-m damping
-        eta_z: Parallel (kz) hyper-resistivity coefficient (default: 0.0, disabled).
-            Post-step multiplicative damping exp(-η_z·(kz²/kz²_max)^rz·dt) applied
-            to ξ± AND all Hermite moments, with kz_max at the 2/3 dealias boundary
-            (idz_max = (Nz-1)//3). Matches original GANDALF dampz
-            (damping_kernel.cu:4-33, applied every step in timestep.cu:94-108).
-        hyper_rz: Parallel hyper-resistivity order (default: 1, static)
-            - rz=1: Standard parallel dissipation ∝ kz²
-            - rz=2: Moderate parallel hyper-dissipation ∝ kz⁴
-            - rz=4, 8: Sharper parallel cutoffs (expert use)
-        streaming_eigenvalues: Eigenvalues λ of the streaming matrix T (from
-            compute_streaming_eigensystem). Must be provided — None default is
-            only for Python syntax (keyword after default args).
-        streaming_P_T: Transposed right eigenvector matrix P.T.
-        streaming_P_inv_T: Transposed inverse eigenvector matrix P_inv.T.
-        closure: Hermite closure (static). It enters only through the
-            eigensystem of T passed in, which gandalf_step builds for it.
-        hermite_chunk: Slices advanced together in place (static). None
-            (default): one slice at a time when hermite.advance_in_place(g),
-            all at once otherwise.
-            With a mesh, both apply to each device's share of g and slices.
-            Results do not depend on it beyond round-off.
-        mesh: One-axis jax.sharding.Mesh to shard the slices over (static;
-            Issue #191). None (default): one device. With a mesh, g is
-            sharded along k_z and z± are replicated, in and out; see
-            _lawson_rk4_step. Needs M >= 1 and Nz divisible by the mesh size
-            (validate_mesh).
-
-    Returns:
-        Updated KRMHDFields after full timestep
-
-    Note:
-        Per step: two Elsasser evaluations (physics.elsasser_nonlinear, which
-        also give ∇Φ and ∇Ψ at t and t + dt/2), ∇Φ and ∇Ψ at t + dt, and four
-        Hermite stages in the slice basis, each stage one batched advection
-        per group of slices. For M = 0 (pure fluid) the Hermite sector is only
-        damped and dealiased, as before.
+    v_A is unused. Lambda and closure enter only through the eigensystem:
+    streaming_eigenvalues, streaming_P_T = P.T and streaming_P_inv_T = P⁻¹.T, from
+    compute_streaming_eigensystem. They are required; the None defaults only
+    satisfy Python syntax.
+    hermite_chunk (static): slices advanced together in place. None: one at a
+    time when hermite.advance_in_place(g), all at once otherwise. Results agree
+    to round-off.
+    mesh (static; Issue #191): one-axis Mesh to shard the slices over, with g
+    split along k_z and z± replicated, in and out (see _lawson_rk4_step;
+    validate_mesh checks M ≥ 1 and Nz divisible by its size). hermite_chunk and
+    the in-place test then apply to each device's share.
     """
     step = partial(
         _lawson_rk4_step, M=M, Nz=Nz, Ny=Ny, Nx=Nx, hyper_r=hyper_r, hyper_n=hyper_n,
@@ -551,17 +394,20 @@ def _gandalf_step_lawson_rk4_jit(
 
 
 def _collision_factors(M: int, nu: float, hyper_n: int, dt: float, dtype) -> Array:
-    """Hyper-collision factors exp(-ν·(m/M)^n·dt) for m ≥ 2 and 1 for m = 0, 1, [M+1].
+    """Hyper-collision factors exp(-ν·(m/M)^n·dt) for m ≥ 2 and 1 for m = 0, 1; shape [M+1], needs M ≥ 2.
 
-    The Lawson steps fold them into the back-projection from the slices
-    (see the collision comments in _lawson_rk4_step). M ≥ 2.
+    Thesis Eqs. 2.24-2.25 (Lenard-Bernstein operator, Eq. 2.5), normalized by M
+    as the original GANDALF's alpha_m (timestep.cu:111): the rate at m = M is
+    ν·dt for any M and n. The exponent is n, not 2n. m = 0 and 1 are exempt
+    (particle number and momentum). The Lawson steps fold the factors into the
+    back-projection from the slices.
     """
-    moment_indices = jnp.arange(M + 1, dtype=dtype)  # [0, 1, 2, ..., M]
+    moment_indices = jnp.arange(M + 1, dtype=dtype)
     collision_damping_rate = nu * ((moment_indices / M) ** hyper_n)
     return jnp.where(
         moment_indices >= 2,
-        jnp.exp(-collision_damping_rate * dt),  # m≥2: hyper-collision damping
-        1.0,  # m=0,1: no collision (conserves particles and momentum)
+        jnp.exp(-collision_damping_rate * dt),
+        1.0,
     )
 
 
@@ -578,8 +424,7 @@ def _damping_factor(
     eta_z: float,
     hyper_rz: int,
 ) -> Array:
-    """
-    The post-step damping of z± and of every g_m, one factor [Nz, Ny, Nx//2+1].
+    """The post-step damping of z± and of every g_m, one factor [Nz, Ny, Nx//2+1].
 
     Hyper-resistivity exp(-η·(k⊥²/k⊥²_max)^r·dt) (thesis Eqs. 2.23-2.24), with
     k⊥_max at the 2/3 boundary, idmax = (N-1)//3, as the original GANDALF
@@ -701,19 +546,16 @@ def _lawson_rk4_step(
     hermite_chunk: int | None,
     mesh: Mesh | None,
 ) -> KRMHDFields:
-    """
-    The step of _gandalf_step_lawson_rk4_jit (see there), on one device or on
-    one device of a mesh.
+    """The step of _gandalf_step_lawson_rk4_jit (see there), on one device or on one device of a mesh.
 
     With a mesh (Issue #191) it runs inside shard_map. fields.g is then this
-    device's k_z planes, [M+1, Nz/D, Ny, Nx//2+1] for D devices, and every
-    other input is whole. The device computes the Elsasser update and the
-    gradients of Φ and Ψ itself, since every slice needs them whole. It
-    projects its planes onto all the slices, then one all-to-all gives it all
-    k_z planes of its own ⌈(M+1)/D⌉ slices (zero slices pad M + 1 to a
-    multiple of D). It advances those slices, and a second all-to-all and the
-    back-projection return its k_z planes of g^(n+1). These two all-to-alls are
-    the step's only communication.
+    device's k_z planes, [M+1, Nz/D, Ny, Nx//2+1] for D devices, and every other
+    input is whole. The device computes the Elsasser update and ∇Φ, ∇Ψ itself,
+    since every slice needs them whole. It projects its planes onto all the
+    slices, then one all-to-all gives it all k_z planes of its own ⌈(M+1)/D⌉
+    slices (zero slices pad M + 1 to a multiple of D). It advances those slices,
+    and a second all-to-all and the back-projection return its k_z planes of
+    g^(n+1). These two all-to-alls are the step's only communication.
     """
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
@@ -726,8 +568,7 @@ def _lawson_rk4_step(
     uniform_damping = damping * dealias_mask
 
     if M == 0:
-        # Static branch: M is in static_argnames. For M = 0 (pure fluid RMHD)
-        # the Hermite RHS is identically zero and g is only damped.
+        # Static branch. Pure fluid: the Hermite RHS is zero.
         g_new = fields.g * uniform_damping
     else:
         P = streaming_P_T.T
@@ -769,8 +610,7 @@ def _lawson_rk4_step(
             #   h^(n+1) = E²·h + dt/6·(E²·k1 + 2E·k2 + 2E·k3 + k4)
             # Stages 2 and 3 share the Elsasser midpoint state because the
             # Hermite hierarchy is passive: g samples Φ and Ψ but does not feed
-            # back on the Alfvénic sector. Each stage is added into `acc` as
-            # soon as it is computed.
+            # back on the Alfvénic sector.
             k = advect(grads_n, h)
             acc = E_half * E_half * (h + (dt / 6.0) * k)
             k = advect(grads_half, E_half * (h + (dt / 2.0) * k))
@@ -781,19 +621,10 @@ def _lawson_rk4_step(
             acc = acc + (dt / 6.0) * k
             return acc * uniform_damping[jnp.newaxis, :, :, :]
 
-        # Collisional damping (thesis Eq. 2.24-2.25), diagonal in m, applied in
-        # the back-projection g_m = c_m Σ_j P[m, j] h_j.
-        # Physics: Lenard-Bernstein collision operator (thesis Eq. 2.5)
-        # Original GANDALF normalization: exp(-ν·(m/M)^n·dt) (timestep.cu:111, alpha_m parameter)
-        # This makes the overflow constraint resolution-independent: ν·dt < 50 (not ν·M^n·dt!)
-        # IMPORTANT: Unlike spatial hyper-dissipation which uses k^(2r) due to ∇² ~ k²,
-        #            moment collisions use just m^n to match original GANDALF alpha_m parameter
-        #   Standard (n=1): g_m → g_m * exp(-ν·(m/M)·δt)
-        #   Hyper (n>1):    g_m → g_m * exp(-ν·(m/M)^n·δt)
-        # Conservation: m=0 (particle number) and m=1 (momentum) are exempt from collisions
-        # Note: gandalf_step() wrapper enforces M>=2 only when nu>0.
+        # Hyper-collisions (_collision_factors), diagonal in m, in the
+        # back-projection g_m = c_m Σ_j P[m, j] h_j. Static branch: (m/M)^n
+        # needs M >= 2, which gandalf_step requires only when nu > 0.
         if M >= 2:
-            # Static branch: collision damping requires M>=2 to avoid division by zero in (m/M)^n
             P = P * _collision_factors(M, nu, hyper_n, dt, P.dtype)[:, jnp.newaxis]
 
         # The slices this device advances: all M + 1 on one device. On a mesh
@@ -831,9 +662,7 @@ def _lawson_rk4_step(
             g_new = _apply_moment_matrix(exchange(rk4(h, lam_own), 1, 0), P)
         else:
             # One g-sized buffer holds g, then the slices, then g^(n+1)
-            # (Issue #186); on a mesh each all-to-all needs a second one. The
-            # slices are independent, so each group runs all four stages and
-            # goes back to the moment slots it came from.
+            # (Issue #186); on a mesh each all-to-all needs a second one.
 
             def advance(g: Array, j0: Array | int, size: int) -> Array:
                 h = jax.lax.dynamic_slice_in_dim(g, j0, size)
@@ -863,29 +692,17 @@ def _lawson_rk4_step(
     )
 
 
-# =============================================================================
-# IMEX-RK222 Hermite Integrator (Issue #137)
-# =============================================================================
-
-# Public allow-list of integrator schemes accepted by gandalf_step().
-# `Scheme` is the single source of truth; `SUPPORTED_SCHEMES` is the
-# runtime-introspectable frozenset derived from it so adding a new
-# integrator is a one-line edit.
+# The schemes gandalf_step accepts; SUPPORTED_SCHEMES is derived from Scheme.
 Scheme = Literal["imex_rk222", "imex_ars343", "lawson_rk4", "lawson_rk4_multirate"]
 SUPPORTED_SCHEMES: frozenset[str] = frozenset(get_args(Scheme))
 
-# ARS(2,2,2) implicit-stage coefficient and stage-2 explicit scaling (Python floats).
-# Note delta is NEGATIVE (~ -0.7071); the dt*delta*N_1 contribution in
-# stage B's RHS therefore *subtracts* the initial-state nonlinear evaluation.
-# This is correct per Ascher-Ruuth-Spiteri 1997 Table IV.
-_IMEX_GAMMA: float = (2.0 - math.sqrt(2.0)) / 2.0        # gamma = (2 - sqrt(2))/2
-_IMEX_DELTA: float = 1.0 - 1.0 / (2.0 * _IMEX_GAMMA)     # delta = 1 - 1/(2*gamma) ~ -0.7071
+# ARS(2,2,2) γ and δ (Ascher-Ruuth-Spiteri 1997, Table IV). δ ≈ -0.7071 is
+# negative, so stage B subtracts dt·|δ|·N_1, as the tableau says.
+_IMEX_GAMMA: float = (2.0 - math.sqrt(2.0)) / 2.0
+_IMEX_DELTA: float = 1.0 - 1.0 / (2.0 * _IMEX_GAMMA)
 
-# Sentinel passed as nu to _krmhd_rhs_jit on the IMEX path. Hyper-collisional
-# damping is folded into the implicit operator L (hermite.imex_factor), so
-# the explicit RHS must NOT double-count it.
-# Using this named constant makes the "deliberately zero" intent readable at
-# every call site (otherwise a bare literal `0.0` looks like a mistake).
+# nu on the IMEX paths' _krmhd_rhs_jit calls. _krmhd_rhs_jit ignores nu (g_rhs
+# has no collisions); the name records that collisions live in L.
 _NU_IN_IMPLICIT_OPERATOR: float = 0.0
 
 
@@ -915,18 +732,14 @@ def _gandalf_step_imex222_jit(
     hyper_rz: int = 1,
     closure: str = "zero",
 ) -> KRMHDFields:
-    """
-    JIT-compiled IMEX-RK222 (Ascher-Ruuth-Spiteri 1997, ARS(2,2,2)) stepper.
+    """Jitted scheme="imex_rk222": ARS(2,2,2) for g (Ascher, Ruuth, Spiteri 1997; Issue #137), midpoint RK2 for z±.
 
-    Linear Hermite streaming and hyper-collisional damping are treated
-    implicitly via a tridiagonal solve along m per Fourier point
-    (hermite.imex_factor, hermite.imex_solve); the Poisson-bracket nonlinear
-    advection is treated explicitly. Elsasser z+/z- take lawson_rk4's
-    integrating-factor RK2 midpoint step (_elsasser_midpoint).
+    g: streaming and hyper-collisions, L, are implicit, a tridiagonal solve along
+    m per Fourier point (Issue #187: hermite.imex_factor factors it in O(M·Nz)
+    each step, hermite.imex_solve makes two O(M) sweeps). The advection N is
+    explicit. z±: _elsasser_midpoint, as in lawson_rk4.
 
-    Butcher tableau (γ=(2-√2)/2 ≈ 0.2929, δ=1-1/(2γ) ≈ -0.7071; see Ascher,
-    Ruuth, Spiteri 1997, Table IV). Below "g" in the Hermite field and "γ"
-    the tableau coefficient are distinct — tableau rows use γ, not g:
+    Tableau (γ = (2-√2)/2 ≈ 0.2929, δ = 1 - 1/(2γ) ≈ -0.7071; ARS Table IV):
 
         Implicit A:          Explicit Ã:
           c  |                c  |
@@ -936,62 +749,36 @@ def _gandalf_step_imex222_jit(
           --------------------    --------------------
              | 0   1-γ   γ         | δ    1-δ    0
 
-    The tableau has three stages, but stage 1 is trivial (c=0, A[0,*]=0)
-    so g^(1) = g^n, and N(g^(1)) = N(g^n). This kernel implements the two
-    non-trivial stages directly:
+    Stage 1 is trivial (its value is g^n), so the kernel solves two stages:
 
-        Stage A (tableau stage 2, c=γ):
-            (I - dt·γ·L) g^(1) = g^n + dt·γ·N(g^n, z±^n)
-        Stage B (tableau stage 3, c=1):
-            (I - dt·γ·L) g^(n+1) = g^n
-                + dt·(1-γ)·L·g^(1)
-                + dt·δ·N(g^n, z±^n)
-                + dt·(1-δ)·N(g^(1), z±^(γ))
+        A (c = γ):  (I - dt·γ·L) g^(1)   = g^n + dt·γ·N(g^n, z±^n)
+        B (c = 1):  (I - dt·γ·L) g^(n+1) = g^n + dt·(1-γ)·L·g^(1)
+                        + dt·δ·N(g^n, z±^n) + dt·(1-δ)·N(g^(1), z±^(γ))
 
-    where z±^(γ) = e^(±ikz·γ·dt)·[z±^n + γ·dt·NL±^n] is the Lawson
-    predictor to t+γ·dt.
+    Both share γ, so one factorization, built here so that dt may be traced,
+    serves both solves. z±^(γ) = e^(±ikz·γ·dt)·[z±^n + γ·dt·NL±^n] (_lawson_euler)
+    is the explicit tableau's stage-2 row applied to z±, so stage B samples z±
+    at t + γ·dt, the time of g^(1), and its fields carry that time (Issue #158).
+    Sampling z± at t + dt/2 drops the coupled g-z± trajectory to first order
+    (test_imex222_coupled_g_zpm_second_order).
 
-    The factors of (I - dt·γ·L) are built inside this kernel from
-    (kz, dt, beta_i, nu, Lambda, hyper_n, closure), so dt may be traced.
-    Hyper-collisional damping is folded into L; the exponential collision
-    factor is therefore NOT applied here.
+    Per step: the Elsasser terms at t and t + dt/2, ∇Φ and ∇Ψ at t + γ·dt, and
+    the Hermite RHS twice at 3 FFTs per moment each (Issue #141).
 
-    Parallel (kz) hyper-dissipation (eta_z, hyper_rz): applied post-step as
-    exp(-eta_z*(kz^2/kz_max^2)^hyper_rz*dt) to z+/-, and to all Hermite
-    moments, with kz_max at the 2/3 dealias boundary (idz_max = (Nz-1)//3).
-    Matches original GANDALF dampz (damping_kernel.cu:4-33, applied every
-    step in timestep.cu:94-108) and is applied at the same point as in the
-    Lawson kernel so the two schemes stay equivalent. Default eta_z=0.0 is
-    an exact no-op.
+    Stability: the explicit part has |R(iy)|² = 1 + y⁴/4, so it amplifies every
+    advected mode at every dt; it stays bounded only when hyper-collisions and
+    hyper-resistivity damp faster (Issue #166; see compute_cfl_timestep).
 
-    Known limitation — resistivity splitting:
-        Resistive damping on g is applied as an exponential post-step factor
-        exp(-eta*(k_perp^2/k_perp_max^2)^r*dt), identical to the Lawson path.
-        This is a 1st-order Strang-style operator split with the IMEX solve —
-        the combined scheme is formally 2nd-order for the streaming +
-        collision block and 1st-order for the streaming + resistivity
-        interaction. For eta*dt*|k_perp|^(2r) << 1 (the typical turbulence
-        regime), the extra splitting error is negligible.
+    Dissipation: _post_step_dissipation, the Lawson kernels' post-step factor, a
+    first-order split. The factor is a scalar at each k, so it commutes with L and the
+    phases; the split error comes from the nonlinear terms and stays small while
+    η·dt·(k⊥/k⊥_max)^(2r) ≪ 1.
 
-    Memory (Issue #186): when hermite.advance_in_place(g), g_rhs goes through
-    the moments in groups of eight and imex_solve one k_z plane at a time, each
-    in place. The stage-B right-hand side absorbs N_1 before N_2 is computed,
-    and g_rhs adds N_2 into it group by group, so N_2 never exists whole. On an
-    A100 the compiled step then holds 4.6 copies of g (arguments, output and
-    temporaries) instead of 7.0.
-
-    z+/- coupling time (Issue #158):
-        Stage B evaluates N(g^(1), z+/-^(γ)) with z+/- sampled at t+γ·dt,
-        the same time as g^(1). z+/-^(γ) comes from an interaction-picture
-        (Lawson) forward-Euler predictor over [0, γ·dt]. That is the
-        explicit tableau's own stage-2 update applied to z+/-. Before #158,
-        stage B reused the Elsasser midpoint at t+dt/2. That left a local
-        error of O(dt²·(1/2-γ)·∂_t z·∂N/∂z), so the coupled g-z+/-
-        trajectory converged at first order only (see
-        test_imex222_coupled_g_zpm_second_order). The Elsasser full step
-        still uses its own midpoint predictor at t+dt/2. The stage-B fields
-        carry time=t+γ·dt, so a time-dependent term in `_krmhd_rhs_jit`
-        would also be sampled at the correct stage time.
+    Memory (Issue #186): when hermite.advance_in_place(g), g_rhs takes the
+    moments in groups of eight and imex_solve one k_z plane at a time, in place.
+    The stage-B right-hand side absorbs N_1 before N_2 is computed, and g_rhs adds
+    N_2 into it group by group, so N_2 never exists whole. On an A100 the step
+    then holds 4.6 copies of g (arguments, output and temporaries) instead of 7.0.
     """
     kz_zero = jnp.zeros_like(kz)
 
@@ -1004,8 +791,6 @@ def _gandalf_step_imex222_jit(
     nl_0 = nonlinear(fields)
     N_1 = nl_0.g
 
-    # Solve (I - dt*gamma*L) g^(1) = g^n + dt*gamma * N_1. Both stages share
-    # the diagonal gamma, so one factorization serves both solves.
     factor = imex_factor(kz, dt, _IMEX_GAMMA, beta_i, nu, Lambda, M, hyper_n, closure)
     rhs_1 = fields.g + (dt * _IMEX_GAMMA) * N_1
     # The g^n and N_1 terms of the stage-B right-hand side, formed now so
@@ -1032,9 +817,8 @@ def _gandalf_step_imex222_jit(
     L_g1 = apply_implicit_operator(g_1, kz, beta_i, nu, Lambda, M, hyper_n, closure)
 
     if advance_in_place(fields.g) and M > 0:
-        # N_2 is added into rhs_2 one group of moments at a time, so it never
-        # exists whole (Issue #186). Same terms, summed in the same order. At
-        # M = 0, _krmhd_rhs_jit gives N = 0, so that case stays below.
+        # Same terms in the same order, N_2 added group by group (Issue #186).
+        # M = 0 (N = 0) takes the branch below.
         rhs_2 = g_rhs(
             g_1, fields_gamma.z_plus, fields_gamma.z_minus, kx, ky, kz_zero, dealias_mask,
             beta_i, Lambda, Nz, Ny, Nx, closure=closure,
@@ -1056,11 +840,6 @@ def _gandalf_step_imex222_jit(
         g=g_new,
         time=fields.time + dt,
     )
-
-
-# =============================================================================
-# IMEX-ARS(3,4,3) Integrator (Issue #166)
-# =============================================================================
 
 
 def _ars343_gamma() -> float:
@@ -1142,25 +921,10 @@ def _gandalf_step_imex343_jit(
     hyper_rz: int = 1,
     closure: str = "zero",
 ) -> KRMHDFields:
-    """
-    JIT-compiled IMEX-ARS(3,4,3) stepper (Ascher, Ruuth, Spiteri 1997, §2.7).
+    """Jitted scheme="imex_ars343": ARS(3,4,3) for g and, in Lawson form, for z± (Ascher, Ruuth, Spiteri 1997, §2.7; Issue #166).
 
-    Why (Issue #166): the explicit part of ARS(2,2,2) has the stability
-    function 1 + z + z²/2, so |R(iy)|² = 1 + y⁴/4 > 1 for every y ≠ 0. Pure
-    advection is therefore unstable at any dt, and imex_rk222 relies on
-    hyper-collisions and hyper-resistivity to stay bounded. The explicit
-    part of ARS(3,4,3) has RK4's stability polynomial (see
-    _ars343_explicit_a4), stable for |dt·ρ| ≤ 2√2, where ρ is the spectral
-    radius of the advection operator.
-
-    That bound holds for z± and for g on the k_z = 0 plane, not for g that
-    streams (Issue #200). The implicit stages treat streaming and the
-    explicit stages treat advection, and together they amplify some modes
-    at every dt > 0. Like imex_rk222, g then needs hyper-collisions and
-    hyper-resistivity, though at the same dt 3 to 17 times less of them
-    in the worst case. docs/numerical_methods.md has the numbers.
-
-    Tableau (γ ≈ 0.4358665215, c₃ = (1+γ)/2, b₁, b₂ from _ARS343_*):
+    Tableau (γ ≈ 0.4358665215, c₃ = (1+γ)/2; b₁, b₂, âᵢⱼ are the _ARS343_*
+    constants):
 
         Implicit A:                    Explicit Â:
           c  |                           c  |
@@ -1171,32 +935,34 @@ def _gandalf_step_imex343_jit(
           -------------------------      -----------------------
              | 0   b₁       b₂  γ           | 0    b₁   b₂   γ
 
-    Hermite moments g: linear streaming and hyper-collisions (L, implicit)
-    and the Poisson-bracket advection N (explicit). The three implicit
-    stages share the diagonal γ, so one factorization of the tridiagonal
-    (I - γ·dt·L) serves all of them. The implicit part is stiffly accurate, so
-    gⁿ⁺¹ = G₄ + dt·Σⱼ (b̂ⱼ - â₄ⱼ)·Nⱼ and needs no extra solve. The terms
-    dt·L·Gᵢ that later stages need come from the stage equation itself,
-    dt·L·Gᵢ = (Gᵢ - rhsᵢ)/γ, which avoids a mat-vec.
+    g: streaming and hyper-collisions (L) implicit, the advection N explicit.
+    The three implicit stages share γ, so one factorization of the tridiagonal
+    (I - γ·dt·L) serves them all. The implicit part is stiffly accurate, so
+    gⁿ⁺¹ = G₄ + dt·Σⱼ (b̂ⱼ - â₄ⱼ)·Nⱼ needs no fourth solve, and the dt·L·Gᵢ that
+    later stages need come from the stage equation, dt·L·Gᵢ = (Gᵢ - rhsᵢ)/γ,
+    without a mat-vec.
 
-    Elsasser z±: the same explicit tableau in Lawson (interaction-picture)
-    form. Stage values are
+    z±: the same explicit tableau in the interaction picture,
         Zᵢ = e^(±ikz·cᵢ·dt)·zⁿ + dt·Σⱼ âᵢⱼ·e^(±ikz·(cᵢ-cⱼ)·dt)·NLⱼ
-    and zⁿ⁺¹ = e^(±ikz·dt)·zⁿ + dt·Σⱼ b̂ⱼ·e^(±ikz·(1-cⱼ)·dt)·NLⱼ. z± advection
-    is then stable on the same interval, and every g stage samples z± at
-    its own stage time. Unlike imex_rk222 and lawson_rk4, the z± trajectory
-    is not the GANDALF midpoint RK2 one.
+        zⁿ⁺¹ = e^(±ikz·dt)·zⁿ + dt·Σⱼ b̂ⱼ·e^(±ikz·(1-cⱼ)·dt)·NLⱼ
+    so every g stage samples z± at its own stage time. The z± trajectory is not
+    the midpoint RK2 one of the other schemes.
 
-    Each stage makes one _krmhd_rhs_jit call with kz = 0 and η = 0, which
-    returns the nonlinear terms of z± and g together (the linear
-    propagation and streaming terms are the only kz-dependent parts). The
-    step costs four RHS calls and three tridiagonal solves; imex_rk222 makes
-    four RHS calls and two solves.
+    Each stage makes one _krmhd_rhs_jit call with kz = 0 and η = 0, which gives
+    NL± and N together: four per step, with three solves (imex_rk222 makes two
+    Hermite RHS evaluations and two solves).
 
-    Order: third order for the coupled (z±, g) system with η = η_z = 0.
-    Resistive and parallel damping are applied after the step with exact
-    exponential factors (_post_step_dissipation), the same first-order
-    splitting as imex_rk222; see its "resistivity splitting" note.
+    Stability: the explicit part has RK4's stability polynomial
+    (_ars343_explicit_a4), so z± and g on the k_z = 0 plane advect stably for
+    |dt·ρ| ≤ 2√2, ρ the spectral radius of the advection operator (ARS(2,2,2)'s
+    explicit part is unstable at every dt). Once g streams, implicit streaming
+    and explicit advection together amplify some modes at every dt > 0
+    (Issue #200). Like imex_rk222, g then needs hyper-collisions and
+    hyper-resistivity, though at the same dt 3 to 17 times less of them in the
+    worst case; docs/numerical_methods.md has the numbers.
+
+    Order: third for the coupled (z±, g) system with η = η_z = 0. The damping
+    (_post_step_dissipation) is the first-order split of imex_rk222.
     """
     gam = _ARS343_GAMMA
     c3 = _ARS343_C3
@@ -1319,7 +1085,6 @@ def _validate_step_args(
 
     Shared with the multi-step loop (krmhd.runloop), which checks once per run.
     """
-    # Input validation for hyper parameters
     if hyper_r not in (1, 2, 4, 8):
         raise ValueError(f"hyper_r must be 1, 2, 4, or 8 (got {hyper_r})")
 
@@ -1344,10 +1109,7 @@ def _validate_step_args(
                 f"(M + 1 = {state.M + 1}), got {substep_cfl}"
             )
 
-    # Validate M for collision operator (prevents division by zero)
-    # Collision damping rate = ν·(m/M)^n requires M >= 2 for well-defined rates
-    # M=0 (and M=1) are allowed for pure fluid RMHD runs when collisions are disabled (nu=0)
-    # Strict > 0 check is intentional: even tiny nu (e.g. 1e-15) requires M>=2
+    # (m/M)^n needs M >= 2 for any nu > 0, however small; M = 0, 1 run with nu = 0.
     if state.M < 2 and nu_effective > 0:
         raise ValueError(
             f"M must be >= 2 when collisions are enabled (got M={state.M}, nu={nu_effective}). "
@@ -1355,10 +1117,7 @@ def _validate_step_args(
             "For pure fluid RMHD, set nu=0."
         )
 
-    # Safety check for hyper-collision overflow with NORMALIZED dissipation.
-    # Only the Lawson path applies damping via exp(-ν·(m/M)^n·dt), which can
-    # underflow for large nu·dt. The IMEX path folds damping into an implicit
-    # solve (unconditionally stable) and needs no such guard.
+    # Lawson schemes only: the IMEX schemes hold collisions in the implicit L.
     max_collision_rate = nu_effective * dt
 
     if scheme in ("lawson_rk4", "lawson_rk4_multirate"):
@@ -1372,7 +1131,6 @@ def _validate_step_args(
                 f"  Note: With normalized dissipation, constraint is nu·dt < {MAX_DAMPING_RATE_THRESHOLD} (independent of M or n!)"
             )
 
-        # Warning for moderate risk (20-50)
         if max_collision_rate >= DAMPING_RATE_WARNING_THRESHOLD:
             warnings.warn(
                 f"Hyper-collision damping rate is high: nu·dt = {max_collision_rate:.2e}. "
@@ -1380,9 +1138,6 @@ def _validate_step_args(
                 RuntimeWarning
             )
 
-    # Safety check for hyper-resistivity overflow with NORMALIZED dissipation
-    # With normalization: exp(-η·(k⊥²/k⊥²_max)^r·dt), maximum rate at k⊥=k⊥_max is simply η·dt
-    # This is RESOLUTION-INDEPENDENT in k-space (matches original GANDALF damping_kernel.cu:50)
     max_resistivity_rate = eta * dt
 
     if max_resistivity_rate >= MAX_DAMPING_RATE_THRESHOLD:
@@ -1395,7 +1150,6 @@ def _validate_step_args(
             f"  Note: With normalized dissipation, constraint is eta·dt < {MAX_DAMPING_RATE_THRESHOLD} (independent of resolution or r!)"
         )
 
-    # Warning for moderate risk (20-50)
     if max_resistivity_rate >= DAMPING_RATE_WARNING_THRESHOLD:
         warnings.warn(
             f"Hyper-resistivity damping rate is high: eta·dt = {max_resistivity_rate:.2e}. "
@@ -1403,9 +1157,6 @@ def _validate_step_args(
             RuntimeWarning
         )
 
-    # Safety check for parallel (kz) hyper-resistivity overflow, mirroring eta.
-    # NORMALIZED formulation exp(-η_z·(kz²/kz²_max)^rz·dt): maximum rate at
-    # kz=kz_max is simply η_z·dt (matches original GANDALF damping_kernel.cu:4-33)
     max_kz_resistivity_rate = eta_z * dt
 
     if max_kz_resistivity_rate >= MAX_DAMPING_RATE_THRESHOLD:
@@ -1418,7 +1169,6 @@ def _validate_step_args(
             f"  Note: With normalized dissipation, constraint is eta_z·dt < {MAX_DAMPING_RATE_THRESHOLD} (independent of resolution or rz!)"
         )
 
-    # Warning for moderate risk (20-50)
     if max_kz_resistivity_rate >= DAMPING_RATE_WARNING_THRESHOLD:
         warnings.warn(
             f"Parallel hyper-resistivity damping rate is high: eta_z·dt = {max_kz_resistivity_rate:.2e}. "
@@ -1426,11 +1176,7 @@ def _validate_step_args(
             RuntimeWarning
         )
 
-    # Normalized kz damping needs at least one nonzero kz mode inside the 2/3
-    # dealias boundary: idz_max = (Nz-1)//3 >= 1. For tiny Nz (e.g. Nz=2,
-    # the 2D-style grids) kz[idz_max] = 0 and the normalization is undefined.
-    # The original GANDALF guarded dampz with `if (Nz > 1)`; the JIT kernels
-    # skip the kz damping block entirely (static branch) in that case.
+    # kz_max = 0 when (Nz-1)//3 < 1; see _damping_factor.
     if eta_z > 0 and (state.grid.Nz - 1) // 3 < 1:
         raise ValueError(
             f"eta_z > 0 requires a grid with (Nz-1)//3 >= 1 (got Nz={state.grid.Nz}). "
@@ -1455,256 +1201,92 @@ def gandalf_step(
     mesh: Mesh | None = None,
     substep_cfl: float | Tuple[float, ...] | Array = 0.3,
 ) -> KRMHDState:
-    """
-    Advance KRMHD state using the mixed GANDALF integrating-factor method.
+    """Advance state by dt with the chosen scheme; returns the KRMHDState at t + dt.
 
-    This implements the original GANDALF algorithm from thesis Chapter 2:
-    1. Integrating factor for linear propagation (analytically exact)
-    2. RK2 (midpoint method) for Elsasser nonlinear terms
-    3. RK4 (Lawson form) for passive Hermite nonlinear terms
-    4. Exponential integration for dissipation (exact)
+    Schemes (each kernel documents its algorithm, tableau and stability):
+        "imex_rk222" (default): _gandalf_step_imex222_jit. ARS(2,2,2), streaming
+            and hyper-collisions implicit, advection explicit; z± by midpoint RK2.
+            Needs hyper-collisions and hyper-resistivity to stay bounded
+            (Issue #166).
+        "imex_ars343": _gandalf_step_imex343_jit. ARS(3,4,3), with z± in the same
+            explicit tableau. Third order with η = η_z = 0. Stable without
+            dissipation on k_z = 0 for |dt·ρ| ≤ 2√2; once g streams it needs
+            3 to 17 times less damping than imex_rk222 (Issue #200).
+        "lawson_rk4": _gandalf_step_lawson_rk4_jit. Integrating factor, midpoint
+            RK2 for z±, Lawson-RK4 for g in the slice basis. The only scheme
+            that takes mesh. Issue #137 reported it blowing up at
+            128³, M = 128, which made imex_rk222 the default.
+        "lawson_rk4_multirate": krmhd.multirate (Issue #191). lawson_rk4 with
+            ceil(dt·v_j / (substep_cfl·Δ)) Lawson-RK4 substeps for slice j, Φ and
+            Ψ interpolated in time. With one substep per slice it is lawson_rk4.
+            z± run at their own Courant limit with midpoint RK2, so it needs
+            hyper-resistivity. Take dt from compute_cfl_timestep(mode="multirate").
+            docs/multirate_slices_study.md has its stability, order and cost.
+    imex_rk222 and lawson_rk4 are second order without dissipation. The
+    post-step damping, and the Lawson schemes' collision factors, are a
+    first-order split. The Lawson schemes need a real, well-conditioned
+    eigensystem of T: not at some Λ < 1, nor at Λ = 1 with odd M (Issue #192).
 
-    The integrating factor e^(±ikz*t) removes the stiff linear term ∓ikz*ξ∓,
-    allowing the Alfvénic sector to retain the original midpoint update while
-    the passive Hermite sector uses a stable higher-order advection update.
+    scheme and closure are per call and not stored on the state, so pin scheme
+    in drivers. imex_rk222 and lawson_rk4 share the z± formula, but their
+    float32 trajectories drift apart by about 1e-6 per step (5e-4 over 200 steps;
+    test_imex222_nontrivial_vA_matches_lawson).
 
     Args:
-        state: Current KRMHD state at time t
-        dt: Timestep size (should satisfy CFL for nonlinear terms)
-        eta: Resistivity coefficient (or hyper-resistivity if hyper_r > 1)
-        v_A: Alfvén velocity
-        nu: Collision frequency coefficient (optional, defaults to state.nu)
-            - **Precedence**: If provided, overrides state.nu for this timestep only
-            - Allows runtime control of collision rate from config without recreating state
-            - Used for hyper-collision damping: -ν·m^n (matches GANDALF alpha_m)
-            - **Note**: State is not mutated; next call uses state.nu unless nu is passed again
-        hyper_r: Hyper-resistivity order (default: 1)
-            - r=1: Standard resistivity -ηk⊥² (default, backward compatible)
-            - r=2: Moderate hyper-resistivity -ηk⊥⁴ (recommended for most cases)
-            - r=4: Strong hyper-resistivity -ηk⊥⁸ (expert use, requires small eta)
-            - r=8: Maximum hyper-resistivity -ηk⊥¹⁶ (expert use, requires tiny eta)
-        hyper_n: Hyper-collision order (default: 1)
-            - n=1: Standard collision -νm (default, backward compatible)
-            - n=2: Moderate hyper-collision -νm² (recommended for most cases)
-            - n=3: Strong hyper-collision -νm³ (matches original GANDALF alpha_m=3)
-            - n=4: Very strong hyper-collision -νm⁴ (expert use, requires small nu)
-        scheme: Hermite integrator choice (default "imex_rk222" per Issue #137).
-            - "imex_rk222": ARS(2,2,2) IMEX scheme. Streaming and
-              hyper-collisional damping are implicit (unconditionally stable);
-              nonlinear advection is explicit. Elsasser z+/z- take the
-              lawson_rk4 midpoint step.
-              Its explicit stage has |R(iy)|² = 1 + y⁴/4, so advection grows
-              at every dt unless hyper-collisions and hyper-resistivity damp
-              it faster (Issue #166).
-            - "imex_ars343": ARS(3,4,3) IMEX scheme (Issue #166). Same
-              implicit operator as imex_rk222, with an L-stable third-order
-              implicit part. Its explicit part has RK4's stability
-              polynomial, so z± and g on the k_z = 0 plane advect stably
-              for |dt·ρ| ≤ 2√2 without dissipation. z± use the same
-              explicit tableau in Lawson form, so the z± trajectory differs
-              from the midpoint RK2 of the other two schemes. Third order
-              for the coupled system with η = η_z = 0. Costs one more
-              tridiagonal solve per step than imex_rk222.
-              Once g streams (k_z ≠ 0), g grows at every dt unless
-              hyper-collisions and hyper-resistivity damp it (Issue #200),
-              as in imex_rk222, though at the same dt imex_ars343 needs 3
-              to 17 times less of them in the worst case.
-              docs/numerical_methods.md has the numbers and the settings it
-              needs.
-            - "lawson_rk4": legacy mixed integrating-factor + Lawson-RK4 path,
-              retained for comparison and rollback. Known to be unstable at
-              high M·k_z (see Issue #137).
-            - "lawson_rk4_multirate": lawson_rk4 with a step per slice
-              (Issue #191, krmhd.multirate). z± take the step dt; slice j
-              takes ceil(dt·v_j / (substep_cfl·Δ)) Lawson-RK4 substeps, with
-              Φ and Ψ interpolated in time. Take dt from
-              compute_cfl_timestep(mode="multirate"). With one substep per
-              slice it is lawson_rk4. z± then run at their own Courant limit
-              with midpoint RK2, which needs hyper-resistivity, as in
-              imex_rk222. docs/multirate_slices_study.md has its stability,
-              order and cost.
-
-            NOTE: scheme is a per-call argument and is NOT stored on
-            KRMHDState. Callers looping over time must pass it explicitly
-            each step. Mixing a checkpoint written by one scheme into a
-            subsequent run under the other scheme is valid — state carries
-            only field data — but the evolution cadence is per-call.
-
-            REPRODUCIBILITY: the scheme default changed from "lawson_rk4"
-            to "imex_rk222" in #138. Existing drivers that omitted `scheme`
-            will silently pick up the new integrator. The Elsasser formula
-            is mathematically identical under both schemes, but the two
-            JIT graphs produce different float32 arithmetic orderings, so
-            a mid-run switch (or checkpoint resumed under a different
-            default) will drift from the original trajectory at roughly
-            1e-6 per step (~5e-4 over 200 steps; see
-            test_imex222_nontrivial_vA_matches_lawson). For bit-level
-            reproducibility across reruns, pin `scheme=` explicitly.
-            Issue #158 moved the IMEX stage-B z+/- sample from t+dt/2 to
-            t+γ·dt. IMEX g trajectories therefore differ from pre-#158
-            runs by O(dt); z+/- trajectories are unchanged.
-        eta_z: Parallel (kz) hyper-resistivity coefficient (default: 0.0, disabled).
-            Post-step multiplicative damping exp(-η_z·(kz²/kz²_max)^rz·dt)
-            applied to z⁺, z⁻ AND all Hermite moments g, with kz_max at the
-            2/3 dealias boundary (idz_max = (Nz-1)//3). This is the exact
-            parallel analogue of the normalized perpendicular hyper-resistivity
-            eta, and matches original GANDALF dampz (damping_kernel.cu:4-33),
-            which was applied every step to the Elsasser fields and every
-            Hermite moment (timestep.cu:94-108). It regulates the parallel
-            (kz) spectrum, which otherwise has no dissipation channel
-            (relevant to Issues #136 and #137).
-
-            DELIBERATE DEVIATION from original GANDALF: the original used a
-            separate coefficient nu_kz_g (with order alpha_kz_g) for the
-            Hermite moments; here a single coefficient eta_z (and single
-            order hyper_rz) is shared by z± and g, exactly as the existing
-            perpendicular eta is shared across all three fields.
-
-            Default 0.0 gives exactly zero behavior change (the damping
-            factor is identically 1).
-        hyper_rz: Parallel hyper-resistivity order (default: 1)
-            - rz=1: Standard parallel dissipation ∝ kz²
-            - rz=2: Moderate parallel hyper-dissipation ∝ kz⁴
-            - rz=4: Strong parallel hyper-dissipation ∝ kz⁸ (expert use)
-            - rz=8: Maximum parallel hyper-dissipation ∝ kz¹⁶ (expert use)
-        closure: Hermite truncation closure for the unretained g_(M+1)
-            (default: "zero").
-            - "zero": g_(M+1) = 0 (original GANDALF behaviour)
-            - "symmetric": g_(M+1) = g_(M-1); requires M >= 2
-            Applied consistently to the explicit RHS (streaming and the
-            {Ψ, ·} field-line term at m = M), the Lawson streaming
-            eigensystem, and the IMEX implicit operator. Like `scheme`, this
-            is a per-call argument and is NOT stored on the state.
-        hermite_chunk: Number of Hermite slices that scheme="lawson_rk4"
-            advances at once, in place (Issue #186). The step's temporaries
-            then scale with it, not with M. The default (None) advances one
-            slice at a time when hermite.advance_in_place(g), that is when
-            the all-at-once step does not fit the device's memory, and all
-            of them at once otherwise. Results do not depend on it beyond round-off.
-            For "lawson_rk4_multirate" the default is one slice at a time.
-        mesh: One-axis jax.sharding.Mesh over which scheme="lawson_rk4"
-            shards its Hermite slices (Issue #191), e.g.
-            Mesh(jax.devices(), ("slices",)). Default None: one device. The
-            returned state has g split along k_z over the mesh and z±
-            replicated; a state on one device is placed so first. Each step
-            then makes two all-to-alls of g's size over the devices, and
-            results match one device to round-off. hermite_chunk and the
-            in-place threshold apply to each device's share. Needs M >= 1 and
-            Nz divisible by the number of devices. See
-            docs/multi_gpu_slices.md for the tradeoff.
-        substep_cfl: Courant number C of the slice substeps of
-            "lawson_rk4_multirate" (default 0.3, ignored by the other
-            schemes). Slice j takes the smallest number of substeps h_j with
-            h_j·max|∇⊥(Φ + √β_i λ_j Ψ)| ≤ C·min(Δx, Δy, Δz), the Courant rule
-            of compute_cfl_timestep. C ≤ 0.95 keeps every substep within the
-            RK4 stability limit for a frozen flow. One value per slice, in
-            the order of compute_streaming_eigensystem's eigenvalues, sets
-            C_j per slice: multirate.exact_substep_cfl calibrates them to
-            the exact radius of each slice.
-
-    Returns:
-        New KRMHDState at time t + dt
+        dt: Should satisfy compute_cfl_timestep.
+        v_A: Unused by every scheme, which propagate at τ_A = L_z/v_A = 1.
+        eta, hyper_r: Hyper-resistivity exp(-η·(k⊥²/k⊥²_max)^r·dt) on z± and g,
+            r in {1, 2, 4, 8} (_damping_factor; thesis §2.5.2).
+        nu, hyper_n: Hyper-collisions exp(-ν·(m/M)^n·dt) on g_m, m ≥ 2, n in
+            {1, 2, 3, 4, 6} (_collision_factors; n = 3 is GANDALF's alpha_m = 3,
+            n = 6 the thesis Fig. 3.3 benchmark). nu overrides state.nu for this
+            call only (default: state.nu).
+        eta_z, hyper_rz: Parallel analogue exp(-η_z·(kz²/kz²_max)^rz·dt) on z±
+            and every g_m, rz in {1, 2, 4, 8}; 0 (default) is off. The original
+            GANDALF's dampz (damping_kernel.cu:4-33, every step in
+            timestep.cu:94-108). It gives the k_z spectrum a dissipation channel
+            (Issues #136, #137). Deliberate deviation: the original used a
+            separate nu_kz_g, alpha_kz_g for g; here one eta_z and hyper_rz serve
+            z± and g, as eta does.
+        closure: g_(M+1) = 0 ("zero", the original GANDALF) or g_(M-1)
+            ("symmetric", M ≥ 2), wherever T appears: the explicit {Ψ, T g}, the
+            Lawson eigensystem and the IMEX operator.
+        hermite_chunk: Slices lawson_rk4 advances together in place (Issue #186);
+            its temporaries then scale with it, not with M. None: one at a time
+            when hermite.advance_in_place(g) (the all-at-once step would not fit
+            the device), all at once otherwise; lawson_rk4_multirate takes one at
+            a time. Results agree to round-off.
+        mesh: One-axis jax.sharding.Mesh, e.g. Mesh(jax.devices(), ("slices",)),
+            over which lawson_rk4 shards its slices (Issue #191). The returned g
+            is split along k_z and z± replicated; a one-device state is placed so
+            first. Each step makes two all-to-alls of g's size, and results match
+            one device to round-off. hermite_chunk and the in-place test apply to
+            each device's share. See docs/multi_gpu_slices.md.
+        substep_cfl: Courant number C of the lawson_rk4_multirate slice substeps
+            (ignored otherwise): slice j takes the fewest substeps whose length
+            h_j satisfies h_j·max|∇⊥(Φ + √β_i λ_j Ψ)| ≤ C·min(Δx, Δy, Δz).
+            C ≤ 0.95 keeps every substep within the RK4 limit for a frozen flow.
+            One value per slice, in the order of compute_streaming_eigensystem's
+            eigenvalues, sets C_j; multirate.exact_substep_cfl calibrates them to
+            each slice's exact radius.
 
     Raises:
-        ValueError: If hyper_r not in [1, 2, 4, 8]
-        ValueError: If hyper_n not in [1, 2, 3, 4, 6]
-        ValueError: If closure is unknown, or "symmetric" with M < 2
-        ValueError: If hyper_rz not in [1, 2, 4, 8]
-        ValueError: If scheme not in {"imex_rk222", "imex_ars343", "lawson_rk4",
-            "lawson_rk4_multirate"}
-        ValueError: If mesh is given with another scheme, more than one axis,
-            M = 0, or Nz not divisible by its size
-        ValueError: If hyper-collision overflow risk detected (nu·dt >= 50, normalized;
-            Lawson path only — the IMEX solve is unconditionally stable)
-        ValueError: If hyper-resistivity overflow risk detected (eta·dt >= 50, normalized)
-        ValueError: If parallel hyper-resistivity overflow risk detected
-            (eta_z·dt >= 50, normalized)
-        ValueError: If eta_z > 0 but the grid is too small in z for normalized
-            kz damping ((Nz-1)//3 < 1, i.e. no nonzero kz mode inside the 2/3
-            dealias boundary; the original GANDALF guarded dampz with `if (Nz > 1)`)
-
-    Example:
-        >>> # Standard dissipation (backward compatible)
-        >>> state_new = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
-        >>>
-        >>> # Hyper-dissipation for turbulence studies
-        >>> state_new = gandalf_step(state, dt=0.01, eta=0.001, v_A=1.0,
-        ...                          hyper_r=8, hyper_n=4)
-        >>>
-        >>> # In a loop — pass scheme explicitly if you want to pin an
-        >>> # integrator regardless of future default changes:
-        >>> for i in range(n_steps):
-        ...     state = gandalf_step(state, dt, eta, v_A, hyper_r=8, hyper_n=4,
-        ...                          scheme="imex_rk222")
-
-    Performance:
-        - The IMEX implicit operator (I - γ·dt·L) is tridiagonal along m
-          (Issue #187). Each step factors it on the device in O(M·Nz) and
-          solves it with two O(M) sweeps per Fourier point
-          (hermite.imex_factor, hermite.imex_solve).
-        - An Elsasser evaluation (physics.elsasser_nonlinear) costs 8
-          inverse and 2 forward FFTs and gives ∇Φ and ∇Ψ for the Hermite
-          brackets at the same z±; ∇Φ and ∇Ψ alone cost 4 inverse FFTs.
-        - imex_rk222 evaluates the Elsasser terms at t and t + dt/2, ∇Φ and
-          ∇Ψ at t + γ·dt, and the Hermite RHS twice: 6 FFTs per moment
-          (Issue #141).
-        - lawson_rk4 evaluates the Elsasser terms twice and advances g in the
-          eigenbasis of T (Issue #184): 4 stages of 3 FFTs per slice,
-          batched over all slices, plus one projection onto the slices and
-          one back (2 dense (M+1)x(M+1) matmuls per step). Its compile time
-          does not grow with M.
-        - imex_ars343 evaluates the Elsasser terms and the Hermite RHS once
-          per stage, 4 times per step. It makes three tridiagonal solves to
-          imex_rk222's two and skips the `L*g` stencil.
-        - Resistive damping is applied as a post-step exp() factor, the same
-          as the Lawson convention. This is a 1st-order Strang split with
-          the IMEX solve; `eta*dt*|k_perp|^(2r) << 1` in typical turbulence
-          runs makes the extra splitting error negligible and sets a soft
-          upper bound on `dt` (though streaming+collisions are themselves
-          unconditionally stable under IMEX).
-
-    Physics:
-        - Linear propagation: Handled exactly (unconditionally stable)
-        - Nonlinear terms: Elsasser O(dt²), Hermite O(dt⁴) in Lawson form
-        - Dissipation: Exact exponential decay
-        - Overall: O(dt²) for the coupled mixed scheme; O(dt³) for
-          imex_ars343 with η = η_z = 0
-        - Energy conservation: Excellent in inviscid limit
-
-        Hyper-dissipation (r>1) concentrates dissipation at small scales:
-        - Standard (r=1): All scales affected equally ∝ k⊥²
-        - Hyper (r=8): Sharp cutoff, negligible below k_max/2
-
-    Safety Notes:
-        Hyper-collision overflow risk (n>1):
-        - NORMALIZED formulation: exp(-ν·(m/M)^n·dt) matches original GANDALF
-        - Maximum damping rate at m=M is simply: ν·dt (independent of M!)
-        - Must satisfy: ν·dt < 50 to avoid underflow
-        - Safe ranges (resolution-independent!):
-            * n=1: ν·dt < 50 (standard, very safe)
-            * n=2: ν·dt < 50 (recommended, very safe)
-            * n=3: ν·dt < 50 (matches GANDALF alpha_m=3, safe)
-            * n=4: ν·dt < 50 (strong damping, safe with ν<1)
-            * n=6: ν·dt < 50 (thesis Figure 3.3 benchmark, same normalized bound)
-
-        Hyper-resistivity overflow risk (r>1):
-        - NORMALIZED formulation: exp(-η·(k⊥²/k⊥²_max)^r·dt)
-        - Maximum damping rate at k⊥=k⊥_max is simply: η·dt (independent of grid!)
-        - Must satisfy: η·dt < 50 to avoid underflow
-
-        Parallel hyper-resistivity overflow risk (eta_z > 0):
-        - NORMALIZED formulation: exp(-η_z·(kz²/kz²_max)^rz·dt)
-        - Maximum damping rate at kz=kz_max is simply: η_z·dt (independent of Nz!)
-        - Must satisfy: η_z·dt < 50 to avoid underflow (same thresholds as eta)
-
-    Reference:
-        - Thesis Chapter 2, §2.4 - GANDALF Algorithm
-        - Eqs. 2.13-2.25 - Integrating factor implementation
-        - Thesis §2.5.2 - Hyper-dissipation for inertial range studies
-        - Original GANDALF: damping_kernel.cu:4-33 (dampz kernel) and
-          timestep.cu:94-108 (per-step dampz on z± and every Hermite moment)
+        ValueError: hyper_r or hyper_rz not in {1, 2, 4, 8}, or hyper_n not in
+            {1, 2, 3, 4, 6}.
+        ValueError: unknown scheme or closure, or closure="symmetric" with M < 2.
+        ValueError: M < 2 with nu > 0, however small.
+        ValueError: η·dt, η_z·dt, or (Lawson schemes only) ν·dt ≥ 50. These are
+            the rates at k⊥_max, kz_max and m = M, independent of resolution, M,
+            r and n. From 20 a RuntimeWarning is issued instead.
+        ValueError: eta_z > 0 with (Nz-1)//3 < 1: no nonzero kz inside the 2/3
+            boundary (the original guarded dampz with Nz > 1).
+        ValueError: mesh with another scheme, more than one axis, M = 0, or Nz
+            not divisible by its size.
+        ValueError: a Lawson scheme with a complex eigensystem of T, or with
+            cond(P) > 1e3 (compute_streaming_eigensystem).
+        ValueError: lawson_rk4_multirate with substep_cfl not positive or not a
+            scalar or [M+1], or hermite_chunk < 1.
     """
-    # Use provided nu or fall back to state.nu
     nu_effective = nu if nu is not None else state.nu
 
     _validate_step_args(
@@ -1719,7 +1301,6 @@ def gandalf_step(
         fields = place_on_mesh(fields, mesh)
 
     if scheme == "lawson_rk4":
-        # Precompute Hermite streaming eigensystem for integrating factor (cached)
         _, eigenvalues, P, P_inv = compute_streaming_eigensystem(
             state.M, state.Lambda, closure
         )
@@ -1850,7 +1431,6 @@ def gandalf_step(
             closure=closure,
         )
 
-    # Convert back to KRMHDState (Pydantic validation at boundary)
     return _state_from_fields(new_fields, state)
 
 
@@ -1860,11 +1440,11 @@ def _streaming_eigenvalue_extremes(
 ) -> Tuple[float, float, float]:
     """Extreme eigenvalues of the Hermite ladder matrix T (Issue #157).
 
-    Returns (λ_lo, λ_hi, |λ|_complex): the smallest and largest real
-    eigenvalues of compute_streaming_matrix(M, Λ, closure), and the largest
-    modulus among complex eigenvalues (0.0 if all are real). Complex pairs
-    appear only for Λ in (0, 1), where the g0-g1 block turns oscillatory;
-    they sit near zero and never set the bound in practice.
+    Returns (λ_lo, λ_hi, |λ|_complex): the smallest and largest real eigenvalues
+    of compute_streaming_matrix(M, Λ, closure), and the largest modulus among
+    complex eigenvalues (0.0 if all are real). Complex pairs appear only for Λ in
+    (0, 1), where the g0-g1 block turns oscillatory. They are usually smaller
+    than the extreme real ones, but not always (Λ = 0.3, M = 2: 0.41 against 0).
     """
     import numpy as np
 
@@ -1877,9 +1457,7 @@ def _streaming_eigenvalue_extremes(
     return lam_lo, lam_hi, lam_complex
 
 
-# compute_cfl_timestep modes: the Courant estimate, the exact slice-advection
-# radius for the RK4-type schemes (Issue #189), or the macro step of the
-# multirate scheme, which steps each slice to its own limit (Issue #191).
+# compute_cfl_timestep's modes (Issues #189, #191).
 CFLMode = Literal["courant", "exact", "multirate"]
 
 
@@ -1890,126 +1468,74 @@ def compute_cfl_timestep(
     closure: HermiteClosure = "zero",
     mode: CFLMode = "courant",
 ) -> float:
-    """
-    Compute maximum stable timestep from CFL condition.
+    """Largest stable dt from the CFL condition, as a Python float.
 
-    The CFL (Courant-Friedrichs-Lewy) condition ensures numerical stability
-    by requiring that information propagates at most one grid cell per timestep:
+        dt = C·min(Δx, Δy, Δz) / v_max,  v_max = max(v_A, max|∇⊥z⁺|, max|∇⊥z⁻|, v_g)
+        v_g = max_j max|∇⊥(Φ + √β_i λ_j Ψ)|  (only when M > 0)
 
-        dt ≤ C * min(Δx, Δy, Δz) / v_max
+    with C = cfl_safety and λ_j the eigenvalues of the Hermite ladder matrix T
+    (hermite.compute_streaming_matrix; closure changes them).
 
-    where C is a safety factor (typically 0.1-0.5 for RK2/RK4) and v_max is
-    the maximum signal speed in the system:
+    - z⁺ is advected by ẑ×∇z⁻ and z⁻ by ẑ×∇z⁺, so the speeds are |∇⊥z∓|, not
+      |∇⊥φ|. φ = (z⁺+z⁻)/2 underestimates them by up to 2 when b⊥ ~ u⊥, and
+      arbitrarily in imbalanced states: φ ≡ 0 for z⁺ = -z⁻.
+    - In the eigenbasis of T slice j is advected by Φ + √β_i λ_j Ψ. max|λ_j|
+      grows like √(2M) (4.9 at M = 16, 15.4 at M = 128), so √β_i·|∇⊥Ψ| alone
+      underestimates v_g by up to λ_max (Issue #157). |∇⊥(Φ + λΨ)|² is convex in
+      λ, so only the extreme real λ_j are evaluated; complex λ (Λ < 1) use the
+      triangle bound |∇⊥Φ| + √β_i|λ||∇⊥Ψ|.
+    - Streaming sets no limit: the Lawson factor is exact and the IMEX schemes
+      treat it implicitly. With a strong guide field v_A usually dominates, so
+      dt ~ Δz/v_A.
 
-        v_max = max(v_A, max|∇⊥z⁺|, max|∇⊥z⁻|, v_g)
+    mode:
+        "courant" (default): the bound above, 4 inverse FFTs
+            (cfl_timestep_estimate).
+        "exact" (Issue #189; for lawson_rk4 and imex_ars343): v_g is replaced by
+            the exact limit of the explicit RK4 stages,
+                dt = C·min(min(Δx, Δy, Δz) / max(v_A, max|∇⊥z±|), 2√2/ρ),
+            ρ = max(ρ(√β_i λ_min), ρ(√β_i λ_max)) from slice_advection_radius
+            (Lanczos on the device, about 20-40 steps of 6 FFTs of two fields).
+            Falls back to the Courant term, with a RuntimeWarning, if Lanczos
+            does not converge.
+        "multirate" (for lawson_rk4_multirate; Issue #191): v_g is left out. dt
+            is the macro step of z±, and the step gives each slice the substeps
+            its own Courant limit needs.
 
-    where, when Hermite moments are evolved (M > 0),
+    Why 2√2: for real band-limited Φ and Ψ the slice operator a ↦ P{Φ + cΨ, a}
+    is skew-adjoint, with eigenvalues ±iω, |ω| ≤ ρ. The Hermite stages of
+    lawson_rk4 are classical RK4 in the interaction picture, and imex_ars343's
+    explicit tableau has the same R(z) = 1 + z + z²/2 + z³/6 + z⁴/24
+    (_ars343_explicit_a4). |R(iy)|² = 1 - y⁶(8 - y²)/576 ≤ 1 exactly for
+    |y| ≤ 2√2. The bound is sharp: with frozen fields, lawson_rk4 at
+    dt = 1.05·2√2/ρ grows the top mode by 1.39 per step. The z± and v_A terms
+    stay, since midpoint RK2 for z± has |R(iy)|² = 1 + y⁴/4 and no stability
+    interval.
 
-        v_g = max_j max|∇⊥(Φ + √β_i λ_j Ψ)|
-
-    with λ_j the eigenvalues of the Hermite ladder matrix T
-    (hermite.compute_streaming_matrix). See Physics below.
-
-    With mode="exact" (Issue #189, for the RK4-type schemes lawson_rk4 and
-    imex_ars343) the Hermite term v_g is replaced by the exact limit of the
-    explicit RK4 stages,
-
-        dt ≤ C * min(min(Δx, Δy, Δz) / max(v_A, max|∇⊥z±|), 2√2 / ρ),
-
-    where ρ = max(ρ(√β_i λ_min), ρ(√β_i λ_max)) is the spectral radius of the
-    slice advection operator a ↦ P{Φ + √β_i λ Ψ, a} (slice_advection_radius).
-
-    With mode="multirate" (for scheme="lawson_rk4_multirate", Issue #191) the
-    Hermite term is left out: dt is the macro step of z±, and the step itself
-    gives each slice the substeps its own Courant limit needs.
-
-    Args:
-        state: Current KRMHD state (used to compute max velocity)
-        v_A: Alfvén velocity (parallel wave speed)
-        cfl_safety: Safety factor C ∈ (0, 1), default 0.3
-        closure: Hermite closure used by the time stepper, "zero" (default)
-            or "symmetric". It changes the eigenvalues of T and hence v_g.
-        mode: "courant" (default), "exact" or "multirate". The exact mode runs a Lanczos
-            iteration on the device, about 20-40 steps of 6 FFTs of two
-            fields each; Courant takes 8 FFTs of one field. It falls back to
-            the Courant term, with a warning, if Lanczos does not converge.
-
-    Returns:
-        Maximum safe timestep dt
+    dt_cfl alone does not guarantee a stable step (Issue #166):
+    - imex_rk222's explicit stage grows an advected mode of rate ρ by a factor
+      of about 1 + (dt·ρ)⁴/8 per step. It stays bounded only when
+      hyper-collisions and hyper-resistivity damp it faster; without them it
+      grows even at dt_cfl. lawson_rk4 is stable for |dt·ρ| ≤ 2√2 without
+      dissipation.
+    - imex_ars343 meets 2√2 only without streaming (Issue #200). With streaming,
+      in a frozen shear flow without dissipation, the most amplified mode grows
+      by 1.0011, 1.005 and 1.017 per step at dt·ρ = 0.54, 0.85 and 1.41 (the
+      Courant and exact dt at cfl_safety=0.3, and half the RK4 limit), so the
+      exact mode's larger dt raises the growth. There ν = η = 1 (r = n = 2) keep
+      g bounded up to dt·ρ = 2.69; docs/numerical_methods.md has the worst case
+      and the settings the scheme needs.
+    - The late-time blowups of Issue #136 were not a CFL violation: dt stayed at
+      the Alfvén limit, and the cause was the integrating-factor phase fixed in
+      #148 (docs/long_run_stability_study.md).
 
     Raises:
-        ValueError: If mode is not a CFL mode. With mode="multirate", also
-            where lawson_rk4_multirate cannot step: T has complex eigenvalues
-            (only at some Lambda < 1, such as Lambda = 0.5 with M = 8), or T is
-            defective (Lambda = 1 with odd M, Issue #192).
-            The other modes still return a dt there, for the IMEX schemes.
-
-    Example:
-        >>> dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3)
-        >>> # Use this dt for time integration
-        >>> new_state = gandalf_step(state, dt, eta=0.01, v_A=1.0)
-
-    Physics:
-        - Alfvén waves propagate at v_A along field lines (parallel).
-        - In the Elsasser system, z⁺ is advected by ẑ×∇z⁻ and z⁻ by ẑ×∇z⁺,
-          so the perpendicular advection speeds are |∇⊥z∓|, NOT |∇⊥φ|.
-          Since φ = (z⁺+z⁻)/2 is their average, |∇⊥φ| ≤ max(|∇⊥z±|), with
-          equality only for purely balanced states. A φ-based bound
-          underestimates the advection by up to 2x when b⊥ ~ u⊥, and by an
-          arbitrary factor in imbalanced states: for z⁺ = -z⁻, φ ≡ 0
-          identically while the nonlinear advection (from Ψ = (z⁺-z⁻)/2)
-          remains finite.
-        - Hermite moments g obey ∂g/∂t + {Φ, g} + √β_i {Ψ, T g} + ... = 0.
-          In the eigenbasis of T each eigencombination is advected by the
-          stream function Φ + √β_i λ_j Ψ. The largest |λ_j| grows like
-          √(2M) (≈ 4.9 at M = 16, 15.4 at M = 128), so a bound using
-          √β_i·|∇⊥Ψ| alone underestimates the speed by up to λ_max
-          (Issue #157). Since |∇⊥(Φ + λΨ)|² is convex in λ, the max over
-          real λ_j is attained at the extreme eigenvalues, so only two
-          gradient magnitudes are evaluated. Complex eigenvalues (Λ < 1)
-          use the triangle bound |∇⊥Φ| + √β_i |λ| |∇⊥Ψ|.
-        - CFL violation → exponential instability. The late-time blowups of
-          Issue #136 were not one: dt stayed at the Alfvén limit, and the
-          cause was the integrating-factor phase fixed in #148
-          (docs/long_run_stability_study.md).
-        - dt_cfl does not by itself guarantee a stable step (Issue #166).
-          The explicit advection stage of scheme="imex_rk222" amplifies
-          every advected mode by about (dt·ρ)⁴/8 per step, where ρ is the
-          advection rate of that mode. It stays bounded only when
-          hyper-collisions and hyper-resistivity damp the mode faster. In
-          pure advection without dissipation it grows even at dt_cfl.
-          scheme="lawson_rk4" is stable for |dt·ρ| ≤ 2√2 without
-          dissipation, and so is "imex_ars343" when there is no streaming
-          (see the exact mode below).
-        - Why 2√2 (mode="exact"): for real band-limited Φ and Ψ the slice
-          operator a ↦ P{Φ + cΨ, a} is skew-adjoint, so its eigenvalues
-          are ±iω with |ω| ≤ ρ. The explicit Hermite stages of lawson_rk4
-          are classical RK4 in the interaction picture, and the explicit
-          tableau of imex_ars343 has the same stability polynomial
-          R(z) = 1 + z + z²/2 + z³/6 + z⁴/24 (_ars343_explicit_a4). On the
-          imaginary axis |R(iy)|² = 1 - y⁶(8 - y²)/576, which is ≤ 1 exactly
-          for |y| ≤ 2√2. The bound is sharp: with frozen fields, lawson_rk4
-          at dt = 1.05·2√2/ρ grows the top mode by 1.39 per step.
-        - The Elsasser and v_A terms stay in the exact mode. lawson_rk4
-          advances z± with midpoint RK2, whose |R(iy)|² = 1 + y⁴/4 has no
-          stability interval, so z± at dt ≈ 2√2/ρ_z would grow fast without
-          dissipation.
-        - imex_ars343 meets the 2√2 bound only without streaming. With
-          streaming the implicit stages couple imaginary streaming and
-          imaginary advection, and the amplification exceeds 1 at every
-          dt > 0 (Issue #200). In a frozen shear flow without dissipation
-          the most amplified mode grows by 1.0011, 1.005 and 1.017 per
-          step at dt·ρ = 0.54, 0.85 and 1.41, which are the Courant and
-          exact dt at cfl_safety=0.3 and half the RK4 limit. Like
-          imex_rk222, it then relies on hyper-collisions and
-          hyper-resistivity, and the exact mode's larger dt raises the
-          per-step growth. In that flow ν = η = 1 (r = n = 2) keep g
-          bounded up to dt·ρ = 2.69. docs/numerical_methods.md has the
-          worst case and the settings the scheme needs.
-
-    Note:
-        For typical KRMHD with strong guide field, v_A usually dominates
-        over perpendicular velocities, so dt ~ Δz / v_A.
+        ValueError: mode is not a CFL mode. mode="exact" where T has complex
+            eigenvalues (at some Λ < 1). mode="multirate" where
+            lawson_rk4_multirate cannot step: T has complex eigenvalues (at some
+            Λ < 1, such as Λ = 0.5 with M = 8) or cond(P) > 1e3 (Λ = 1 with odd M,
+            Issue #192). mode="courant" still returns a dt there, for the IMEX
+            schemes.
     """
     if mode not in get_args(CFLMode):
         raise ValueError(f"mode must be one of {get_args(CFLMode)}, got {mode!r}")
@@ -2042,15 +1568,13 @@ def cfl_timestep_estimate(
 ) -> Array:
     """compute_cfl_timestep's Courant estimate as a device scalar, traceable under jit.
 
-    Same arithmetic as compute_cfl_timestep(mode="courant"), which calls it
-    and converts the result to a Python float. z_plus and z_minus may be
-    tracers; grid, M, beta_i, Lambda, v_A, cfl_safety and closure are
-    trace-time constants (the grid may also be a traced pytree: only its
-    arrays are read as data). hermite=False leaves out the Hermite advection
-    term, which mode="exact" replaces. The device run loop (krmhd.runloop)
-    evaluates it inside its step loop.
+    compute_cfl_timestep(mode="courant") calls it and converts the result to a
+    Python float. z_plus and z_minus may be tracers; grid, M, beta_i, Lambda, v_A,
+    cfl_safety and closure are trace-time constants (the grid may also be a
+    traced pytree: only its arrays are read as data). hermite=False leaves out the
+    Hermite advection term, which mode="exact" and mode="multirate" replace. The
+    device run loop (krmhd.runloop) evaluates it inside its step loop.
     """
-    # Grid spacings
     dx = grid.Lx / grid.Nx
     dy = grid.Ly / grid.Ny
     dz = grid.Lz / grid.Nz
@@ -2059,10 +1583,7 @@ def cfl_timestep_estimate(
     def max_norm(df_dx: Array, df_dy: Array) -> Array:
         return jnp.sqrt(df_dx**2 + df_dy**2).max()
 
-    # Elsasser cross-advection speeds: z± is advected by ẑ×∇z∓, so both
-    # |∇⊥z⁺| and |∇⊥z⁻| bound the perpendicular dynamics. This dominates
-    # the |∇⊥φ| estimate (φ is the average of z±, so its gradient never
-    # exceeds the larger of the two).
+    # z± is advected by ẑ×∇z∓ (see compute_cfl_timestep).
     dz_plus = _real_gradient(z_plus, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx)
     dz_minus = _real_gradient(z_minus, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx)
     v_z_plus_max = max_norm(*dz_plus)
@@ -2071,9 +1592,8 @@ def cfl_timestep_estimate(
     v_max = jnp.maximum(v_A, jnp.maximum(v_z_plus_max, v_z_minus_max))
 
     if M > 0 and hermite:
-        # Hermite advection (Issue #157): each eigencombination of the ladder
-        # matrix T moves with stream function Φ + √β_i λ_j Ψ. |∇⊥(Φ + cΨ)|²
-        # is convex in c, so over real λ_j the max sits at λ_lo or λ_hi.
+        # Issue #157: |∇⊥(Φ + cΨ)|² is convex in c, so over real λ_j the max
+        # sits at λ_lo or λ_hi.
         validate_closure(closure, M)
         lam_lo, lam_hi, lam_complex = _streaming_eigenvalue_extremes(
             M, float(Lambda), closure
@@ -2097,24 +1617,12 @@ def cfl_timestep_estimate(
             v_hermite = jnp.maximum(v_hermite, v_complex)
         v_max = jnp.maximum(v_max, v_hermite)
 
-    # CFL timestep
     dt_cfl = cfl_safety * min_spacing / v_max
-
-    # Note: No parallel Hermite streaming constraint needed for either scheme.
-    # - Lawson path: the integrating factor handles oscillatory streaming
-    #   terms exactly (unitary propagator).
-    # - IMEX path (Issue #137): streaming is part of the implicit operator
-    #   L and solved unconditionally stably each stage.
 
     return dt_cfl
 
 
-# =============================================================================
-# Exact slice-advection radius (Issue #189)
-# =============================================================================
-
-# RK4 is stable on the imaginary axis for |dt·ρ| ≤ 2√2: with y = dt·ρ,
-# |R(iy)|² = 1 - y⁶(8 - y²)/576 for R(z) = 1 + z + z²/2 + z³/6 + z⁴/24.
+# RK4's stability limit on the imaginary axis (see compute_cfl_timestep).
 RK4_IMAGINARY_AXIS_LIMIT: float = 2.0 * math.sqrt(2.0)
 
 
@@ -2142,59 +1650,42 @@ def slice_advection_radius(
     check_every: int = 10,
     seed: int = 0,
 ) -> SliceAdvectionRadius:
-    """
-    Spectral radius ρ_c of the dealiased slice advection operator, on the device.
+    """Spectral radius ρ_c of the dealiased slice advection operator, for each c in slice_speeds, on the device.
 
-    Slice j of the Hermite hierarchy is advected by the stream function
-    Φ + c_j Ψ with c_j = √β_i λ_j (see _slice_advection_rhs). The explicit
-    stages of lawson_rk4 and imex_ars343 apply
+    Slice j is advected by Φ + c_j Ψ, c_j = √β_i λ_j (_slice_advection_rhs), and
+    the explicit stages of lawson_rk4 and imex_ars343 apply
         A_c: a ↦ P{Φ + cΨ, a},
-    with P the projection onto the 2/3 band without the k = 0 mode. This
-    function returns ρ_c for every c in slice_speeds, batched.
+    with P the projection onto the 2/3 band without the k = 0 mode. Use it as
+    dt ≤ RK4_IMAGINARY_AXIS_LIMIT / max_c ρ_c (compute_cfl_timestep(mode="exact")).
 
-    Why the norm: Φ and Ψ are first projected onto the band. For band-limited
-    f and a, every alias of the product ∂f·∂a lands outside the band, so
-    P{f, a} is the exact Galerkin truncation of the continuum bracket, and
-    ∫ b {f, a} = -∫ a {f, b} makes A_c skew-adjoint on the band. Its
-    eigenvalues are then ±iω, and ρ_c = ‖A_c‖ = √λ_max(-A_c²). The
-    projection matters only for z± content outside the band, which the
-    nonlinear terms never create (initial conditions or forcing can). The
-    stepper's operator built from such z± is not skew: aliasing puts its
+    Why the norm: Φ and Ψ are first projected onto the band. For band-limited f
+    and a, every alias of ∂f·∂a lands outside the band, so P{f, a} is the exact
+    Galerkin truncation of the bracket, and ∫ b {f, a} = -∫ a {f, b} makes A_c
+    skew-adjoint on the band: its eigenvalues are ±iω and ρ_c = ‖A_c‖ =
+    √λ_max(-A_c²). The projection matters only for z± content outside the band,
+    which the nonlinear terms never create (initial conditions or forcing can).
+    The stepper's operator built from such z± is not skew: aliasing puts its
     eigenvalues off the imaginary axis.
 
-    Method: Lanczos on the symmetric operator -A_c², all c at once, inside
-    lax.while_loop. Each step costs two calls to _slice_advection_rhs, the
-    stepper's own operator: 6 FFTs of the S slices. The gradients of Φ and Ψ
-    are computed once, outside the loop. Vectors stay in the half spectrum, with
-    the real-space inner product (modes with 0 < kx index < Nx/2 count
-    twice). There is no reorthogonalization, so a long run grows ghost
-    copies of converged Ritz values, but none exceeds λ_max. Every
-    check_every steps the top Ritz pair (θ, s) of the tridiagonal matrix is
-    computed, and c is converged when β_k·|s_k| ≤ tol·θ, ARPACK's criterion
-    (scipy eigsh's tol). θ approaches ρ_c² from below and lies within tol·θ
-    of an eigenvalue, so √θ is within tol/2 of a singular value of A_c. On
-    developed turbulence at 64³ and 128³ (M = 64) it converges in 20-40
-    steps at tol = 1e-3 and agrees with eigsh to about 1e-7.
+    Method: Lanczos on -A_c², all c at once, inside lax.while_loop. Each step
+    makes two _slice_advection_rhs calls, the stepper's own operator: 6 FFTs of
+    the S slices. ∇Φ and ∇Ψ are computed once. Vectors stay in the half
+    spectrum with the real-space inner product. There is no reorthogonalization,
+    so a long run grows ghost copies of converged Ritz values, but none exceeds
+    λ_max. Every check_every steps the top Ritz pair (θ, s) of the tridiagonal
+    matrix is computed, and c is converged when β_k·|s_k| ≤ tol·θ, ARPACK's
+    criterion (scipy eigsh's tol). θ approaches ρ_c² from below and lies within
+    tol·θ of an eigenvalue, so √θ is within tol/2 of a singular value of A_c. On
+    developed turbulence at 64³ and 128³ (M = 64) it converges in 20-40 steps at
+    tol = 1e-3 and agrees with eigsh to about 1e-7.
 
-    Use it as dt ≤ RK4_IMAGINARY_AXIS_LIMIT / max_c ρ_c; see
-    compute_cfl_timestep(mode="exact").
+    slice_speeds: c [S], real. ‖A_c‖ is convex in c, so √β_i λ_min and
+    √β_i λ_max bound every slice. tol (traced): relative tolerance on ρ_c².
+    max_iter (static): iteration cap, rounded up to a multiple of check_every;
+    it sizes the stored tridiagonal matrix. check_every (static): Lanczos steps
+    between convergence checks. seed (traced): PRNG seed of the start vector.
 
-    Args:
-        z_plus, z_minus: Elsasser fields in Fourier space [Nz, Ny, Nx//2+1]
-        slice_speeds: Coefficients c of Ψ [S], real. ‖A_c‖ is convex in c,
-            so the two extremes √β_i λ_min and √β_i λ_max bound every slice.
-        kx, ky: Wavenumber arrays
-        dealias_mask: 2/3 dealiasing mask [Nz, Ny, Nx//2+1]
-        Nz, Ny, Nx: Grid dimensions (static)
-        tol: Relative tolerance on ρ_c² (traced)
-        max_iter: Iteration cap (static; rounded up to a multiple of
-            check_every). It sizes the stored tridiagonal matrix.
-        check_every: Lanczos steps between convergence checks (static)
-        seed: PRNG seed of the random start vector (traced)
-
-    Returns:
-        SliceAdvectionRadius(rho, iterations, converged). An entry with
-        converged False underestimates ρ_c.
+    Returns SliceAdvectionRadius; an entry with converged False underestimates ρ_c.
     """
     real_dtype = jnp.real(z_plus).dtype
     complex_dtype = z_plus.dtype
@@ -2292,9 +1783,9 @@ def _exact_slice_timestep(state: KRMHDState, closure: str) -> float | None:
     """2√2/ρ for the slice advection of state (compute_cfl_timestep, mode="exact").
 
     ρ is the larger radius of the two extreme slices, c = √β_i λ_min and
-    √β_i λ_max; the norm is convex in c, so they bound every slice. Returns
-    None, with a warning, when Lanczos does not converge, and the caller
-    falls back to the Courant estimate.
+    √β_i λ_max; the norm is convex in c, so they bound every slice. Returns None,
+    with a warning, when Lanczos does not converge, and the caller falls back to
+    the Courant estimate. Raises ValueError if T has complex eigenvalues.
     """
     validate_closure(closure, state.M)
     lam_lo, lam_hi, lam_complex = _streaming_eigenvalue_extremes(
