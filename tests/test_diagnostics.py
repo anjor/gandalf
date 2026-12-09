@@ -29,13 +29,10 @@ from krmhd.diagnostics import (
     energy_spectrum_perpendicular_kinetic,
     energy_spectrum_perpendicular_magnetic,
     energy_spectrum_parallel,
-    energy_spectrum_2d,
-    compute_dissipation_rate,
     EnergyHistory,
     plot_state,
     plot_energy_history,
     plot_energy_spectrum,
-    plot_energy_spectrum_2d,
     spectral_pad_and_ifft,
     interpolate_on_fine_grid,
     compute_magnetic_field_components,
@@ -552,102 +549,6 @@ class TestEnergySpectrumParallel:
         assert jnp.allclose(E_parallel, 0.0, atol=1e-10), "Zero state has non-zero parallel spectrum"
 
 
-class TestEnergySpectrum2D:
-    """Test 2D anisotropic energy spectrum E(k⊥, k∥)."""
-
-    def test_2d_spectrum_shape(self):
-        """Test output shapes match expected dimensions."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=1.0, seed=42)
-
-        n_perp_bins = 16
-        k_perp, k_par, E_2d = energy_spectrum_2d(state, n_perp_bins=n_perp_bins)
-
-        n_kpar = grid.Nz // 2 + 1
-        assert k_perp.shape == (n_perp_bins,), f"k_perp shape {k_perp.shape}"
-        assert k_par.shape == (n_kpar,), f"k_par shape {k_par.shape}"
-        assert E_2d.shape == (n_perp_bins, n_kpar), f"E_2d shape {E_2d.shape}"
-        assert jnp.all(E_2d >= 0), "E_2d has negative values"
-
-    def test_2d_spectrum_zero_state(self):
-        """Zero state should produce zero 2D spectrum."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        state = KRMHDState(
-            z_plus=jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64),
-            z_minus=jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64),
-            g=jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1, 11), dtype=jnp.complex64),
-            M=10, beta_i=1.0, v_th=1.0, nu=0.01, Lambda=1.0, time=0.0, grid=grid,
-        )
-
-        k_perp, k_par, E_2d = energy_spectrum_2d(state, n_perp_bins=16)
-        assert jnp.allclose(E_2d, 0.0, atol=1e-10), "Zero state has non-zero 2D spectrum"
-
-    def test_2d_spectrum_single_mode(self):
-        """Single Alfvén wave energy lands in correct (k⊥, k∥) bin."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=2.0, amplitude=0.1)
-
-        k_perp, k_par, E_2d = energy_spectrum_2d(state, n_perp_bins=32)
-
-        # Find peak location
-        peak_idx = jnp.unravel_index(jnp.argmax(E_2d), E_2d.shape)
-        k_perp_peak = k_perp[peak_idx[0]]
-        k_par_peak = k_par[peak_idx[1]]
-
-        # Expected: k⊥ = 1.0, |k∥| = 2.0
-        dk_perp = k_perp[1] - k_perp[0]
-        assert jnp.abs(k_perp_peak - 1.0) < 2 * dk_perp, \
-            f"k⊥ peak at {k_perp_peak:.2f}, expected 1.0"
-        assert jnp.abs(k_par_peak - 2.0) < 0.5, \
-            f"k∥ peak at {k_par_peak:.2f}, expected 2.0"
-
-    def test_2d_spectrum_parseval(self):
-        """Total integral of 2D spectrum should approximate E_total."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=1.0, seed=42)
-
-        k_perp, k_par, E_2d = energy_spectrum_2d(state, n_perp_bins=32)
-
-        dk_perp = k_perp[1] - k_perp[0]
-        E_from_2d = jnp.sum(E_2d) * dk_perp
-
-        energies = compute_energy(state)
-        E_total = energies['total']
-
-        rel_error = jnp.abs(E_from_2d - E_total) / E_total
-        assert rel_error < 0.15, \
-            f"2D spectrum integral {E_from_2d:.6f} != E_total {E_total:.6f} (error {rel_error:.2%})"
-
-    def test_2d_spectrum_marginal_matches_perpendicular(self):
-        """Summing 2D spectrum over k∥ should approximate E(k⊥)."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=1.0, seed=42)
-
-        n_bins = 32
-        k_perp_2d, k_par, E_2d = energy_spectrum_2d(state, n_perp_bins=n_bins)
-        k_perp_1d, E_perp_1d = energy_spectrum_perpendicular(state, n_bins=n_bins)
-
-        # Marginal: sum over k∥ axis (no dk factor since k∥ is discrete)
-        E_perp_from_2d = jnp.sum(E_2d, axis=1)
-
-        # Should match within 10%
-        # Compare only bins with significant energy
-        max_E = jnp.max(E_perp_1d)
-        significant = E_perp_1d > 0.01 * max_E
-        if jnp.any(significant):
-            rel_errors = jnp.abs(E_perp_from_2d[significant] - E_perp_1d[significant]) / E_perp_1d[significant]
-            assert jnp.max(rel_errors) < 0.15, \
-                f"Marginal k∥ mismatch: max relative error {jnp.max(rel_errors):.2%}"
-
-    def test_2d_spectrum_plot_runs(self):
-        """Verify plot function runs without error."""
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=1.0, seed=42)
-
-        k_perp, k_par, E_2d = energy_spectrum_2d(state, n_perp_bins=16)
-        plot_energy_spectrum_2d(k_perp, k_par, E_2d, show=False)
-
-
 class TestEnergyHistory:
     """Test energy history tracking."""
 
@@ -695,58 +596,6 @@ class TestEnergyHistory:
         # Use approximate comparison for floating point values
         expected_times = [0.0, 0.1, 0.2, 0.3, 0.4]
         assert np.allclose(history.times, expected_times, rtol=1e-10)
-
-    def test_energy_history_to_dict(self):
-        """Test converting energy history to dictionary."""
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, amplitude=0.1)
-
-        history = EnergyHistory()
-        history.append(state)
-
-        data = history.to_dict()
-
-        assert 'times' in data
-        assert 'E_magnetic' in data
-        assert 'E_kinetic' in data
-        assert 'E_total' in data
-
-        assert len(data['times']) == 1
-
-    def test_magnetic_fraction(self):
-        """Test computing magnetic energy fraction."""
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        history = EnergyHistory()
-
-        # Append multiple states
-        for i in range(3):
-            state = initialize_alfven_wave(grid, M=10, amplitude=0.1)
-            state = state.model_copy(update={'time': float(i * 0.1)})
-            history.append(state)
-
-        mag_frac = history.magnetic_fraction()
-
-        assert mag_frac.shape == (3,)
-        assert jnp.all((mag_frac >= 0) & (mag_frac <= 1)), "Magnetic fraction outside [0, 1]"
-
-    def test_dissipation_rate(self):
-        """Test computing dissipation rate."""
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        history = EnergyHistory()
-
-        # Append states with decreasing energy (simulating dissipation)
-        for i in range(5):
-            state = initialize_alfven_wave(grid, M=10, amplitude=0.1 * (0.9**i))
-            state = state.model_copy(update={'time': float(i * 0.1)})
-            history.append(state)
-
-        dE_dt = history.dissipation_rate()
-
-        assert dE_dt.shape == (4,), "Dissipation rate should have length N-1"
-        # Dissipation should be negative (energy decreasing)
-        assert jnp.all(dE_dt < 0), "Dissipation rate should be negative"
 
 
 class TestVisualizationFunctions:
@@ -2097,40 +1946,6 @@ class TestPhaseMixingEnergy:
             assert jnp.allclose(E_unmix, 0.0, atol=1e-10), f"Zero state unmixing energy should be zero at m={m}"
 
 
-class TestPhaseMixingVisualization:
-    """Test phase mixing visualization functions (smoke tests)."""
-
-    def test_plot_hermite_flux_spectrum_runs(self):
-        """Test that plot_hermite_flux_spectrum runs without errors."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=42)
-
-        from krmhd.diagnostics import plot_hermite_flux_spectrum
-
-        # Should run without errors and close figure
-        plot_hermite_flux_spectrum(state, show=False)
-
-    def test_plot_hermite_moment_energy_runs(self):
-        """Test that plot_hermite_moment_energy runs without errors."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=42)
-
-        from krmhd.diagnostics import plot_hermite_moment_energy
-
-        # Should run without errors and close figure
-        plot_hermite_moment_energy(state, show=False)
-
-    def test_plot_phase_mixing_2d_runs(self):
-        """Test that plot_phase_mixing_2d runs without errors."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=42)
-
-        from krmhd.diagnostics import plot_phase_mixing_2d
-
-        # Should run without errors and close figure
-        plot_phase_mixing_2d(state, m=0, kz_index=0, show=False)
-
-
 class TestTurbulenceDiagnostics:
     """Test compute_turbulence_diagnostics() for Issue #82 investigation."""
 
@@ -2382,145 +2197,18 @@ class TestTurbulenceDiagnostics:
             "Critical balance ratio must be non-negative"
 
 
-class TestComputeDissipationRate:
-    """Test compute_dissipation_rate() for Issue #118."""
-
-    def test_return_structure(self):
-        """Test that return dict has correct keys."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-
-        result = compute_dissipation_rate(state, eta=0.1, nu=0.1)
-        assert 'collisional' in result
-        assert 'resistive' in result
-        assert 'total' in result
-
-    def test_total_equals_sum(self):
-        """Test that total = collisional + resistive."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-
-        result = compute_dissipation_rate(state, eta=0.1, nu=0.1, hyper_r=2, hyper_n=2)
-        assert abs(result['total'] - (result['collisional'] + result['resistive'])) < 1e-10
-
-    def test_zero_state_zero_dissipation(self):
-        """Zero state should give zero dissipation."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = KRMHDState(
-            z_plus=jnp.zeros((8, 16, 9), dtype=complex),
-            z_minus=jnp.zeros((8, 16, 9), dtype=complex),
-            g=jnp.zeros((8, 16, 9, 11), dtype=complex),
-            M=10, beta_i=1.0, v_th=1.0, nu=0.01, Lambda=1.0,
-            time=0.0, grid=grid,
-        )
-
-        result = compute_dissipation_rate(state, eta=1.0, nu=1.0)
-        assert result['collisional'] == 0.0
-        assert result['resistive'] == 0.0
-        assert result['total'] == 0.0
-
-    def test_zero_g_zero_collisional(self):
-        """When g=0, collisional dissipation should be zero."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-        # g is zero by default in initialize_random_spectrum
-
-        result = compute_dissipation_rate(state, eta=0.1, nu=1.0)
-        assert result['collisional'] == 0.0
-        assert result['resistive'] > 0.0
-
-    def test_zero_elsasser_zero_resistive(self):
-        """When z+=z-=0, resistive dissipation should be zero."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-        # Put energy in g at m>=2, zero out Elsasser fields
-        g_with_energy = state.g.at[:, :, :, 2].set(0.01 + 0j)
-        state = state.model_copy(update={
-            'z_plus': jnp.zeros_like(state.z_plus),
-            'z_minus': jnp.zeros_like(state.z_minus),
-            'g': g_with_energy,
-        })
-
-        result = compute_dissipation_rate(state, eta=1.0, nu=0.1)
-        assert result['resistive'] == 0.0
-        assert result['collisional'] > 0.0
-
-    def test_positive_dissipation_with_high_moments(self):
-        """State with z± energy and g energy at m>=2 should give positive dissipation."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-        # Manually seed m=2 to get collisional dissipation (m=0,1 are exempt)
-        g_with_energy = state.g.at[:, :, :, 2].set(0.01 + 0j)
-        state = state.model_copy(update={'g': g_with_energy})
-
-        result = compute_dissipation_rate(state, eta=0.1, nu=0.1)
-        assert result['resistive'] > 0.0
-        assert result['collisional'] > 0.0
-        assert result['total'] > 0.0
-
-    def test_consistency_with_energy_decay(self):
-        """Dissipation rate should predict energy change from one dissipation-only step."""
-        from krmhd.timestepping import gandalf_step
-        from krmhd.physics import energy
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-
-        eta = 0.5
-        dt = 0.001
-        hyper_r = 1
-
-        # Compute predicted dissipation rate
-        diss = compute_dissipation_rate(state, eta=eta, nu=0.0, hyper_r=hyper_r, hyper_n=1)
-
-        # Take one timestep (v_A=0 to minimize nonlinear effects, small dt)
-        state_new = gandalf_step(state, dt=dt, eta=eta, v_A=0.0, hyper_r=hyper_r)
-
-        E_before = energy(state)['total']
-        E_after = energy(state_new)['total']
-        dE = E_after - E_before
-
-        # dE should be approximately -dissipation_rate * dt
-        predicted_dE = -diss['resistive'] * dt
-        # Allow 10% relative error (RK2 + nonlinear coupling introduce small errors)
-        if abs(predicted_dE) > 1e-15:
-            rel_error = abs(dE - predicted_dE) / abs(predicted_dE)
-            assert rel_error < 0.1, (
-                f"Energy change {dE:.6e} doesn't match predicted {predicted_dE:.6e} "
-                f"(rel error {rel_error:.2%})"
-            )
-
-    def test_dissipation_scales_linearly(self):
-        """Dissipation rate should scale linearly with eta and nu."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_random_spectrum(grid, M=10, amplitude=0.1, seed=42)
-        # Seed m=2 for collisional dissipation
-        g_with_energy = state.g.at[:, :, :, 2].set(0.01 + 0j)
-        state = state.model_copy(update={'g': g_with_energy})
-
-        r1 = compute_dissipation_rate(state, eta=0.1, nu=0.1)
-        r2 = compute_dissipation_rate(state, eta=0.2, nu=0.1)
-        r3 = compute_dissipation_rate(state, eta=0.1, nu=0.2)
-
-        # Resistive should scale linearly with eta
-        assert abs(r2['resistive'] / r1['resistive'] - 2.0) < 1e-6
-        # Collisional should scale linearly with nu
-        assert abs(r3['collisional'] / r1['collisional'] - 2.0) < 1e-6
-
+class TestCollisionalFreeEnergyLoss:
     @pytest.mark.parametrize("scheme", ["imex_rk222", "lawson_rk4"])
     def test_collisional_rate_is_free_energy_loss_symmetric_closure(self, scheme):
         """
-        Under closure="symmetric", -dW/dt from one short gandalf_step equals
-        Nx·Ny·collisional when both W and the rate use closure="symmetric"
-        (Issue #164).
-
         z± = 0 and η = 0, so W changes only through streaming (which conserves
         the symmetric-closure W) and hyper-collisions. hyper_n = 4 puts most of
         the collisional loss on g_M, where the closure weight p_M ≈ 1/2 differs
         from 1, so the zero-closure rate misses by tens of percent.
         """
         from jax.experimental import enable_x64
-        from krmhd.diagnostics import hermite_free_energy
+        from krmhd.diagnostics import hermite_free_energy, hermite_moment_energy
+        from krmhd.hermite import free_energy_weights
         from krmhd.timestepping import gandalf_step
 
         M, Lambda, nu, hyper_n, dt = 4, float(np.sqrt(5.0)), 1.0, 4, 1e-5
@@ -2543,14 +2231,13 @@ class TestComputeDissipationRate:
                                scheme=scheme, closure="symmetric")
             dW_dt = (hermite_free_energy(new, closure="symmetric") - W0) / dt
 
-            N_perp = grid.Nx * grid.Ny
-            rate_sym = compute_dissipation_rate(
-                state, eta=0.0, nu=nu, hyper_n=hyper_n, closure="symmetric"
-            )["collisional"]
-            rate_zero = compute_dissipation_rate(
-                state, eta=0.0, nu=nu, hyper_n=hyper_n
-            )["collisional"]
+            m = np.arange(M + 1)
+            damping = np.where(m >= 2, nu * (m / M) ** hyper_n, 0.0)
+            E_m = np.real(np.asarray(hermite_moment_energy(state)))
+
+            def collisional_loss(closure):
+                return float(np.sum(2.0 * damping * free_energy_weights(M, Lambda, closure) * E_m))
 
             assert dW_dt < 0.0
-            assert -dW_dt == pytest.approx(N_perp * rate_sym, rel=1e-4)
-            assert abs(-dW_dt - N_perp * rate_zero) > 0.1 * abs(dW_dt)
+            assert -dW_dt == pytest.approx(collisional_loss("symmetric"), rel=1e-4)
+            assert abs(-dW_dt - collisional_loss("zero")) > 0.1 * abs(dW_dt)

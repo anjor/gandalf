@@ -2,7 +2,7 @@
 Tests for KRMHD physics operations.
 
 Validates:
-- Poisson bracket {f,g} = ẑ·(∇f × ∇g) for 2D and 3D
+- Poisson bracket {f,g} = ẑ·(∇f × ∇g) in 3D
 - Anti-symmetry: {f,g} = -{g,f}
 - Linearity properties
 - Conservation properties
@@ -19,363 +19,17 @@ from jax.experimental import enable_x64
 
 from krmhd.hermite import compute_streaming_matrix
 from krmhd.spectral import (
-    SpectralGrid2D,
     SpectralGrid3D,
     enforce_hermitian,
-    rfft2_forward,
-    rfft2_inverse,
     rfftn_forward,
     rfftn_inverse,
 )
 from krmhd.physics import (
-    poisson_bracket_2d,
     poisson_bracket_3d,
     g_rhs,
-    hyperdiffusion,
-    hyperresistivity,
     KRMHDState,
     initialize_alfven_wave,
 )
-
-
-class TestPoissonBracket2D:
-    """Test suite for 2D Poisson bracket implementation."""
-
-    def test_analytical_sin_cos(self):
-        """
-        Test analytical solution: f=sin(x), g=cos(y).
-
-        Expected result:
-        {f,g} = ∂f/∂x · ∂g/∂y - ∂f/∂y · ∂g/∂x
-              = cos(x) · (-sin(y)) - 0 · 0
-              = -cos(x)sin(y)
-        """
-        grid = SpectralGrid2D.create(Nx=128, Ny=128, Lx=2*jnp.pi, Ly=2*jnp.pi)
-
-        # Create coordinate arrays
-        x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-        y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-        X, Y = jnp.meshgrid(x, y, indexing='ij')
-
-        # f = sin(x), g = cos(y) in [Ny, Nx] ordering
-        f = jnp.sin(X).T
-        g = jnp.cos(Y).T
-
-        # Transform to Fourier space
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-
-        # Compute Poisson bracket
-        bracket_k = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket = rfft2_inverse(bracket_k, grid.Ny, grid.Nx)
-
-        # Expected: {f,g} = ∂f/∂x · ∂g/∂y - ∂f/∂y · ∂g/∂x
-        #                 = cos(x) · (-sin(y)) - 0 · 0 = -cos(x)sin(y)
-        expected = -jnp.cos(X).T * jnp.sin(Y).T
-
-        # Check relative error
-        error = jnp.max(jnp.abs(bracket - expected))
-        rel_error = error / jnp.max(jnp.abs(expected))
-
-        # float32 precision: expect errors ~1e-5 with multiple FFTs
-        assert rel_error < 1e-4, f"Relative error {rel_error} exceeds tolerance"
-
-    def test_analytical_sin_sin(self):
-        """
-        Test with f=sin(kx·x), g=sin(ky·y) for specific wavenumbers.
-
-        {f,g} = ∂f/∂x · ∂g/∂y - ∂f/∂y · ∂g/∂x
-              = (kx·cos(kx·x)) · (ky·cos(ky·y)) - 0 · 0
-              = kx·ky·cos(kx·x)cos(ky·y)
-        """
-        grid = SpectralGrid2D.create(Nx=128, Ny=128, Lx=2*jnp.pi, Ly=2*jnp.pi)
-
-        # Wavenumbers
-        kx_mode = 2.0
-        ky_mode = 3.0
-
-        # Create coordinate arrays
-        x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-        y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-        X, Y = jnp.meshgrid(x, y, indexing='ij')
-
-        # f = sin(kx·x), g = sin(ky·y) in [Ny, Nx] ordering
-        f = jnp.sin(kx_mode * X).T
-        g = jnp.sin(ky_mode * Y).T
-
-        # Transform to Fourier space
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-
-        # Compute Poisson bracket
-        bracket_k = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket = rfft2_inverse(bracket_k, grid.Ny, grid.Nx)
-
-        # Expected: kx·ky·cos(kx·x)cos(ky·y)
-        expected = kx_mode * ky_mode * jnp.cos(kx_mode * X).T * jnp.cos(ky_mode * Y).T
-
-        # Check relative error
-        error = jnp.max(jnp.abs(bracket - expected))
-        rel_error = error / jnp.max(jnp.abs(expected))
-
-        # float32 precision: expect errors ~1e-5 with multiple FFTs
-        assert rel_error < 1e-4, f"Relative error {rel_error} exceeds tolerance"
-
-    def test_antisymmetry(self):
-        """Test anti-symmetry property: {f,g} = -{g,f}."""
-        grid = SpectralGrid2D.create(Nx=128, Ny=128)
-
-        # Create physically valid smooth real fields
-        key = jax.random.PRNGKey(42)
-        key1, key2 = jax.random.split(key)
-
-        # Two-pass smoothing: random → FFT → dealias → IFFT → FFT
-        f = jax.random.normal(key1, (grid.Ny, grid.Nx))
-        g = jax.random.normal(key2, (grid.Ny, grid.Nx))
-
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-        f_k = f_k * grid.dealias_mask
-        g_k = g_k * grid.dealias_mask
-        f = rfft2_inverse(f_k, grid.Ny, grid.Nx)
-        g = rfft2_inverse(g_k, grid.Ny, grid.Nx)
-
-        # Re-transform to Fourier space
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-
-        # Compute both orderings
-        bracket_fg = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket_gf = poisson_bracket_2d(g_k, f_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-
-        # Check anti-symmetry
-        max_diff = jnp.max(jnp.abs(bracket_fg + bracket_gf))
-
-        # float32 precision with random fields: expect errors ~0.01-0.05
-        # (Multiple FFTs + dealiasing + nonlinear products accumulate error)
-        assert max_diff < 0.1, f"Anti-symmetry violated: max|{{f,g}} + {{g,f}}| = {max_diff}"
-
-    def test_linearity_first_argument(self):
-        """Test linearity in first argument: {af + bh, g} = a{f,g} + b{h,g}."""
-        grid = SpectralGrid2D.create(Nx=128, Ny=128)
-
-        # Create physically valid smooth real fields
-        key = jax.random.PRNGKey(43)
-        keys = jax.random.split(key, 3)
-
-        # Two-pass smoothing for each field
-        f = jax.random.normal(keys[0], (grid.Ny, grid.Nx))
-        h = jax.random.normal(keys[1], (grid.Ny, grid.Nx))
-        g = jax.random.normal(keys[2], (grid.Ny, grid.Nx))
-
-        f_k = rfft2_forward(f)
-        h_k = rfft2_forward(h)
-        g_k = rfft2_forward(g)
-        f_k = f_k * grid.dealias_mask
-        h_k = h_k * grid.dealias_mask
-        g_k = g_k * grid.dealias_mask
-        f = rfft2_inverse(f_k, grid.Ny, grid.Nx)
-        h = rfft2_inverse(h_k, grid.Ny, grid.Nx)
-        g = rfft2_inverse(g_k, grid.Ny, grid.Nx)
-
-        # Re-transform to Fourier space
-        f_k = rfft2_forward(f)
-        h_k = rfft2_forward(h)
-        g_k = rfft2_forward(g)
-
-        # Scalars
-        a = 2.5
-        b = -1.3
-
-        # Compute {af + bh, g}
-        bracket_left = poisson_bracket_2d(a * f_k + b * h_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-
-        # Compute a{f,g} + b{h,g}
-        bracket_f = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket_h = poisson_bracket_2d(h_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket_right = a * bracket_f + b * bracket_h
-
-        # Check linearity
-        max_diff = jnp.max(jnp.abs(bracket_left - bracket_right))
-
-        # float32 precision with random fields: expect errors ~0.05-0.1
-        # (Linear combinations + multiple bracket evaluations accumulate error)
-        assert max_diff < 0.2, f"Linearity violated: max difference = {max_diff}"
-
-    def test_constant_field(self):
-        """Test that Poisson bracket with constant field is zero: {f, c} = 0."""
-        grid = SpectralGrid2D.create(Nx=128, Ny=128)
-
-        # Create a non-constant field f
-        x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-        y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-        X, Y = jnp.meshgrid(x, y, indexing='ij')
-        f = jnp.sin(2*X).T + jnp.cos(3*Y).T
-        f_k = rfft2_forward(f)
-
-        # Create a constant field (only k=0 mode)
-        c_k = jnp.zeros((grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        c_k = c_k.at[0, 0].set(5.0 + 0j)  # Constant = 5.0
-
-        # Compute {f, c}
-        bracket_k = poisson_bracket_2d(f_k, c_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket = rfft2_inverse(bracket_k, grid.Ny, grid.Nx)
-
-        # Should be zero everywhere
-        max_val = jnp.max(jnp.abs(bracket))
-
-        assert max_val < 1e-10, f"Bracket with constant should be zero, got max = {max_val}"
-
-    def test_dealiasing_applied(self):
-        """Test that dealiasing is applied to the result."""
-        grid = SpectralGrid2D.create(Nx=128, Ny=128)
-
-        # Create test fields
-        key = jax.random.PRNGKey(44)
-        key1, key2 = jax.random.split(key)
-
-        f_k = jax.random.normal(key1, (grid.Ny, grid.Nx//2+1)) + \
-              1j * jax.random.normal(key1, (grid.Ny, grid.Nx//2+1))
-        g_k = jax.random.normal(key2, (grid.Ny, grid.Nx//2+1)) + \
-              1j * jax.random.normal(key2, (grid.Ny, grid.Nx//2+1))
-
-        # Compute bracket
-        bracket_k = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-
-        # Check that modes outside 2/3 cutoff are zero
-        # These should have been zeroed by the dealias mask
-        bracket_high_k = bracket_k * (~grid.dealias_mask)
-
-        max_high_k = jnp.max(jnp.abs(bracket_high_k))
-
-        assert max_high_k < 1e-14, f"High-k modes not zeroed: max = {max_high_k}"
-
-    def test_multiple_resolutions(self):
-        """Test that the Poisson bracket works correctly at multiple resolutions."""
-        resolutions = [64, 128, 256]
-
-        for N in resolutions:
-            grid = SpectralGrid2D.create(Nx=N, Ny=N, Lx=2*jnp.pi, Ly=2*jnp.pi)
-
-            # Create simple test: f=sin(x), g=cos(y)
-            x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-            y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-            X, Y = jnp.meshgrid(x, y, indexing='ij')
-
-            f = jnp.sin(X).T
-            g = jnp.cos(Y).T
-
-            f_k = rfft2_forward(f)
-            g_k = rfft2_forward(g)
-
-            bracket_k = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-            bracket = rfft2_inverse(bracket_k, grid.Ny, grid.Nx)
-
-            expected = -jnp.cos(X).T * jnp.sin(Y).T
-
-            rel_error = jnp.max(jnp.abs(bracket - expected)) / jnp.max(jnp.abs(expected))
-
-            # float32 precision: expect errors ~1e-5 with multiple FFTs
-            assert rel_error < 1e-4, f"Resolution {N}: relative error {rel_error} exceeds tolerance"
-
-    def test_mean_preserving(self):
-        """
-        Test that Poisson bracket preserves spatial mean: bracket_k[0, 0] = 0.
-
-        Since {f,g} involves only derivatives, and derivatives of constants are zero,
-        the k=0 mode (spatial mean) of the bracket must be zero.
-        This is essential for conservation of total integrated quantities.
-        """
-        grid = SpectralGrid2D.create(Nx=128, Ny=128)
-
-        # Create smooth random fields with non-zero mean
-        key = jax.random.PRNGKey(200)
-        key1, key2 = jax.random.split(key)
-
-        # Two-pass smoothing
-        f = jax.random.normal(key1, (grid.Ny, grid.Nx))
-        g = jax.random.normal(key2, (grid.Ny, grid.Nx))
-
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-        f_k = f_k * grid.dealias_mask
-        g_k = g_k * grid.dealias_mask
-        f = rfft2_inverse(f_k, grid.Ny, grid.Nx)
-        g = rfft2_inverse(g_k, grid.Ny, grid.Nx)
-
-        # Add constant offsets after smoothing
-        f = f + 5.0
-        g = g - 3.0
-
-        # Transform to Fourier space
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-
-        # Compute bracket
-        bracket_k = poisson_bracket_2d(f_k, g_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-
-        # Check k=0 mode (spatial mean)
-        k0_mode = float(jnp.abs(bracket_k[0, 0]))
-
-        # Same scaling argument as test_mean_preserving_3d: bracket_k[0,0] is
-        # the unnormalized sum of {f,g} over all N = Ny*Nx points, so its
-        # float32 floor is eps * log2(N) * ||{f,g}||_2 = 4e-2 here -- four times
-        # *larger* than the old absolute `< 0.01`, which therefore only passed
-        # by luck (the measured value is 3.9e-3, well inside the bound but with
-        # only 2.6x margin).  Scale to the bracket's own Fourier magnitude so
-        # the assertion is meaningful on any FFT backend.
-        bracket_scale = float(jnp.max(jnp.abs(bracket_k)))
-
-        assert k0_mode < 1e-5 * bracket_scale, (
-            f"k=0 mode should be zero, got {k0_mode} "
-            f"(bracket scale {bracket_scale:.4g}, "
-            f"relative {k0_mode / bracket_scale:.3e})"
-        )
-
-    def test_l2_norm_conservation(self):
-        """
-        Test that ∫ f · {g, f} dx = 0 (advection conserves L2 norm).
-
-        This is the fundamental property ensuring energy conservation in KRMHD.
-        When ∂A∥/∂t = {φ, A∥}, the magnetic energy ∫ A∥² dx must be conserved.
-
-        We compute the integral in real space directly for accuracy.
-        """
-        grid = SpectralGrid2D.create(Nx=128, Ny=128, Lx=2*jnp.pi, Ly=2*jnp.pi)
-
-        # Create random smooth real fields
-        key = jax.random.PRNGKey(100)
-        key1, key2 = jax.random.split(key)
-
-        # Create smooth random fields in real space
-        f = jax.random.normal(key1, (grid.Ny, grid.Nx))
-        g = jax.random.normal(key2, (grid.Ny, grid.Nx))
-
-        # Apply simple smoothing (low-pass filter)
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-        f_k = f_k * grid.dealias_mask
-        g_k = g_k * grid.dealias_mask
-        f = rfft2_inverse(f_k, grid.Ny, grid.Nx)
-        g = rfft2_inverse(g_k, grid.Ny, grid.Nx)
-
-        # Re-transform to Fourier space
-        f_k = rfft2_forward(f)
-        g_k = rfft2_forward(g)
-
-        # Compute {g, f} (advection of f by g)
-        bracket_k = poisson_bracket_2d(g_k, f_k, grid.kx, grid.ky, grid.Ny, grid.Nx, grid.dealias_mask)
-        bracket = rfft2_inverse(bracket_k, grid.Ny, grid.Nx)
-
-        # Compute ∫ f · {g, f} dx in real space
-        dx = grid.Lx / grid.Nx
-        dy = grid.Ly / grid.Ny
-        integral = jnp.sum(f * bracket) * dx * dy
-
-        # The integral should be zero (advection conserves L2 norm)
-        # Float32 precision with multiple FFTs: expect errors ~1e-4 to 1e-3
-        assert jnp.abs(integral) < 1e-2, \
-            f"L2 norm conservation violated: ∫ f·{{g,f}} dx = {integral}"
 
 
 class TestPoissonBracket3D:
@@ -534,7 +188,6 @@ class TestPoissonBracket3D:
         """
         Test that ∫ f · {g, f} dx = 0 in 3D (advection conserves L2 norm).
 
-        Same fundamental property as 2D, ensuring energy conservation in KRMHD.
         The Poisson bracket is perpendicular-only, so conservation holds at all z.
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
@@ -576,8 +229,6 @@ class TestPoissonBracket3D:
     def test_mean_preserving_3d(self):
         """
         Test that Poisson bracket preserves spatial mean in 3D: bracket_k[0, 0, 0] = 0.
-
-        Same principle as 2D: derivatives kill constants, so k=0 mode must be zero.
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
 
@@ -1210,76 +861,9 @@ class TestElsasserConversions:
         assert jnp.allclose(z_plus, 1.0), f"z_plus should be 1.0, got {jnp.mean(z_plus)}"
         assert jnp.allclose(z_minus, 1.0), f"z_minus should be 1.0, got {jnp.mean(z_minus)}"
 
-    def test_elsasser_to_physical_basic(self):
-        """Test basic conversion from Elsasser to physical variables."""
-        from krmhd.physics import elsasser_to_physical
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        # Simple test case: z_plus = 2, z_minus = 0
-        z_plus = 2.0 * jnp.ones((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-        z_minus = jnp.zeros_like(z_plus)
-
-        phi, A_parallel = elsasser_to_physical(z_plus, z_minus)
-
-        # Expected: phi = (2 + 0)/2 = 1, A_parallel = (2 - 0)/2 = 1
-        assert jnp.allclose(phi, 1.0), f"phi should be 1.0, got {jnp.mean(phi)}"
-        assert jnp.allclose(A_parallel, 1.0), f"A_parallel should be 1.0, got {jnp.mean(A_parallel)}"
-
-    def test_round_trip_physical_elsasser_physical(self):
-        """Test round-trip conversion: physical → Elsasser → physical."""
-        from krmhd.physics import physical_to_elsasser, elsasser_to_physical
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        # Create random physical fields
-        key = jax.random.PRNGKey(100)
-        key1, key2 = jax.random.split(key)
-
-        phi_orig = jax.random.normal(key1, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) + \
-                   1j * jax.random.normal(key1, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)
-        A_orig = jax.random.normal(key2, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) + \
-                 1j * jax.random.normal(key2, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)
-
-        # Convert to Elsasser and back
-        z_plus, z_minus = physical_to_elsasser(phi_orig, A_orig)
-        phi_back, A_back = elsasser_to_physical(z_plus, z_minus)
-
-        # Should match exactly (linear transformation)
-        # float32 precision: allow small round-off errors
-        assert jnp.allclose(phi_orig, phi_back, rtol=1e-5, atol=1e-6), \
-            f"Round-trip failed for phi: max error = {jnp.max(jnp.abs(phi_orig - phi_back))}"
-        assert jnp.allclose(A_orig, A_back, rtol=1e-5, atol=1e-6), \
-            f"Round-trip failed for A_parallel: max error = {jnp.max(jnp.abs(A_orig - A_back))}"
-
-    def test_round_trip_elsasser_physical_elsasser(self):
-        """Test round-trip conversion: Elsasser → physical → Elsasser."""
-        from krmhd.physics import physical_to_elsasser, elsasser_to_physical
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        # Create random Elsasser fields
-        key = jax.random.PRNGKey(101)
-        key1, key2 = jax.random.split(key)
-
-        z_plus_orig = jax.random.normal(key1, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) + \
-                     1j * jax.random.normal(key1, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)
-        z_minus_orig = jax.random.normal(key2, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) + \
-                      1j * jax.random.normal(key2, (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)
-
-        # Convert to physical and back
-        phi, A_parallel = elsasser_to_physical(z_plus_orig, z_minus_orig)
-        z_plus_back, z_minus_back = physical_to_elsasser(phi, A_parallel)
-
-        # Should match exactly (float32 precision: allow small round-off)
-        assert jnp.allclose(z_plus_orig, z_plus_back, rtol=1e-5, atol=1e-6), \
-            f"Round-trip failed for z_plus: max error = {jnp.max(jnp.abs(z_plus_orig - z_plus_back))}"
-        assert jnp.allclose(z_minus_orig, z_minus_back, rtol=1e-5, atol=1e-6), \
-            f"Round-trip failed for z_minus: max error = {jnp.max(jnp.abs(z_minus_orig - z_minus_back))}"
-
     def test_mathematical_relationships(self):
         """Test the mathematical relationships between physical and Elsasser variables."""
-        from krmhd.physics import physical_to_elsasser, elsasser_to_physical
+        from krmhd.physics import physical_to_elsasser
 
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
@@ -1295,15 +879,6 @@ class TestElsasserConversions:
         # z_minus = phi - A_parallel = 3 - 1 = 2
         assert jnp.allclose(z_plus, 4.0), f"z_plus should be 4.0, got {jnp.mean(z_plus)}"
         assert jnp.allclose(z_minus, 2.0), f"z_minus should be 2.0, got {jnp.mean(z_minus)}"
-
-        # Convert back
-        phi_back, A_back = elsasser_to_physical(z_plus, z_minus)
-
-        # Check relationships
-        # phi = (z_plus + z_minus)/2 = (4 + 2)/2 = 3
-        # A_parallel = (z_plus - z_minus)/2 = (4 - 2)/2 = 1
-        assert jnp.allclose(phi_back, 3.0), f"phi should be 3.0, got {jnp.mean(phi_back)}"
-        assert jnp.allclose(A_back, 1.0), f"A_parallel should be 1.0, got {jnp.mean(A_back)}"
 
     def test_linearity_physical_to_elsasser(self):
         """Test linearity of physical_to_elsasser transformation."""
@@ -1339,43 +914,8 @@ class TestElsasserConversions:
         assert jnp.allclose(z_p_sum, z_p_linear, rtol=1e-5), "Linearity violated for z_plus"
         assert jnp.allclose(z_m_sum, z_m_linear, rtol=1e-5), "Linearity violated for z_minus"
 
-    def test_linearity_elsasser_to_physical(self):
-        """Test linearity of elsasser_to_physical transformation."""
-        from krmhd.physics import elsasser_to_physical
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        # Create random complex Elsasser fields
-        key = jax.random.PRNGKey(103)
-        keys = jax.random.split(key, 8)
-
-        z_p1 = (jax.random.normal(keys[0], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) +
-                1j * jax.random.normal(keys[1], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)).astype(jnp.complex64)
-        z_m1 = (jax.random.normal(keys[2], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) +
-                1j * jax.random.normal(keys[3], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)).astype(jnp.complex64)
-        z_p2 = (jax.random.normal(keys[4], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) +
-                1j * jax.random.normal(keys[5], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)).astype(jnp.complex64)
-        z_m2 = (jax.random.normal(keys[6], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32) +
-                1j * jax.random.normal(keys[7], (grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.float32)).astype(jnp.complex64)
-
-        # Scalars
-        a = 1.5
-        b = -0.8
-
-        # Test linearity
-        phi_sum, A_sum = elsasser_to_physical(a * z_p1 + b * z_p2, a * z_m1 + b * z_m2)
-
-        phi1, A1 = elsasser_to_physical(z_p1, z_m1)
-        phi2, A2 = elsasser_to_physical(z_p2, z_m2)
-        phi_linear = a * phi1 + b * phi2
-        A_linear = a * A1 + b * A2
-
-        assert jnp.allclose(phi_sum, phi_linear, rtol=1e-5), "Linearity violated for phi"
-        assert jnp.allclose(A_sum, A_linear, rtol=1e-5), "Linearity violated for A_parallel"
-
     def test_jit_compilation(self):
-        """Test that conversion functions are JIT-compiled correctly."""
-        from krmhd.physics import physical_to_elsasser, elsasser_to_physical
+        from krmhd.physics import physical_to_elsasser
 
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
@@ -1384,14 +924,13 @@ class TestElsasserConversions:
 
         # Should run without error (already JIT-compiled)
         z_plus, z_minus = physical_to_elsasser(phi, A_parallel)
-        phi_back, A_back = elsasser_to_physical(z_plus, z_minus)
 
-        assert jnp.allclose(phi, phi_back)
-        assert jnp.allclose(A_parallel, A_back)
+        assert jnp.allclose(z_plus, phi)
+        assert jnp.allclose(z_minus, phi)
 
     def test_zero_fields(self):
         """Test conversion with zero fields."""
-        from krmhd.physics import physical_to_elsasser, elsasser_to_physical
+        from krmhd.physics import physical_to_elsasser
 
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
@@ -1404,52 +943,9 @@ class TestElsasserConversions:
         assert jnp.all(z_plus == 0.0), "z_plus should be zero"
         assert jnp.all(z_minus == 0.0), "z_minus should be zero"
 
-        # Zero Elsasser fields
-        z_plus_zero = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-        z_minus_zero = jnp.zeros_like(z_plus_zero)
-
-        phi_back, A_back = elsasser_to_physical(z_plus_zero, z_minus_zero)
-
-        assert jnp.all(phi_back == 0.0), "phi should be zero"
-        assert jnp.all(A_back == 0.0), "A_parallel should be zero"
-
-    def test_pure_plus_wave(self):
-        """Test conversion for pure z+ wave (z- = 0)."""
-        from krmhd.physics import elsasser_to_physical, physical_to_elsasser
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        # Pure z+ wave: z_plus = 2, z_minus = 0
-        z_plus = 2.0 * jnp.ones((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-        z_minus = jnp.zeros_like(z_plus)
-
-        phi, A_parallel = elsasser_to_physical(z_plus, z_minus)
-
-        # For pure z+ wave: phi = A_parallel (equipartition)
-        # phi = (2 + 0)/2 = 1, A_parallel = (2 - 0)/2 = 1
-        assert jnp.allclose(phi, A_parallel), \
-            f"Pure z+ wave should have phi = A_parallel, got phi={jnp.mean(phi)}, A={jnp.mean(A_parallel)}"
-        assert jnp.allclose(phi, 1.0), f"phi should be 1.0, got {jnp.mean(phi)}"
-
-    def test_pure_minus_wave(self):
-        """Test conversion for pure z- wave (z+ = 0)."""
-        from krmhd.physics import elsasser_to_physical
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-
-        # Pure z- wave: z_plus = 0, z_minus = 2
-        z_plus = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-        z_minus = 2.0 * jnp.ones_like(z_plus)
-
-        phi, A_parallel = elsasser_to_physical(z_plus, z_minus)
-
-        # For pure z- wave: phi = (0 + 2)/2 = 1.0, A_parallel = (0 - 2)/2 = -1.0
-        assert jnp.allclose(phi, 1.0)
-        assert jnp.allclose(A_parallel, -1.0)
-
     def test_reality_condition_preserved(self):
         """Test that Elsasser conversion preserves reality condition."""
-        from krmhd.physics import physical_to_elsasser, elsasser_to_physical
+        from krmhd.physics import physical_to_elsasser
 
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         shape = (grid.Nz, grid.Ny, grid.Nx)
@@ -1477,14 +973,6 @@ class TestElsasserConversions:
             f"z+ should be real, max imag = {jnp.max(jnp.abs(jnp.imag(z_plus_real)))}"
         assert jnp.max(jnp.abs(jnp.imag(z_minus_real))) < 1e-5, \
             f"z- should be real, max imag = {jnp.max(jnp.abs(jnp.imag(z_minus_real)))}"
-
-        # Convert back to physical and verify round-trip
-        phi_back, A_back = elsasser_to_physical(z_plus, z_minus)
-        phi_back_real = rfftn_inverse(phi_back, grid.Nz, grid.Ny, grid.Nx)
-        A_back_real = rfftn_inverse(A_back, grid.Nz, grid.Ny, grid.Nx)
-
-        assert jnp.allclose(phi_real, jnp.real(phi_back_real), rtol=1e-5, atol=1e-6)
-        assert jnp.allclose(A_real, jnp.real(A_back_real), rtol=1e-5, atol=1e-6)
 
 
 class TestElsasserRHS:
@@ -2118,173 +1606,6 @@ class TestHermiteRHS:
             )(g.astype(jnp.complex64), z_plus.astype(jnp.complex64), z_minus.astype(jnp.complex64))
             counts[M] = _count_primitive(jaxpr.jaxpr, "fft")
         assert counts[4] == counts[12] == 7, counts  # 4 for ∇Φ, ∇Ψ; 2 for ∇g; 1 forward
-
-
-class TestHyperdiffusion:
-    """Test suite for hyper-dissipation operators."""
-
-    def test_hyperdiffusion_shape_preservation(self):
-        """Hyperdiffusion should preserve field shape."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-
-        # Random field
-        key = jax.random.PRNGKey(42)
-        field = jax.random.normal(key, (grid.Nz, grid.Ny, grid.Nx//2+1),
-                                  dtype=jnp.float32).astype(jnp.complex64)
-
-        # Test different hyper-dissipation orders
-        for r in [1, 2, 4, 8]:
-            result = hyperdiffusion(field, grid.kx, grid.ky, eta=0.01, r=r)
-            assert result.shape == field.shape, \
-                f"Hyperdiffusion r={r} changed shape: {field.shape} → {result.shape}"
-            assert result.dtype == field.dtype, \
-                f"Hyperdiffusion r={r} changed dtype: {field.dtype} → {result.dtype}"
-
-    def test_hyperdiffusion_r1_standard(self):
-        """For r=1, hyperdiffusion should match standard Laplacian scaling."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        eta = 0.1
-
-        # Create single-mode field: only (kx=1, ky=0) mode active
-        field = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        ikx, iky, ikz = 1, 0, 0
-        field = field.at[ikz, iky, ikx].set(1.0 + 0.0j)
-
-        # Compute hyperdiffusion with r=1
-        result = hyperdiffusion(field, grid.kx, grid.ky, eta=eta, r=1)
-
-        # Expected: -η·k⊥²·field where k⊥² = kx² + ky² = 1² + 0² = 1
-        kx_val = grid.kx[ikx]
-        ky_val = grid.ky[iky]
-        k_perp_squared = kx_val**2 + ky_val**2
-        expected_value = -eta * k_perp_squared * 1.0  # field amplitude = 1.0
-
-        assert jnp.allclose(result[ikz, iky, ikx].real, expected_value, rtol=1e-5), \
-            f"r=1 dissipation mismatch: expected {expected_value}, got {result[ikz, iky, ikx].real}"
-
-    def test_hyperdiffusion_scaling_law(self):
-        """Verify k⊥^(2r) scaling for different r values."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        eta = 0.1
-
-        # Create single-mode field: (kx=2, ky=1) mode
-        field = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        ikx, iky, ikz = 2, 1, 0
-        field = field.at[ikz, iky, ikx].set(1.0 + 0.0j)
-
-        # k⊥² = kx² + ky²
-        kx_val = grid.kx[ikx]
-        ky_val = grid.ky[iky]
-        k_perp_squared = kx_val**2 + ky_val**2
-
-        # Test r=1, 2, 4, 8
-        for r in [1, 2, 4, 8]:
-            result = hyperdiffusion(field, grid.kx, grid.ky, eta=eta, r=r)
-
-            # Expected: -η·k⊥^(2r)·field
-            expected_value = -eta * (k_perp_squared ** r) * 1.0
-
-            assert jnp.allclose(result[ikz, iky, ikx].real, expected_value, rtol=1e-5), \
-                f"r={r} scaling wrong: expected {expected_value}, got {result[ikz, iky, ikx].real}"
-
-    def test_hyperdiffusion_k0_mode_zero(self):
-        """k=0 mode should give zero dissipation (k⊥=0)."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-
-        # Field with only k=0 mode
-        field = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        field = field.at[0, 0, 0].set(1.0 + 0.0j)
-
-        # Test all r values
-        for r in [1, 2, 4, 8]:
-            result = hyperdiffusion(field, grid.kx, grid.ky, eta=0.1, r=r)
-
-            # k⊥=0 → dissipation = 0 regardless of r
-            assert jnp.allclose(result[0, 0, 0], 0.0), \
-                f"k=0 mode dissipation should be zero for r={r}, got {result[0, 0, 0]}"
-
-    def test_hyperdiffusion_concentration_at_high_k(self):
-        """Hyper-dissipation (r>1) should be much stronger at high k than low k."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        eta = 0.01
-
-        # Low-k mode (kx=1, ky=0)
-        field_low = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        field_low = field_low.at[0, 0, 1].set(1.0)
-
-        # High-k mode (kx=16, ky=0) - near Nyquist
-        field_high = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        field_high = field_high.at[0, 0, 16].set(1.0)
-
-        # Standard dissipation (r=1)
-        diss_low_r1 = hyperdiffusion(field_low, grid.kx, grid.ky, eta=eta, r=1)
-        diss_high_r1 = hyperdiffusion(field_high, grid.kx, grid.ky, eta=eta, r=1)
-        ratio_r1 = jnp.abs(diss_high_r1[0, 0, 16]) / jnp.abs(diss_low_r1[0, 0, 1])
-
-        # Hyper-dissipation (r=8)
-        diss_low_r8 = hyperdiffusion(field_low, grid.kx, grid.ky, eta=eta, r=8)
-        diss_high_r8 = hyperdiffusion(field_high, grid.kx, grid.ky, eta=eta, r=8)
-        ratio_r8 = jnp.abs(diss_high_r8[0, 0, 16]) / jnp.abs(diss_low_r8[0, 0, 1])
-
-        # For r=1: ratio ~ k_high²/k_low² = 16²/1² = 256
-        # For r=8: ratio ~ k_high¹⁶/k_low¹⁶ = 16¹⁶/1¹⁶ = 18446744073709551616
-        # The hyper-dissipation ratio should be MUCH larger
-        assert ratio_r8 > ratio_r1 * 1e6, \
-            f"Hyper-dissipation (r=8) should concentrate at high k: ratio_r8={ratio_r8:.2e}, ratio_r1={ratio_r1:.2e}"
-
-    def test_hyperresistivity_alias(self):
-        """hyperresistivity() should be identical to hyperdiffusion()."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        eta = 0.1
-        r = 4
-
-        # Random field
-        key = jax.random.PRNGKey(42)
-        field = jax.random.normal(key, (grid.Nz, grid.Ny, grid.Nx//2+1),
-                                  dtype=jnp.float32).astype(jnp.complex64)
-
-        result_hyper = hyperdiffusion(field, grid.kx, grid.ky, eta=eta, r=r)
-        result_resist = hyperresistivity(field, grid.kx, grid.ky, eta=eta, r=r)
-
-        assert jnp.allclose(result_hyper, result_resist), \
-            "hyperresistivity() should match hyperdiffusion()"
-
-    def test_hyperdiffusion_zero_eta(self):
-        """Zero coefficient should give zero dissipation."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-
-        # Random field
-        key = jax.random.PRNGKey(42)
-        field = jax.random.normal(key, (grid.Nz, grid.Ny, grid.Nx//2+1),
-                                  dtype=jnp.float32).astype(jnp.complex64)
-
-        # eta=0 → no dissipation
-        result = hyperdiffusion(field, grid.kx, grid.ky, eta=0.0, r=8)
-
-        assert jnp.allclose(result, 0.0), \
-            "Zero eta should give zero dissipation"
-
-    def test_hyperdiffusion_negative_sign(self):
-        """Dissipation should always be negative (removes energy)."""
-        grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        eta = 0.1
-
-        # Positive real field (energy-like quantity)
-        field = jnp.ones((grid.Nz, grid.Ny, grid.Nx//2+1), dtype=jnp.complex64)
-        field = field.at[0, 0, 0].set(0.0)  # Zero k=0 mode
-
-        # Dissipation should be negative (or zero at k=0)
-        result = hyperdiffusion(field, grid.kx, grid.ky, eta=eta, r=4)
-
-        # All non-zero modes should have negative real part (dissipation removes energy)
-        # Note: field is all positive real, so dissipation = -η·k⊥^(2r)·field < 0
-        for ikz in range(grid.Nz):
-            for iky in range(grid.Ny):
-                for ikx in range(grid.Nx//2+1):
-                    if ikz == 0 and iky == 0 and ikx == 0:
-                        continue  # Skip k=0 mode
-                    assert result[ikz, iky, ikx].real <= 0.0, \
-                        f"Dissipation at ({ikz},{iky},{ikx}) should be ≤0, got {result[ikz, iky, ikx].real}"
 
 
 class TestKRMHDStatePytree:
