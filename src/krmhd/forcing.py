@@ -254,13 +254,14 @@ def _gandalf_forcing_fourier_jit(
     # Compute total wavenumber for mask
     k_mag = jnp.sqrt(kx_3d**2 + ky_3d**2 + kz_3d**2)
 
-    # Create spectral mask: force only modes with k ∈ [k_min, k_max]
-    forcing_mask = (k_mag >= k_min) & (k_mag <= k_max)
+    # Force modes with k ∈ [k_min, k_max] and k_perp > 0: the 1/k_perp amplitude
+    # would give the (0, 0, ±kz) modes in the band ~1e10 (Issue #226)
+    forcing_mask = (k_mag >= k_min) & (k_mag <= k_max) & (k_perp > 0)
 
     # Original GANDALF amplitude formula:
     # amp = (1/|k_perp|) * sqrt((fampl/dt) * |log(random)|)
     # Note: abs(log(random)) ensures positive values since random ∈ (0,1]
-    # Clip k_perp to avoid division by zero (k_perp=0 modes get zero amplitude anyway)
+    # Clip k_perp so the masked k_perp=0 modes divide by a finite number
     k_perp_safe = jnp.maximum(k_perp, 1e-10)
 
     # Scale factor from logarithmic random modulation
