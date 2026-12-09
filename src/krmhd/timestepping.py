@@ -18,7 +18,7 @@ import functools
 import math
 import warnings
 from functools import partial
-from typing import Callable, Literal, Tuple, NamedTuple, get_args
+from typing import Literal, Tuple, NamedTuple, get_args
 
 import jax
 import jax.numpy as jnp
@@ -695,6 +695,7 @@ def _lawson_rk4_step(
 # The schemes gandalf_step accepts; SUPPORTED_SCHEMES is derived from Scheme.
 Scheme = Literal["imex_rk222", "imex_ars343", "lawson_rk4", "lawson_rk4_multirate"]
 SUPPORTED_SCHEMES: frozenset[str] = frozenset(get_args(Scheme))
+_LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
 
 # ARS(2,2,2) γ and δ (Ascher-Ruuth-Spiteri 1997, Table IV). δ ≈ -0.7071 is
 # negative, so stage B subtracts dt·|δ|·N_1, as the tableau says.
@@ -1080,19 +1081,20 @@ def _validate_step_args(
     hyper_rz: int,
     closure: str,
     substep_cfl: float | Tuple[float, ...] | Array = 0.3,
+    mesh: Mesh | None = None,
 ) -> None:
     """Check gandalf_step's arguments; raises or warns as its docstring lists.
 
     Shared with the multi-step loop (krmhd.runloop), which checks once per run.
     """
-    if hyper_r not in (1, 2, 4, 8):
-        raise ValueError(f"hyper_r must be 1, 2, 4, or 8 (got {hyper_r})")
-
-    if hyper_n not in (1, 2, 3, 4, 6):
-        raise ValueError(f"hyper_n must be 1, 2, 3, 4, or 6 (got {hyper_n})")
-
-    if hyper_rz not in (1, 2, 4, 8):
-        raise ValueError(f"hyper_rz must be 1, 2, 4, or 8 (got {hyper_rz})")
+    for name, order, allowed in (
+        ("hyper_r", hyper_r, (1, 2, 4, 8)),
+        ("hyper_n", hyper_n, (1, 2, 3, 4, 6)),
+        ("hyper_rz", hyper_rz, (1, 2, 4, 8)),
+    ):
+        if order not in allowed:
+            listed = ", ".join(map(str, allowed[:-1]))
+            raise ValueError(f"{name} must be {listed}, or {allowed[-1]} (got {order})")
 
     if scheme not in SUPPORTED_SCHEMES:
         raise ValueError(
@@ -1118,63 +1120,28 @@ def _validate_step_args(
         )
 
     # Lawson schemes only: the IMEX schemes hold collisions in the implicit L.
-    max_collision_rate = nu_effective * dt
-
-    if scheme in ("lawson_rk4", "lawson_rk4_multirate"):
-        if max_collision_rate >= MAX_DAMPING_RATE_THRESHOLD:
-            safe_nu = MAX_DAMPING_RATE_THRESHOLD / dt
+    rates = [("Hyper-collision", "nu", nu_effective, "M or n")] if scheme in _LAWSON_SCHEMES else []
+    rates += [
+        ("Hyper-resistivity", "eta", eta, "resolution or r"),
+        ("Parallel hyper-resistivity", "eta_z", eta_z, "resolution or rz"),
+    ]
+    for what, name, coefficient, independent_of in rates:
+        rate = coefficient * dt
+        if rate >= MAX_DAMPING_RATE_THRESHOLD:
             raise ValueError(
-                f"Hyper-collision overflow risk detected!\n"
-                f"  Parameter: nu·dt = {nu_effective}·{dt} = {max_collision_rate:.2e}\n"
+                f"{what} overflow risk detected!\n"
+                f"  Parameter: {name}·dt = {coefficient}·{dt} = {rate:.2e}\n"
                 f"  Threshold: Must be < {MAX_DAMPING_RATE_THRESHOLD} to avoid exp() underflow\n"
-                f"  Solution: Reduce nu to < {safe_nu:.2e} or reduce dt\n"
-                f"  Note: With normalized dissipation, constraint is nu·dt < {MAX_DAMPING_RATE_THRESHOLD} (independent of M or n!)"
+                f"  Solution: Reduce {name} to < {MAX_DAMPING_RATE_THRESHOLD / dt:.2e} or reduce dt\n"
+                f"  Note: With normalized dissipation, constraint is {name}·dt < "
+                f"{MAX_DAMPING_RATE_THRESHOLD} (independent of {independent_of}!)"
             )
-
-        if max_collision_rate >= DAMPING_RATE_WARNING_THRESHOLD:
+        if rate >= DAMPING_RATE_WARNING_THRESHOLD:
             warnings.warn(
-                f"Hyper-collision damping rate is high: nu·dt = {max_collision_rate:.2e}. "
-                f"Consider reducing nu or dt to improve numerical stability.",
+                f"{what} damping rate is high: {name}·dt = {rate:.2e}. "
+                f"Consider reducing {name} or dt to improve numerical stability.",
                 RuntimeWarning
             )
-
-    max_resistivity_rate = eta * dt
-
-    if max_resistivity_rate >= MAX_DAMPING_RATE_THRESHOLD:
-        safe_eta = MAX_DAMPING_RATE_THRESHOLD / dt
-        raise ValueError(
-            f"Hyper-resistivity overflow risk detected!\n"
-            f"  Parameter: eta·dt = {eta}·{dt} = {max_resistivity_rate:.2e}\n"
-            f"  Threshold: Must be < {MAX_DAMPING_RATE_THRESHOLD} to avoid exp() underflow\n"
-            f"  Solution: Reduce eta to < {safe_eta:.2e} or reduce dt\n"
-            f"  Note: With normalized dissipation, constraint is eta·dt < {MAX_DAMPING_RATE_THRESHOLD} (independent of resolution or r!)"
-        )
-
-    if max_resistivity_rate >= DAMPING_RATE_WARNING_THRESHOLD:
-        warnings.warn(
-            f"Hyper-resistivity damping rate is high: eta·dt = {max_resistivity_rate:.2e}. "
-            f"Consider reducing eta or dt to improve numerical stability.",
-            RuntimeWarning
-        )
-
-    max_kz_resistivity_rate = eta_z * dt
-
-    if max_kz_resistivity_rate >= MAX_DAMPING_RATE_THRESHOLD:
-        safe_eta_z = MAX_DAMPING_RATE_THRESHOLD / dt
-        raise ValueError(
-            f"Parallel hyper-resistivity overflow risk detected!\n"
-            f"  Parameter: eta_z·dt = {eta_z}·{dt} = {max_kz_resistivity_rate:.2e}\n"
-            f"  Threshold: Must be < {MAX_DAMPING_RATE_THRESHOLD} to avoid exp() underflow\n"
-            f"  Solution: Reduce eta_z to < {safe_eta_z:.2e} or reduce dt\n"
-            f"  Note: With normalized dissipation, constraint is eta_z·dt < {MAX_DAMPING_RATE_THRESHOLD} (independent of resolution or rz!)"
-        )
-
-    if max_kz_resistivity_rate >= DAMPING_RATE_WARNING_THRESHOLD:
-        warnings.warn(
-            f"Parallel hyper-resistivity damping rate is high: eta_z·dt = {max_kz_resistivity_rate:.2e}. "
-            f"Consider reducing eta_z or dt to improve numerical stability.",
-            RuntimeWarning
-        )
 
     # kz_max = 0 when (Nz-1)//3 < 1; see _damping_factor.
     if eta_z > 0 and (state.grid.Nz - 1) // 3 < 1:
@@ -1183,6 +1150,77 @@ def _validate_step_args(
             f"Normalized parallel dissipation exp(-eta_z·(kz²/kz²_max)^rz·dt) needs "
             f"a nonzero kz_max at the 2/3 dealias boundary; use Nz >= 4 or set eta_z=0."
         )
+
+    validate_mesh(mesh, scheme, state.M, state.grid.Nz)
+
+
+def _scheme_constants(
+    state: KRMHDState, scheme: str, closure: str, substep_cfl: float | Tuple[float, ...] | Array
+) -> Tuple[Array, ...]:
+    """Per-run constants of the scheme's step kernel, for _scheme_step.
+
+    lawson_rk4: the eigensystem of the streaming matrix (eigenvalues, P.T, P⁻¹.T).
+    lawson_rk4_multirate: also substep_cfl·min(Δx, Δy, Δz), the substep Courant
+    limit. IMEX: none; the kernels factor the tridiagonal (I - γ dt L) themselves,
+    so dt may be traced.
+    """
+    if scheme not in _LAWSON_SCHEMES:
+        return ()
+    _, eigenvalues, P, P_inv = compute_streaming_eigensystem(state.M, state.Lambda, closure)
+    if scheme == "lawson_rk4":
+        return eigenvalues, P.T, P_inv.T
+    grid = state.grid
+    spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
+    return eigenvalues, P.T, P_inv.T, jnp.asarray(substep_cfl, dtype=float) * spacing
+
+
+def _scheme_step(
+    scheme: str,
+    fields: KRMHDFields,
+    dt: float | Array,
+    grid: SpectralGrid3D,
+    consts: Tuple[Array, ...],
+    eta: float,
+    v_A: float,
+    beta_i: float,
+    nu: float,
+    Lambda: float,
+    M: int,
+    hyper_r: int,
+    hyper_n: int,
+    eta_z: float,
+    hyper_rz: int,
+    closure: str,
+    mesh: Mesh | None = None,
+    hermite_chunk: int | None = None,
+) -> KRMHDFields:
+    """One step of the scheme's kernel, for gandalf_step and the DeviceLoop.
+
+    consts: _scheme_constants(state, scheme, closure, substep_cfl).
+    """
+    args = (
+        fields, dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, eta, v_A, beta_i, nu, Lambda,
+        M, grid.Nz, grid.Ny, grid.Nx, hyper_r, hyper_n,
+    )
+    if scheme == "imex_rk222":
+        return _gandalf_step_imex222_jit(*args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure)
+    if scheme == "imex_ars343":
+        return _gandalf_step_imex343_jit(*args, eta_z=eta_z, hyper_rz=hyper_rz, closure=closure)
+    eigensystem = dict(
+        streaming_eigenvalues=consts[0], streaming_P_T=consts[1], streaming_P_inv_T=consts[2]
+    )
+    if scheme == "lawson_rk4":
+        return _gandalf_step_lawson_rk4_jit(
+            *args, eta_z=eta_z, hyper_rz=hyper_rz, **eigensystem, closure=closure,
+            hermite_chunk=hermite_chunk, mesh=mesh,
+        )
+    # Imported here: krmhd.multirate builds on this module's helpers.
+    from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
+
+    return _gandalf_step_lawson_rk4_multirate_jit(
+        *args, eta_z=eta_z, hyper_rz=hyper_rz, **eigensystem, closure=closure,
+        substep_courant=consts[3], hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
+    )
 
 
 def gandalf_step(
@@ -1291,145 +1329,28 @@ def gandalf_step(
 
     _validate_step_args(
         state, dt, eta, nu_effective, hyper_r, hyper_n, scheme, eta_z, hyper_rz, closure,
-        substep_cfl,
+        substep_cfl, mesh,
     )
-    validate_mesh(mesh, scheme, state.M, state.grid.Nz)
 
-    grid = state.grid
     fields = _fields_from_state(state)
     if mesh is not None:
         fields = place_on_mesh(fields, mesh)
 
-    if scheme == "lawson_rk4":
-        _, eigenvalues, P, P_inv = compute_streaming_eigensystem(
-            state.M, state.Lambda, closure
+    if scheme == "lawson_rk4_multirate" and hermite_chunk is not None and hermite_chunk < 1:
+        raise ValueError(f"hermite_chunk must be >= 1 (got {hermite_chunk})")
+    consts = _scheme_constants(state, scheme, closure, substep_cfl)
+    # The slice-basis step needs a real eigenbasis (Issue #184).
+    if any(jnp.iscomplexobj(a) for a in consts[:3]):
+        raise ValueError(
+            f"scheme={scheme!r} needs a real eigensystem of the streaming "
+            f"matrix T, but it is complex at Lambda = {state.Lambda} (T has "
+            f"complex eigenvalues for Lambda < 1). Use scheme='imex_rk222' "
+            f"or 'imex_ars343'."
         )
-        # The slice-basis step needs a real eigenbasis (Issue #184).
-        if any(jnp.iscomplexobj(a) for a in (eigenvalues, P, P_inv)):
-            raise ValueError(
-                f"scheme='lawson_rk4' needs a real eigensystem of the streaming "
-                f"matrix T, but it is complex at Lambda = {state.Lambda} (T has "
-                f"complex eigenvalues for Lambda < 1). Use scheme='imex_rk222' "
-                f"or 'imex_ars343'."
-            )
-
-        new_fields = _gandalf_step_lawson_rk4_jit(
-            fields,
-            dt,
-            grid.kx,
-            grid.ky,
-            grid.kz,
-            grid.dealias_mask,
-            eta,
-            v_A,
-            state.beta_i,
-            nu_effective,
-            state.Lambda,
-            state.M,
-            grid.Nz,
-            grid.Ny,
-            grid.Nx,
-            hyper_r,
-            hyper_n,
-            eta_z=eta_z,
-            hyper_rz=hyper_rz,
-            streaming_eigenvalues=eigenvalues,
-            streaming_P_T=P.T,
-            streaming_P_inv_T=P_inv.T,
-            closure=closure,
-            hermite_chunk=hermite_chunk,
-            mesh=mesh,
-        )
-    elif scheme == "imex_ars343":
-        new_fields = _gandalf_step_imex343_jit(
-            fields,
-            dt,
-            grid.kx,
-            grid.ky,
-            grid.kz,
-            grid.dealias_mask,
-            eta,
-            v_A,
-            state.beta_i,
-            nu_effective,
-            state.Lambda,
-            state.M,
-            grid.Nz,
-            grid.Ny,
-            grid.Nx,
-            hyper_r,
-            hyper_n,
-            eta_z=eta_z,
-            hyper_rz=hyper_rz,
-            closure=closure,
-        )
-    elif scheme == "lawson_rk4_multirate":
-        # Imported here: krmhd.multirate builds on this module's helpers.
-        from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
-
-        if hermite_chunk is not None and hermite_chunk < 1:
-            raise ValueError(f"hermite_chunk must be >= 1 (got {hermite_chunk})")
-        _, eigenvalues, P, P_inv = compute_streaming_eigensystem(
-            state.M, state.Lambda, closure
-        )
-        if any(jnp.iscomplexobj(a) for a in (eigenvalues, P, P_inv)):
-            raise ValueError(
-                f"scheme='lawson_rk4_multirate' needs a real eigensystem of the "
-                f"streaming matrix T, but it is complex at Lambda = {state.Lambda} "
-                f"(T has complex eigenvalues for Lambda < 1). Use "
-                f"scheme='imex_rk222' or 'imex_ars343'."
-            )
-        min_spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
-        new_fields = _gandalf_step_lawson_rk4_multirate_jit(
-            fields,
-            dt,
-            grid.kx,
-            grid.ky,
-            grid.kz,
-            grid.dealias_mask,
-            eta,
-            v_A,
-            state.beta_i,
-            nu_effective,
-            state.Lambda,
-            state.M,
-            grid.Nz,
-            grid.Ny,
-            grid.Nx,
-            hyper_r,
-            hyper_n,
-            eta_z=eta_z,
-            hyper_rz=hyper_rz,
-            streaming_eigenvalues=eigenvalues,
-            streaming_P_T=P.T,
-            streaming_P_inv_T=P_inv.T,
-            closure=closure,
-            substep_courant=jnp.asarray(substep_cfl, dtype=float) * min_spacing,
-            hermite_chunk=1 if hermite_chunk is None else hermite_chunk,
-        )
-    else:  # scheme == "imex_rk222"
-        new_fields = _gandalf_step_imex222_jit(
-            fields,
-            dt,
-            grid.kx,
-            grid.ky,
-            grid.kz,
-            grid.dealias_mask,
-            eta,
-            v_A,
-            state.beta_i,
-            nu_effective,
-            state.Lambda,
-            state.M,
-            grid.Nz,
-            grid.Ny,
-            grid.Nx,
-            hyper_r,
-            hyper_n,
-            eta_z=eta_z,
-            hyper_rz=hyper_rz,
-            closure=closure,
-        )
+    new_fields = _scheme_step(
+        scheme, fields, dt, state.grid, consts, eta, v_A, state.beta_i, nu_effective,
+        state.Lambda, state.M, hyper_r, hyper_n, eta_z, hyper_rz, closure, mesh, hermite_chunk,
+    )
 
     return _state_from_fields(new_fields, state)
 

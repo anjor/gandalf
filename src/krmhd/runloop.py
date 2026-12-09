@@ -37,21 +37,17 @@ from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from krmhd.forcing import WhiteNoiseBand
-from krmhd.hermite import compute_streaming_eigensystem
-from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
 from krmhd.physics import KRMHDState
 from krmhd.spectral import SpectralGrid3D
 from krmhd.timestepping import (
     HermiteClosure,
     KRMHDFields,
     Scheme,
-    _gandalf_step_imex222_jit,
-    _gandalf_step_imex343_jit,
-    _gandalf_step_lawson_rk4_jit,
+    _scheme_constants,
+    _scheme_step,
     _validate_step_args,
     cfl_timestep_estimate,
     place_on_mesh,
-    validate_mesh,
 )
 
 
@@ -226,56 +222,6 @@ def _cast_floats(tree: Any, dtype: Any) -> Any:
     )
 
 
-def _scheme_constants(state: KRMHDState, step: StepParams) -> Tuple[Array, ...]:
-    """Per-run kernel constants: the Lawson eigensystem, plus substep_cfl·Δ for multirate.
-
-    IMEX has none: its kernels factor (I - γ dt L) themselves, so dt may be traced.
-    """
-    if step.scheme in ("lawson_rk4", "lawson_rk4_multirate"):
-        _, eigenvalues, P, P_inv = compute_streaming_eigensystem(
-            state.M, state.Lambda, step.closure
-        )
-        if step.scheme == "lawson_rk4":
-            return eigenvalues, P.T, P_inv.T
-        grid = state.grid
-        spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
-        courant = jnp.asarray(step.substep_cfl, dtype=float) * spacing
-        return eigenvalues, P.T, P_inv.T, courant
-    return ()
-
-
-def _scheme_step(
-    fields: KRMHDFields,
-    dt: Array,
-    grid: SpectralGrid3D,
-    consts: Tuple[Array, ...],
-    plan: _Plan,
-) -> KRMHDFields:
-    """One step of the configured scheme: the kernels gandalf_step calls."""
-    p = plan.step
-    args = (
-        fields, dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask, p.eta, p.v_A, plan.beta_i,
-        plan.nu, plan.Lambda, plan.M, grid.Nz, grid.Ny, grid.Nx, p.hyper_r, p.hyper_n,
-    )
-    if p.scheme == "lawson_rk4":
-        eigenvalues, P_T, P_inv_T = consts
-        return _gandalf_step_lawson_rk4_jit(
-            *args, eta_z=p.eta_z, hyper_rz=p.hyper_rz,
-            streaming_eigenvalues=eigenvalues, streaming_P_T=P_T,
-            streaming_P_inv_T=P_inv_T, closure=p.closure, mesh=p.mesh,
-        )
-    if p.scheme == "lawson_rk4_multirate":
-        eigenvalues, P_T, P_inv_T, substep_courant = consts
-        return _gandalf_step_lawson_rk4_multirate_jit(
-            *args, eta_z=p.eta_z, hyper_rz=p.hyper_rz,
-            streaming_eigenvalues=eigenvalues, streaming_P_T=P_T,
-            streaming_P_inv_T=P_inv_T, closure=p.closure,
-            substep_courant=substep_courant,
-        )
-    kernel = _gandalf_step_imex343_jit if p.scheme == "imex_ars343" else _gandalf_step_imex222_jit
-    return kernel(*args, eta_z=p.eta_z, hyper_rz=p.hyper_rz, closure=p.closure)
-
-
 def _force(
     fields: KRMHDFields,
     dt: Array,
@@ -334,7 +280,11 @@ def _one_step(
     """One loop step: forcing, the scheme's step, the accounting hook, the dt update."""
     before, dt = state.fields, state.dt
     forced, increment, key = _force(before, dt, state.key, grid, plan.forcing, plan.step.mesh)
-    after = _scheme_step(forced, dt, grid, consts, plan)
+    p = plan.step
+    after = _scheme_step(
+        p.scheme, forced, dt, grid, consts, p.eta, p.v_A, plan.beta_i, plan.nu, plan.Lambda,
+        plan.M, p.hyper_r, p.hyper_n, p.eta_z, p.hyper_rz, p.closure, p.mesh,
+    )
     if plan.update is not None:
         acc = plan.update(acc, before, after, increment, dt)
     steps = state.steps + 1
@@ -439,10 +389,11 @@ class DeviceLoop:
             )
         _validate_step_args(
             state, float(dt0), step.eta, nu, step.hyper_r, step.hyper_n, step.scheme,
-            step.eta_z, step.hyper_rz, step.closure, step.substep_cfl,
+            step.eta_z, step.hyper_rz, step.closure, step.substep_cfl, step.mesh,
         )
-        validate_mesh(step.mesh, step.scheme, state.M, state.grid.Nz)
-        self._consts = _cast_floats(_scheme_constants(state, step), real)
+        self._consts = _cast_floats(
+            _scheme_constants(state, step.scheme, step.closure, step.substep_cfl), real
+        )
 
         # A buffer is donated once: z⁻ gets its own if it shares z⁺'s (zero ICs do).
         z_plus = jnp.asarray(state.z_plus)
