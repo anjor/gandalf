@@ -452,8 +452,7 @@ class WhiteNoiseBand:
 def _add_to_moments(g: Array, increment: Array, moments: Tuple[int, ...]) -> Array:
     """g with increment [Nz, Ny, Nx//2+1] added to each moment m in moments.
 
-    One scatter-add, so the result is the only new g-sized array; inside a
-    jitted loop that donates g, XLA does it in place.
+    One scatter-add, so the result is the only new g-sized array.
     """
     return g.at[..., jnp.asarray(moments)].add(increment[..., jnp.newaxis])
 

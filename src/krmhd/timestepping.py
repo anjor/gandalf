@@ -98,20 +98,23 @@ class KRMHDFields(NamedTuple):
     This is a PyTree-compatible structure for JIT compilation.
     Use this in inner loops; convert to/from KRMHDState at boundaries.
 
-    All fields are in Fourier space with shape [Nz, Ny, Nx//2+1].
+    All fields are in Fourier space. z± have shape [Nz, Ny, Nx//2+1]. g is
+    moment-major, [M+1, Nz, Ny, Nx//2+1], so that each moment is a contiguous
+    3D field for the batched FFTs and the sweeps along m; KRMHDState.g keeps
+    the moment last.
     """
     z_plus: Array
     z_minus: Array
-    g: Array  # Shape: [Nz, Ny, Nx//2+1, M+1]
+    g: Array  # Shape: [M+1, Nz, Ny, Nx//2+1]
     time: float  # Python float at public API; JAX Array inside JIT context
 
 
 def _fields_from_state(state: KRMHDState) -> KRMHDFields:
-    """Extract JAX-compatible fields from KRMHDState for hot path."""
+    """Extract JAX-compatible fields from KRMHDState for hot path (g moment-major)."""
     return KRMHDFields(
         z_plus=state.z_plus,
         z_minus=state.z_minus,
-        g=state.g,
+        g=jnp.moveaxis(state.g, -1, 0),
         time=state.time,
     )
 
@@ -127,7 +130,7 @@ def _mesh_specs(mesh: Mesh) -> KRMHDFields:
     """How the fields lie on a mesh (Issue #191): g split along k_z, z± and time whole."""
     whole = PartitionSpec()
     return KRMHDFields(
-        z_plus=whole, z_minus=whole, g=PartitionSpec(mesh.axis_names[0]), time=whole
+        z_plus=whole, z_minus=whole, g=PartitionSpec(None, mesh.axis_names[0]), time=whole
     )
 
 
@@ -164,7 +167,7 @@ def _state_from_fields(fields: KRMHDFields, state_template: KRMHDState) -> KRMHD
     return KRMHDState(
         z_plus=fields.z_plus,
         z_minus=fields.z_minus,
-        g=fields.g,
+        g=jnp.moveaxis(fields.g, 0, -1),
         M=state_template.M,
         beta_i=state_template.beta_i,
         v_th=state_template.v_th,
@@ -230,7 +233,7 @@ def _krmhd_rhs_jit(
     # Hermite moment evolution (Issue #49 - now fully implemented!)
     # **OPTIMIZATION**: For M=0 (pure fluid mode), skip all kinetic physics computation.
     # This is critical for benchmarks like Orszag-Tang that test fluid-only dynamics.
-    # When M=0, fields.g has shape (Nz, Ny, Nx//2+1, 1) and should remain zero.
+    # When M=0, fields.g has shape (1, Nz, Ny, Nx//2+1) and should remain zero.
     if M == 0:
         # Pure fluid mode: no kinetic response, g = 0 throughout evolution
         dg_dt = jnp.zeros_like(fields.g)
@@ -324,16 +327,16 @@ def krmhd_rhs(
 # =============================================================================
 
 
-def _to_slices(g: Array, P_inv: Array) -> Array:
+def _apply_moment_matrix(g: Array, A: Array) -> Array:
     """
-    Project Hermite moments onto the slices, the eigenvectors of the streaming matrix T.
+    Replace g_m by Σ_n A[m, n]·g_n at every Fourier point, for moment-major g [M+1, ...].
 
-    At every Fourier point h_j = Σ_m P⁻¹[j, m] g_m, where T = P·diag(λ)·P⁻¹
-    (hermite.compute_streaming_eigensystem). The input g has the state layout
-    [Nz, Ny, Nx//2+1, M+1]; the output is moment-major, [M+1, Nz, Ny, Nx//2+1],
-    so that each slice is a contiguous 3D field for the batched FFTs.
+    A = P⁻¹ projects the Hermite moments onto the slices, the eigenvectors of
+    the streaming matrix T = P·diag(λ)·P⁻¹ (hermite.compute_streaming_eigensystem),
+    and A = P projects back. Passing P with its rows scaled by per-moment
+    factors applies those factors (the hyper-collisions) in the same matmul.
 
-    P⁻¹ must be real (the Lawson kernel checks this). It is applied to the
+    A must be real (the Lawson kernel checks this). It is applied to the
     real and imaginary parts of g separately, which takes half the flops of a
     complex matmul, and each slice stays the transform of a real field.
     Precision.HIGHEST keeps float32 runs off reduced-precision (TF32) matmul
@@ -341,48 +344,24 @@ def _to_slices(g: Array, P_inv: Array) -> Array:
     """
     hi = jax.lax.Precision.HIGHEST
     return jax.lax.complex(
-        jnp.einsum("jm,zyxm->jzyx", P_inv, jnp.real(g), precision=hi),
-        jnp.einsum("jm,zyxm->jzyx", P_inv, jnp.imag(g), precision=hi),
+        jnp.einsum("mn,n...->m...", A, jnp.real(g), precision=hi),
+        jnp.einsum("mn,n...->m...", A, jnp.imag(g), precision=hi),
     )
 
 
-def _from_slices(h: Array, P: Array) -> Array:
+def _apply_moment_matrix_in_place(g: Array, A: Array) -> Array:
     """
-    Inverse of _to_slices: g_m = Σ_j P[m, j] h_j at every Fourier point.
+    _apply_moment_matrix one k_z plane at a time, for large g (Issue #186).
 
-    Takes moment-major slices [M+1, Nz, Ny, Nx//2+1] and returns Hermite
-    moments in the state layout [Nz, Ny, Nx//2+1, M+1]. Passing P with its
-    rows scaled by per-moment factors applies those factors (the
-    hyper-collisions) in the same matmul. P must be real.
+    Each plane g[:, iz] is overwritten in place, so the matmul needs one plane
+    of workspace instead of a second g-sized array.
     """
-    hi = jax.lax.Precision.HIGHEST
-    return jax.lax.complex(
-        jnp.einsum("mj,jzyx->zyxm", P, jnp.real(h), precision=hi),
-        jnp.einsum("mj,jzyx->zyxm", P, jnp.imag(h), precision=hi),
-    )
-
-
-def _apply_moment_matrix(g: Array, A: Array) -> Array:
-    """
-    Replace g_m by Σ_n A[m, n]·g_n at every Fourier point, one k_z plane at a time.
-
-    The in-place form of _to_slices / _from_slices for large g (Issue #186):
-    g keeps the state layout [Nz, Ny, Nx//2+1, M+1] and each plane is
-    overwritten in place, so the matmul needs one plane of workspace instead
-    of a second g-sized array. A = P⁻¹ projects onto the slices and A = P
-    projects back; A must be real.
-    """
-    hi = jax.lax.Precision.HIGHEST
 
     def plane(iz: Array, g: Array) -> Array:
-        p = jax.lax.dynamic_index_in_dim(g, iz, axis=0, keepdims=False)
-        p = jax.lax.complex(
-            jnp.einsum("yxn,mn->yxm", jnp.real(p), A, precision=hi),
-            jnp.einsum("yxn,mn->yxm", jnp.imag(p), A, precision=hi),
-        )
-        return jax.lax.dynamic_update_index_in_dim(g, p, iz, axis=0)
+        p = jax.lax.dynamic_slice_in_dim(g, iz, 1, axis=1)
+        return jax.lax.dynamic_update_slice_in_dim(g, _apply_moment_matrix(p, A), iz, axis=1)
 
-    return jax.lax.fori_loop(0, g.shape[0], plane, g)
+    return jax.lax.fori_loop(0, g.shape[1], plane, g)
 
 
 def _perp_gradients(
@@ -747,7 +726,7 @@ def _lawson_rk4_step(
     one device of a mesh.
 
     With a mesh (Issue #191) it runs inside shard_map. fields.g is then this
-    device's k_z planes, [Nz/D, Ny, Nx//2+1, M+1] for D devices, and every
+    device's k_z planes, [M+1, Nz/D, Ny, Nx//2+1] for D devices, and every
     other input is whole. The device computes the Elsasser update and the
     gradients of Φ and Ψ itself, since every slice needs them whole. It
     projects its planes onto all the slices, then one all-to-all gives it all
@@ -824,7 +803,7 @@ def _lawson_rk4_step(
     if M == 0:
         # Static branch: M is in static_argnames. For M = 0 (pure fluid RMHD)
         # the Hermite RHS is identically zero and g is only damped.
-        g_new = fields.g * uniform_damping[:, :, :, jnp.newaxis]
+        g_new = fields.g * uniform_damping
     else:
         P = streaming_P_T.T
         P_inv = streaming_P_inv_T.T
@@ -906,15 +885,15 @@ def _lawson_rk4_step(
             if pad:
                 P_inv = jnp.pad(P_inv, ((0, pad), (0, pad)))
                 P = jnp.pad(P, ((0, pad), (0, pad)))
-                g = jnp.pad(g, ((0, 0), (0, 0), (0, 0), (0, pad)))
+                g = jnp.pad(g, ((0, pad), (0, 0), (0, 0), (0, 0)))
             lam_own = jax.lax.dynamic_slice_in_dim(
                 jnp.pad(lam, (0, pad)), jax.lax.axis_index(mesh.axis_names[0]) * n_own, n_own
             )
 
         def exchange(h: Array, split_axis: int, concat_axis: int) -> Array:
-            """On a mesh, the all-to-all that splits h's slice axis (split_axis)
-            over the devices and gathers its k_z axis (concat_axis), or the
-            reverse; the identity on one device."""
+            """On a mesh, the all-to-all that splits h's slice axis (0) over the
+            devices and gathers its k_z axis (1), or the reverse; the identity
+            on one device."""
             if mesh is None:
                 return h
             return jax.lax.all_to_all(h, mesh.axis_names[0], split_axis, concat_axis, tiled=True)
@@ -926,8 +905,8 @@ def _lawson_rk4_step(
             chunk = min(hermite_chunk, n_own)
             in_place = chunk < n_own
         if not in_place:
-            h = exchange(_to_slices(g, P_inv), 0, 1)
-            g_new = _from_slices(exchange(rk4(h, lam_own), 1, 0), P)
+            h = exchange(_apply_moment_matrix(g, P_inv), 0, 1)
+            g_new = _apply_moment_matrix(exchange(rk4(h, lam_own), 1, 0), P)
         else:
             # One g-sized buffer holds g, then the slices, then g^(n+1)
             # (Issue #186); on a mesh each all-to-all needs a second one. The
@@ -935,23 +914,21 @@ def _lawson_rk4_step(
             # goes back to the moment slots it came from.
 
             def advance(g: Array, j0: Array | int, size: int) -> Array:
-                h = jnp.moveaxis(jax.lax.dynamic_slice_in_dim(g, j0, size, axis=3), 3, 0)
+                h = jax.lax.dynamic_slice_in_dim(g, j0, size)
                 acc = rk4(h, jax.lax.dynamic_slice_in_dim(lam_own, j0, size))
-                return jax.lax.dynamic_update_slice_in_dim(
-                    g, jnp.moveaxis(acc, 0, 3), j0, axis=3
-                )
+                return jax.lax.dynamic_update_slice_in_dim(g, acc, j0, axis=0)
 
             # The dtype the all-at-once path would give: g promoted with the
             # eigensystem, the Elsasser fields and the wavenumbers.
             dtype = jnp.result_type(fields.g, P, fields.z_plus, fields.z_minus, kx, ky, kz)
-            g = exchange(_apply_moment_matrix(g.astype(dtype), P_inv), 3, 0)
+            g = exchange(_apply_moment_matrix_in_place(g.astype(dtype), P_inv), 0, 1)
             n_full, rem = divmod(n_own, chunk)
             g = jax.lax.fori_loop(0, n_full, lambda i, g: advance(g, i * chunk, chunk), g)
             if rem:
                 g = advance(g, n_full * chunk, rem)
-            g_new = _apply_moment_matrix(exchange(g, 0, 3), P)
+            g_new = _apply_moment_matrix_in_place(exchange(g, 1, 0), P)
         if pad:
-            g_new = g_new[..., : M + 1]
+            g_new = g_new[: M + 1]
 
     # =========================================================================
     # Step 5: Damp the Elsasser fields (after the Hermite stages, which sample
@@ -1255,10 +1232,9 @@ def _gandalf_step_imex222_jit(
     # Resistive damping on g (from coupling to z+/-, kept exponential).
     # Hyper-collisional damping is already inside L, so no collision factor
     # here. Reuses perp_dissipation_factor computed above for the z+/- damping
-    # — the resistive kernel is identical across all three fields. The
-    # [:, :, :, jnp.newaxis] broadcast appends the m-axis so the (Nz, Ny, Nxh)
-    # kernel multiplies uniformly across all Hermite moments of g.
-    g_new = g_new * perp_dissipation_factor[:, :, :, jnp.newaxis]
+    # — the resistive kernel is identical across all three fields, and the
+    # (Nz, Ny, Nxh) kernel broadcasts over the leading m-axis of g.
+    g_new = g_new * perp_dissipation_factor
 
     # Parallel (kz) hyper-dissipation, the parallel analogue of the normalized
     # perpendicular hyper-resistivity above. Matches original GANDALF dampz
@@ -1280,14 +1256,14 @@ def _gandalf_step_imex222_jit(
         z_dissipation_factor = jnp.exp(-eta_z * kz_2rz_normalized * dt)
         z_plus_new = z_plus_new * z_dissipation_factor
         z_minus_new = z_minus_new * z_dissipation_factor
-        g_new = g_new * z_dissipation_factor[:, :, :, jnp.newaxis]
+        g_new = g_new * z_dissipation_factor
 
     # Defensive dealias of Hermite moments. z+/- are NOT dealiased here by
     # design: their dealiasing is already done inside _krmhd_rhs_jit via the
     # Poisson-bracket evaluation (spectral.poisson_bracket_3d applies the
     # mask after the nonlinear product). The Lawson kernel follows the same
     # convention, so this asymmetry is intentional, not an omission.
-    g_new = g_new * dealias_mask[:, :, :, jnp.newaxis]
+    g_new = g_new * dealias_mask
 
     return KRMHDFields(
         z_plus=z_plus_new,
@@ -1393,7 +1369,7 @@ def _post_step_dissipation(
     perp_dissipation_factor = jnp.exp(-eta * k_perp_2r_normalized * dt)
     z_plus = z_plus * perp_dissipation_factor
     z_minus = z_minus * perp_dissipation_factor
-    g = g * perp_dissipation_factor[:, :, :, jnp.newaxis]
+    g = g * perp_dissipation_factor
 
     # Static branch; see the matching block in _gandalf_step_imex222_jit for
     # why tiny Nz skips the parallel damping.
@@ -1404,9 +1380,9 @@ def _post_step_dissipation(
         z_dissipation_factor = jnp.exp(-eta_z * kz_2rz_normalized * dt)
         z_plus = z_plus * z_dissipation_factor
         z_minus = z_minus * z_dissipation_factor
-        g = g * z_dissipation_factor[:, :, :, jnp.newaxis]
+        g = g * z_dissipation_factor
 
-    g = g * dealias_mask[:, :, :, jnp.newaxis]
+    g = g * dealias_mask
     return z_plus, z_minus, g
 
 

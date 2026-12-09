@@ -1429,7 +1429,7 @@ class TestElsasserRHS:
 
 
 def _random_hermite_inputs(grid, M, seed, in_band=True, amplitude=50.0):
-    """Random g [Nz, Ny, Nx//2+1, M+1] and z± with Hermitian pairs on the kx = 0 and
+    """Random moment-major g [M+1, Nz, Ny, Nx//2+1] and z± with Hermitian pairs on the kx = 0 and
     Nyquist planes. The forward FFT is unnormalised, so amplitude 50 gives real-space
     fields of order 1 on small grids. With in_band=False, g also has out-of-band content."""
     rng = np.random.default_rng(seed)
@@ -1442,7 +1442,7 @@ def _random_hermite_inputs(grid, M, seed, in_band=True, amplitude=50.0):
             a = a * mask.reshape(shape + (1,) * (len(s) - 3))
         return enforce_hermitian(jnp.asarray(a), grid.Nx)
 
-    return draw(*shape, M + 1, band=in_band), draw(*shape), draw(*shape)
+    return jnp.moveaxis(draw(*shape, M + 1, band=in_band), -1, 0), draw(*shape), draw(*shape)
 
 
 def _reference_g_rhs(g, z_plus, z_minus, grid, beta_i, T):
@@ -1451,16 +1451,16 @@ def _reference_g_rhs(g, z_plus, z_minus, grid, beta_i, T):
     Nz, Ny, Nx = grid.Nz, grid.Ny, grid.Nx
     phi = (z_plus + z_minus) / 2.0
     psi = (z_plus - z_minus) / 2.0
-    Tg = jnp.einsum("mn,zyxn->zyxm", jnp.asarray(T, dtype=jnp.real(g).dtype), g)
+    Tg = jnp.einsum("mn,nzyx->mzyx", jnp.asarray(T, dtype=jnp.real(g).dtype), g)
     ikz = 1j * grid.kz[:, None, None]
     s = math.sqrt(beta_i)
     out = []
-    for m in range(g.shape[-1]):
-        r = -poisson_bracket_3d(phi, g[..., m], grid.kx, grid.ky, Nz, Ny, Nx, grid.dealias_mask)
-        r = r - s * ikz * Tg[..., m]
-        r = r - s * poisson_bracket_3d(psi, Tg[..., m], grid.kx, grid.ky, Nz, Ny, Nx, grid.dealias_mask)
+    for m in range(g.shape[0]):
+        r = -poisson_bracket_3d(phi, g[m], grid.kx, grid.ky, Nz, Ny, Nx, grid.dealias_mask)
+        r = r - s * ikz * Tg[m]
+        r = r - s * poisson_bracket_3d(psi, Tg[m], grid.kx, grid.ky, Nz, Ny, Nx, grid.dealias_mask)
         out.append((r * grid.dealias_mask).at[0, 0, 0].set(0.0))
-    return jnp.stack(out, axis=-1)
+    return jnp.stack(out)
 
 
 def _rel_diff(a, b):
@@ -1544,16 +1544,16 @@ class TestHermiteRHS:
         grid = SpectralGrid3D.create(Nx=12, Ny=10, Nz=8)
         M, m, beta_i, Lambda = 8, 5, 1.3, 2.0
         iz, iy, ix = 2, 3, 3  # n = (2, 3, 3): inside the 2/3 band, kz ≠ 0
-        g = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1), dtype=jnp.complex64)
-        g = g.at[iz, iy, ix, m].set(1.0 + 0.5j)
-        zero = jnp.zeros(g.shape[:-1], dtype=jnp.complex64)
+        g = jnp.zeros((M + 1, grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
+        g = g.at[m, iz, iy, ix].set(1.0 + 0.5j)
+        zero = jnp.zeros(g.shape[1:], dtype=jnp.complex64)
 
         rhs = g_rhs(g, zero, zero, grid.kx, grid.ky, grid.kz, grid.dealias_mask,
                     beta_i, Lambda, grid.Nz, grid.Ny, grid.Nx)
 
         T = compute_streaming_matrix(M, Lambda)
         expected = np.zeros(rhs.shape, dtype=np.complex64)
-        expected[iz, iy, ix, :] = -1j * math.sqrt(beta_i) * float(grid.kz[iz]) * T[:, m] * (1.0 + 0.5j)
+        expected[:, iz, iy, ix] = -1j * math.sqrt(beta_i) * float(grid.kz[iz]) * T[:, m] * (1.0 + 0.5j)
         assert np.count_nonzero(expected) == 2
         np.testing.assert_allclose(np.asarray(rhs), expected, rtol=1e-6, atol=1e-6)
 
@@ -1568,16 +1568,16 @@ class TestHermiteRHS:
         args = (zero, zero, grid.kx, grid.ky, grid.kz, grid.dealias_mask, s ** 2, Lambda,
                 grid.Nz, grid.Ny, grid.Nx)
 
-        g1_only = jnp.zeros(zero.shape + (2,), dtype=jnp.complex64).at[iz, iy, ix, 1].set(1.0)
+        g1_only = jnp.zeros((2,) + zero.shape, dtype=jnp.complex64).at[1, iz, iy, ix].set(1.0)
         rhs = g_rhs(g1_only, *args)
-        assert float(jnp.max(jnp.abs(rhs[..., 1]))) == 0.0
-        assert complex(rhs[iz, iy, ix, 0]) == pytest.approx(-1j * s * kz / math.sqrt(2.0))
+        assert float(jnp.max(jnp.abs(rhs[1]))) == 0.0
+        assert complex(rhs[0, iz, iy, ix]) == pytest.approx(-1j * s * kz / math.sqrt(2.0))
 
-        g0_only = jnp.zeros(zero.shape + (2,), dtype=jnp.complex64).at[iz, iy, ix, 0].set(1.0)
+        g0_only = jnp.zeros((2,) + zero.shape, dtype=jnp.complex64).at[0, iz, iy, ix].set(1.0)
         rhs = g_rhs(g0_only, *args)
         T10 = (1.0 - 1.0 / Lambda) / math.sqrt(2.0)
-        assert complex(rhs[iz, iy, ix, 1]) == pytest.approx(-1j * s * kz * T10, rel=1e-6)
-        assert float(jnp.max(jnp.abs(rhs[..., 0]))) == 0.0
+        assert complex(rhs[1, iz, iy, ix]) == pytest.approx(-1j * s * kz * T10, rel=1e-6)
+        assert float(jnp.max(jnp.abs(rhs[0]))) == 0.0
 
     def test_output_in_band_with_zero_mean(self):
         """Out-of-band input: the RHS is projected onto the 2/3 band and the k = 0 mode
@@ -1586,12 +1586,12 @@ class TestHermiteRHS:
         M = 6
         g, z_plus, z_minus = (a.astype(jnp.complex64)
                               for a in _random_hermite_inputs(grid, M, seed=7, in_band=False))
-        assert float(jnp.max(jnp.abs(g * ~grid.dealias_mask[..., None]))) > 0.0
+        assert float(jnp.max(jnp.abs(g * ~grid.dealias_mask))) > 0.0
         rhs = g_rhs(g, z_plus, z_minus, grid.kx, grid.ky, grid.kz, grid.dealias_mask,
                     1.0, 1.5, grid.Nz, grid.Ny, grid.Nx)
         assert float(jnp.max(jnp.abs(rhs))) > 0.0
-        assert float(jnp.max(jnp.abs(rhs * ~grid.dealias_mask[..., None]))) == 0.0
-        assert float(jnp.max(jnp.abs(rhs[0, 0, 0, :]))) == 0.0
+        assert float(jnp.max(jnp.abs(rhs * ~grid.dealias_mask))) == 0.0
+        assert float(jnp.max(jnp.abs(rhs[:, 0, 0, 0]))) == 0.0
 
     def test_fft_calls_do_not_grow_with_M(self):
         """Each transform covers all moments in one batched FFT call, so the traced RHS

@@ -511,12 +511,14 @@ class TestIMEXOperator:
         gamma, dt, beta_i = 0.29, 0.5, 2.0
         a_sqrt2 = np.sqrt(2.0) / (gamma * dt * np.sqrt(beta_i))
         kz_np = np.array([0.0, a_sqrt2, -1.0, 3.7, 200.0])
-        rhs_np = self._random_rhs((kz_np.size, 3, 2, M + 1), seed=M)
+        rhs_np = self._random_rhs((M + 1, kz_np.size, 3, 2), seed=M)
         for nu, hyper_n in [(0.0, 2), (1.3, 3)] if M >= 2 else [(0.0, 2)]:
             A = np.eye(M + 1) - gamma * dt * self._dense_L(
                 kz_np, beta_i, nu, M, Lambda, hyper_n, closure
             )
-            expected = np.linalg.solve(A[:, None, None], rhs_np[..., None])[..., 0]
+            expected = np.einsum("zyxm->mzyx", np.linalg.solve(
+                A[:, None, None], np.einsum("mzyx->zyxm", rhs_np)[..., None]
+            )[..., 0])
             with enable_x64():
                 factor = imex_factor(
                     jnp.asarray(kz_np), dt, gamma, beta_i, nu, Lambda, M, hyper_n, closure
@@ -532,12 +534,12 @@ class TestIMEXOperator:
 
         M, gamma, dt = 32, 0.29, 0.05
         kz_np = np.linspace(-40.0, 40.0, 5)
-        rhs = jnp.asarray(self._random_rhs((5, 3, 3, M + 1), seed=42), jnp.complex64)
+        rhs = jnp.asarray(self._random_rhs((M + 1, 5, 3, 3), seed=42), jnp.complex64)
         factor = imex_factor(jnp.asarray(kz_np, jnp.float32), dt, gamma, 1.0, 1.5, 1.0, M, 2)
         x = imex_solve(factor, rhs)
         assert x.dtype == jnp.complex64
         A = np.eye(M + 1) - gamma * dt * self._dense_L(kz_np, 1.0, 1.5, M, 1.0, 2, "zero")
-        residual = np.einsum("zij,zyxj->zyxi", A, np.asarray(x, np.complex128)) - np.asarray(rhs)
+        residual = np.einsum("zij,jzyx->izyx", A, np.asarray(x, np.complex128)) - np.asarray(rhs)
         assert np.abs(residual).max() < 5e-6
 
     @pytest.mark.parametrize("closure", ["zero", "symmetric"])
@@ -550,9 +552,9 @@ class TestIMEXOperator:
 
         M, beta_i, nu, hyper_n = 6, 2.0, 2.5, 3
         kz_np = np.array([0.0, 1.0, -2.5])
-        g_np = self._random_rhs((3, 2, 2, M + 1), seed=3)
+        g_np = self._random_rhs((M + 1, 3, 2, 2), seed=3)
         expected = np.einsum(
-            "zij,zyxj->zyxi",
+            "zij,jzyx->izyx",
             self._dense_L(kz_np, beta_i, nu, M, Lambda, hyper_n, closure),
             g_np,
         )
@@ -569,7 +571,7 @@ class TestIMEXOperator:
 
         M = 8
         kz = jnp.asarray([0.0, 2.0, -5.0], jnp.float32)
-        rhs = jnp.asarray(self._random_rhs((3, 2, 2, M + 1), seed=5), jnp.complex64)
+        rhs = jnp.asarray(self._random_rhs((M + 1, 3, 2, 2), seed=5), jnp.complex64)
 
         @jax.jit
         def solve(dt, Lambda):
@@ -591,13 +593,13 @@ class TestIMEXOperator:
         factor = imex_factor(jnp.array([0.0]), dt, gamma, 1.0, 10.0, 1.0, M, 2)
 
         rng = np.random.default_rng(7)
-        rhs_np = (rng.standard_normal((Nz, Ny, Nxh, M + 1))
-                  + 1j * rng.standard_normal((Nz, Ny, Nxh, M + 1))).astype(np.complex64)
+        rhs_np = (rng.standard_normal((M + 1, Nz, Ny, Nxh))
+                  + 1j * rng.standard_normal((M + 1, Nz, Ny, Nxh))).astype(np.complex64)
         rhs = jnp.asarray(rhs_np)
         x = imex_solve(factor, rhs)
         # m=0 and m=1 slices unchanged to roundoff
-        assert jnp.allclose(x[..., 0], rhs[..., 0], atol=1e-6)
-        assert jnp.allclose(x[..., 1], rhs[..., 1], atol=1e-6)
+        assert jnp.allclose(x[0], rhs[0], atol=1e-6)
+        assert jnp.allclose(x[1], rhs[1], atol=1e-6)
 
 
 if __name__ == "__main__":

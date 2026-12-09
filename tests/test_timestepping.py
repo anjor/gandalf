@@ -2679,7 +2679,7 @@ def test_imex222_step_memory():
     fields = KRMHDFields(
         z_plus=S((Nz, Ny, Nx // 2 + 1), cplx),
         z_minus=S((Nz, Ny, Nx // 2 + 1), cplx),
-        g=S((Nz, Ny, Nx // 2 + 1, M + 1), cplx),
+        g=S((M + 1, Nz, Ny, Nx // 2 + 1), cplx),
         time=S((), real),
     )
     compiled = _gandalf_step_imex222_jit.lower(
@@ -2714,7 +2714,7 @@ def test_split_inverse_ffts_keep_the_step_peak(scheme, hermite_in_place, monkeyp
     S = jax.ShapeDtypeStruct
     fields = KRMHDFields(
         z_plus=S((N, N, N // 2 + 1), cplx), z_minus=S((N, N, N // 2 + 1), cplx),
-        g=S((N, N, N // 2 + 1, M + 1), cplx), time=S((), real),
+        g=S((M + 1, N, N, N // 2 + 1), cplx), time=S((), real),
     )
     args = (fields, 1e-3, S((N // 2 + 1,), real), S((N,), real), S((N,), real),
             S((N, N, N // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, 1.0, math.sqrt(5.0), M, N, N, N, 2, 6)

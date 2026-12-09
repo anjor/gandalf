@@ -34,8 +34,9 @@ from krmhd.runloop import DeviceLoop, FixedDt, RunConfig, StepParams
 from krmhd.spectral import SpectralGrid3D
 from krmhd.timestepping import (
     KRMHDFields,
-    _apply_moment_matrix,
+    _apply_moment_matrix_in_place,
     _fields_from_state,
+    _state_from_fields,
     _gandalf_step_lawson_rk4_jit,
     _krmhd_rhs_jit,
     gandalf_step,
@@ -206,13 +207,14 @@ def _kernel_step(state, dt, eta, nu, hyper_r, hyper_n, eta_z, hyper_rz, closure,
                  hermite_chunk=None):
     grid = state.grid
     evals, P, P_inv = eigensystem
-    return _gandalf_step_lawson_rk4_jit(
+    fields = _gandalf_step_lawson_rk4_jit(
         _fields_from_state(state), dt, grid.kx, grid.ky, grid.kz, grid.dealias_mask,
         eta, 1.0, state.beta_i, nu, state.Lambda, state.M, grid.Nz, grid.Ny, grid.Nx,
         hyper_r, hyper_n, eta_z=eta_z, hyper_rz=hyper_rz,
         streaming_eigenvalues=evals, streaming_P_T=P.T, streaming_P_inv_T=P_inv.T,
         closure=closure, hermite_chunk=hermite_chunk,
     )
+    return _state_from_fields(fields, state)
 
 
 def _rel_diff(a: jnp.ndarray, b: jnp.ndarray) -> float:
@@ -254,7 +256,7 @@ def test_reference_advection_matches_gandalf_rhs(M, Lambda, closure):
             _fields_from_state(state), grid.kx, grid.ky, jnp.zeros_like(grid.kz), grid.dealias_mask,
             0.0, 1.0, state.beta_i, 0.0, Lambda, M, grid.Nz, grid.Ny, grid.Nx, closure=closure,
         ).g
-        assert _rel_diff(ref, rhs) < 1e-13
+        assert _rel_diff(ref, jnp.moveaxis(rhs, 0, -1)) < 1e-13
 
 
 @pytest.mark.parametrize("M,Lambda,closure,nu,hyper_n,eta_z", CASES)
@@ -328,11 +330,11 @@ def test_moment_matrix_in_place_matches_einsum():
     gives the single matmul g_m → Σ_n A[m, n] g_n to round-off."""
     with enable_x64():
         rng = np.random.default_rng(4)
-        shape = (12, 10, 7, 6)
+        shape = (6, 12, 10, 7)
         g = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
         A = jnp.asarray(rng.standard_normal((6, 6)))
-        out = _apply_moment_matrix(g, A)
-        assert _rel_diff(out, jnp.einsum("zyxn,mn->zyxm", g, A)) < 1e-14
+        out = _apply_moment_matrix_in_place(g, A)
+        assert _rel_diff(out, jnp.einsum("mn,nzyx->mzyx", A, g)) < 1e-14
 
 
 def test_slice_step_conserves_free_energy_without_dissipation():
@@ -469,7 +471,7 @@ def test_step_memory_does_not_scale_with_M():
     fields = KRMHDFields(
         z_plus=S((Nz, Ny, Nx // 2 + 1), cplx),
         z_minus=S((Nz, Ny, Nx // 2 + 1), cplx),
-        g=S((Nz, Ny, Nx // 2 + 1, M + 1), cplx),
+        g=S((M + 1, Nz, Ny, Nx // 2 + 1), cplx),
         time=S((), real),
     )
     compiled = _gandalf_step_lawson_rk4_jit.lower(

@@ -20,6 +20,11 @@ in order:
 The host syncs only when the caller reads the state, typically at sample and
 checkpoint times between advance() calls.
 
+Layout: inside the loop, g is moment-major, [M+1, Nz, Ny, Nx//2+1], as in every
+step kernel (timestepping.KRMHDFields). The forcing and the accounting hook see
+it that way. DeviceLoop transposes from and to KRMHDState's [Nz, Ny, Nx//2+1, M+1]
+only when it is built and when loop.state is read.
+
 Example:
     >>> config = RunConfig(
     ...     step=StepParams(eta=1.0, v_A=1.0, hyper_r=2, hyper_n=2, scheme="lawson_rk4"),
@@ -34,8 +39,9 @@ Example:
 Buffer ownership: advance() donates the loop's field buffers to the jitted
 kernel, so XLA updates z±, g in place and the step needs no second copy of the
 state (Issue #186). The arrays of the KRMHDState passed to DeviceLoop become
-the loop's first buffers: they are invalid after the first advance(). Each
-state read from loop.state is valid until the next advance().
+the loop's: its g is invalid once the loop is built (the loop keeps a
+moment-major copy), its z± after the first advance(). Each state read from
+loop.state is valid until the next advance().
 
 Precision: the step runs in the precision of the state's z±. Under
 jax_enable_x64 a complex64 state therefore steps in float32 while the
@@ -59,7 +65,7 @@ import jax.numpy as jnp
 from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from krmhd.forcing import WhiteNoiseBand, _add_to_moments
+from krmhd.forcing import WhiteNoiseBand
 from krmhd.hermite import compute_streaming_eigensystem
 from krmhd.multirate import _gandalf_step_lawson_rk4_multirate_jit
 from krmhd.physics import KRMHDState
@@ -205,7 +211,8 @@ class Accounting(NamedTuple):
     `after` the fields after the step, `increment` the forcing added in
     between, and dt the step size. It must be pure and traceable, and return
     a pytree with the structure and dtypes of `init`. Every advance() starts
-    from `init` and returns the accumulator of its steps.
+    from `init` and returns the accumulator of its steps. The fields' g is
+    moment-major, [M+1, Nz, Ny, Nx//2+1].
 
     Reading before.g keeps the pre-forcing g alive next to the forced one, an
     extra g-sized buffer; reading only some moments costs only those.
@@ -337,7 +344,7 @@ def _force(
     if forcing.hermite is not None:
         hermite, key = forcing.hermite.draw(grid, dt, key)
         hermite = whole(hermite.astype(g.dtype))
-        g = _add_to_moments(g, hermite, forcing.moments)
+        g = g.at[jnp.asarray(forcing.moments)].add(hermite)
     forced = KRMHDFields(z_plus=z_plus, z_minus=z_minus, g=g, time=fields.time)
     return forced, ForcingIncrement(alfven=alfven, hermite=hermite), key
 
@@ -417,7 +424,8 @@ class DeviceLoop:
 
     Args:
         state: Initial state. Its arrays become the loop's buffers and are
-            invalid after the first advance() (see the module docstring).
+            invalid after the first advance(), g already on return (see the
+            module docstring).
         config: Scheme, physics, dt policy, forcing and accounting of the run.
         key: PRNG key of the forcing; required when config.forcing is enabled.
             The loop copies it, so the caller's key stays valid.
@@ -462,6 +470,7 @@ class DeviceLoop:
             nu=nu,
         )
         self._acc0 = () if config.accounting is None else config.accounting.init
+        self._snapshot_g: Optional[Array] = None  # loop.state's g until the next advance()
         # The step runs in the precision of z±: wavenumbers, eigensystem and dt in
         # its real dtype. A complex64 state then stays complex64 under float64,
         # where the accounting hook can sum in float64 (Issue #191).
@@ -493,11 +502,16 @@ class DeviceLoop:
         z_minus = jnp.asarray(state.z_minus)
         if z_minus is z_plus:
             z_minus = jnp.copy(z_minus)
+        # The loop's g is a moment-major copy, so the caller's g goes now rather
+        # than by donation at the first advance().
+        g = jnp.moveaxis(state.g, -1, 0)
+        if isinstance(state.g, jax.Array):
+            state.g.delete()
         carry = RunState(
             fields=KRMHDFields(
                 z_plus=z_plus,
                 z_minus=z_minus,
-                g=jnp.asarray(state.g),
+                g=g,
                 # the dtype jit gives gandalf_step's float time
                 time=jnp.asarray(state.time, dtype=jnp.result_type(float)),
             ),
@@ -538,6 +552,9 @@ class DeviceLoop:
         Dispatches asynchronously and does not sync with the host. The previous
         loop.state snapshot is invalid afterwards.
         """
+        if self._snapshot_g is not None:
+            self._snapshot_g.delete()  # so a snapshot kept across advance() costs no memory
+            self._snapshot_g = None
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=_NO_DONATION_WARNING)
             self._carry, acc = _advance(
@@ -554,10 +571,12 @@ class DeviceLoop:
     def state(self) -> KRMHDState:
         """The current state (one host sync to read the time).
 
-        It shares the loop's buffers and is valid until the next advance().
+        Its z± share the loop's buffers and its g is a copy in the state layout;
+        all are valid until the next advance().
         """
         f = self._carry.fields
-        return KRMHDState(z_plus=f.z_plus, z_minus=f.z_minus, g=f.g, time=float(f.time), **self._meta)
+        g = self._snapshot_g = jnp.moveaxis(f.g, 0, -1)
+        return KRMHDState(z_plus=f.z_plus, z_minus=f.z_minus, g=g, time=float(f.time), **self._meta)
 
     @property
     def key(self) -> Optional[Array]:

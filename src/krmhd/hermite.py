@@ -494,16 +494,17 @@ def apply_implicit_operator(
 
     T is the tridiagonal streaming matrix (compute_streaming_matrix) and D
     is diag(_damping_diag(M, hyper_n)), so L·g is a three-point stencil in
-    m. g has the state layout (Nz, Ny, Nx//2+1, M+1). M, hyper_n and
-    closure must be static under jit; the other arguments may be traced.
+    m. g is moment-major, (M+1, Nz, Ny, Nx//2+1). M, hyper_n and closure
+    must be static under jit; the other arguments may be traced.
     """
     upper, lower = _streaming_diagonals(M, Lambda, closure, kz.dtype)
-    pad = [(0, 0)] * (g.ndim - 1)
-    T_g = jnp.pad(lower * g[..., :-1], pad + [(1, 0)]) + jnp.pad(
-        upper * g[..., 1:], pad + [(0, 1)]
+    per_moment = (slice(None), None, None, None)
+    pad = [(0, 0)] * 3
+    T_g = jnp.pad(lower[per_moment] * g[:-1], [(1, 0)] + pad) + jnp.pad(
+        upper[per_moment] * g[1:], [(0, 1)] + pad
     )
-    damping = nu * jnp.asarray(_damping_diag(M, hyper_n), kz.dtype)
-    streaming = -1j * jnp.sqrt(beta_i) * kz[:, None, None, None]
+    damping = nu * jnp.asarray(_damping_diag(M, hyper_n), kz.dtype)[per_moment]
+    streaming = -1j * jnp.sqrt(beta_i) * kz[:, None, None]
     return streaming * T_g + damping * g
 
 
@@ -609,12 +610,11 @@ def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
     """
     Solve (I - γ·dt·L)·x = rhs for every Fourier point, with factors from imex_factor.
 
-    rhs has the state layout (Nz, Ny, Nx//2+1, M+1). Both sweeps run over m
-    on the moment-major transpose, so each step reads one contiguous
-    (Nz, Ny, Nx//2+1) slab, and update that one buffer in place: the solve
-    needs one g-sized temporary beyond rhs. Cost is O(M) per Fourier point.
-    When advance_in_place(rhs) (Issue #186), the solve runs one k_z plane at a time and overwrites rhs in place, so the
-    temporary is one plane instead.
+    rhs is moment-major, (M+1, Nz, Ny, Nx//2+1). Both sweeps run over m, so
+    each step reads one contiguous (Nz, Ny, Nx//2+1) slab, and update the
+    solution in place. Cost is O(M) per Fourier point. When
+    advance_in_place(rhs) (Issue #186), the solve runs one k_z plane at a
+    time and overwrites rhs in place.
 
     Returns:
         x with the shape and dtype of rhs.
@@ -623,17 +623,16 @@ def imex_solve(factor: ImexFactor, rhs: Array) -> Array:
 
         def plane(iz: Array, b: Array) -> Array:
             f = ImexFactor(*(jax.lax.dynamic_slice_in_dim(a, iz, 1, axis=1) for a in factor))
-            x = _imex_solve_all(f, jax.lax.dynamic_slice_in_dim(b, iz, 1, axis=0))
-            return jax.lax.dynamic_update_slice_in_dim(b, x, iz, axis=0)
+            x = _imex_solve_all(f, jax.lax.dynamic_slice_in_dim(b, iz, 1, axis=1))
+            return jax.lax.dynamic_update_slice_in_dim(b, x, iz, axis=1)
 
         rhs = rhs.astype(jnp.result_type(rhs, *factor))  # as the all-at-once solve
-        return jax.lax.fori_loop(0, rhs.shape[0], plane, rhs)
+        return jax.lax.fori_loop(0, rhs.shape[1], plane, rhs)
     return _imex_solve_all(factor, rhs)
 
 
-def _imex_solve_all(factor: ImexFactor, rhs: Array) -> Array:
-    """imex_solve for all of rhs at once (factor fields (M+1, Nz) match rhs's Nz)."""
-    x = jnp.moveaxis(rhs, -1, 0)
+def _imex_solve_all(factor: ImexFactor, x: Array) -> Array:
+    """imex_solve for all of the right-hand side x at once (factor fields (M+1, Nz) match its Nz)."""
     M = x.shape[0] - 1
 
     def row(a: Array, m: Array) -> Array:
@@ -652,5 +651,4 @@ def _imex_solve_all(factor: ImexFactor, rhs: Array) -> Array:
 
     x = jax.lax.fori_loop(0, M, eliminate, x)
     x = x.at[0].multiply(factor.inv_pivot[0][:, None, None])
-    x = jax.lax.fori_loop(1, M + 1, substitute, x)
-    return jnp.moveaxis(x, 0, -1)
+    return jax.lax.fori_loop(1, M + 1, substitute, x)

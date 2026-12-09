@@ -710,7 +710,7 @@ def g_rhs(
     ∂g/∂t whole.
 
     Args:
-        g: Hermite moments in Fourier space [Nz, Ny, Nx//2+1, M+1]
+        g: Hermite moments in Fourier space, moment-major [M+1, Nz, Ny, Nx//2+1]
         z_plus, z_minus: Elsasser fields in Fourier space [Nz, Ny, Nx//2+1]
         kx, ky, kz: Wavenumber arrays
         dealias_mask: 2/3 dealiasing mask [Nz, Ny, Nx//2+1]
@@ -722,13 +722,13 @@ def g_rhs(
         scale: Factor on ∂g/∂t when `acc` is given
 
     Returns:
-        ∂g/∂t [Nz, Ny, Nx//2+1, M+1], projected onto the 2/3 band, with the
+        ∂g/∂t [M+1, Nz, Ny, Nx//2+1], projected onto the 2/3 band, with the
         k = 0 mode of every moment set to zero; acc + scale·∂g/∂t if `acc` is given.
 
     Reference:
         Thesis §2.2, Eqs. 2.7-2.10
     """
-    M = g.shape[-1] - 1
+    M = g.shape[0] - 1
     real_dtype = jnp.finfo(g.dtype).dtype
 
     # Only T[1,0] depends on Λ, which is traced here: take T at Λ = 1, where
@@ -783,26 +783,23 @@ def g_rhs(
             return rhs_m.at[0, 0, 0].set(0.0), ((dx_m, dy_m), (dx_up, dy_up))
 
         # Moments go through in groups: a group's neighbourhood gⱼ₀₋₁ .. gⱼ₀₊ₛ is
-        # read once into a moment-major block and its results are written back
-        # together. One moment at a time would be a strided access that touches
-        # every cache line of g.
+        # read once and its results are written back together. One moment at a
+        # time held about half a g more in DeviceLoop's compiled in-place step.
         def group(j0: Array | int, size: int, carry: tuple) -> tuple:
             rhs, grads = carry
             # Indices out of range are clamped: T[0, -1] = T[M, M+1] = 0 ignore them.
-            near = jnp.take(g, jnp.clip(j0 - 1 + jnp.arange(size + 2), 0, M), axis=-1)
-            near = jnp.moveaxis(near, -1, 0)
+            near = jnp.take(g, jnp.clip(j0 - 1 + jnp.arange(size + 2), 0, M), axis=0)
 
             def fill(i: Array, c: tuple) -> tuple:
                 buf, grads = c
                 rhs_m, grads = one_moment(j0 + i, near[i], near[i + 2], grads)
                 return jax.lax.dynamic_update_index_in_dim(buf, rhs_m, i, axis=0), grads
 
-            buf = jnp.zeros((size,) + g.shape[:-1], rhs.dtype)
+            buf = jnp.zeros((size,) + g.shape[1:], rhs.dtype)
             buf, grads = jax.lax.fori_loop(0, size, fill, (buf, grads))
-            part = jnp.moveaxis(buf, 0, -1)
             if acc is not None:
-                part = jax.lax.dynamic_slice_in_dim(rhs, j0, size, axis=-1) + scale * part
-            rhs = jax.lax.dynamic_update_slice_in_dim(rhs, part, j0, axis=-1)
+                buf = jax.lax.dynamic_slice_in_dim(rhs, j0, size) + scale * buf
+            rhs = jax.lax.dynamic_update_slice_in_dim(rhs, buf, j0, axis=0)
             return rhs, grads
 
         zero = jnp.zeros_like(dphi_dx)  # gradient of g₋₁
@@ -811,7 +808,7 @@ def g_rhs(
             start = jnp.zeros(g.shape, dtype)
         else:  # the dtype of acc + scale·∂g/∂t, as below
             start = acc.astype(jnp.result_type(acc, scale, dtype))
-        carry = (start, ((zero, zero), gradient(g[..., 0])))
+        carry = (start, ((zero, zero), gradient(g[0])))
         size = min(8, M + 1)
         n_full, rem = divmod(M + 1, size)
         carry = jax.lax.fori_loop(0, n_full, lambda i, c: group(i * size, size, c), carry)
@@ -819,10 +816,9 @@ def g_rhs(
             carry = group(n_full * size, rem, carry)
         return carry[0]
 
-    # Moment-major [M+1, Nz, Ny, Nx//2+1]: each moment is a contiguous 3D field.
-    g_mm = jnp.moveaxis(g, -1, 0)
-    dg_dx = to_real(1j * kx_3d * g_mm)
-    dg_dy = to_real(1j * ky_3d * g_mm)
+    # Each moment is a contiguous 3D field: the transforms batch over the leading axis.
+    dg_dx = to_real(1j * kx_3d * g)
+    dg_dy = to_real(1j * ky_3d * g)
 
     # {Φ, gₘ} + √βᵢ·{Ψ, (T g)ₘ}, with {f, h} = ∂x f·∂y h - ∂y f·∂x h
     brackets = (
@@ -830,11 +826,10 @@ def g_rhs(
         - dphi_dy * dg_dx
         + sqrt_beta * (dpsi_dx * apply_T(dg_dy) - dpsi_dy * apply_T(dg_dx))
     )
-    streaming = sqrt_beta * (1j * kz_3d) * apply_T(g_mm)
+    streaming = sqrt_beta * (1j * kz_3d) * apply_T(g)
 
     rhs = -(jnp.fft.rfftn(brackets, axes=(-3, -2, -1)) + streaming) * dealias_mask
     rhs = rhs.at[:, 0, 0, 0].set(0.0)
-    rhs = jnp.moveaxis(rhs, 0, -1)
     return rhs if acc is None else acc + scale * rhs
 
 
