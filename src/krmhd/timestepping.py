@@ -760,12 +760,14 @@ def _hermite_advection(
     return jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1]
 
 
-# Shares of g a device holds in the IMEX mesh step, rounded up from the compiled
-# peaks at 64³, M = 31 and 128³, M = 63 on 2 and 4 devices (10.9 and 14.7).
-_IMEX_MESH_G_BUFFERS = {"imex_rk222": 11, "imex_ars343": 15}
+# Compiled peak per device of the IMEX mesh step as (a, b): a shares of g plus b
+# whole [Nz, Ny, Nx//2+1] fields, the replicated z± work. Fitted above 16 compiled
+# peaks (64³ at M = 3, 7, 31 and 128³ at M = 63, on 2 and 4 devices), at least 5%
+# above each.
+_IMEX_MESH_PEAK = {"imex_rk222": (8, 32), "imex_ars343": (13, 28)}
 
 
-def _imex_mesh_all_at_once(scheme: str, g: Array, mesh: Mesh | None) -> None:
+def _imex_mesh_all_at_once(scheme: str, g: Array, z: Array, mesh: Mesh | None) -> None:
     """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path.
 
     On a mesh the IMEX schemes run all at once. Their in-place path would save
@@ -773,7 +775,9 @@ def _imex_mesh_all_at_once(scheme: str, g: Array, mesh: Mesh | None) -> None:
     At 64³, M = 31 on two CPU devices imex_rk222's compiled peak per device was
     8.5 shares of g with the solve and g_rhs in place against 9.1 all at once.
     """
-    if mesh is not None and advance_in_place(g, _IMEX_MESH_G_BUFFERS[scheme]):
+    shares, fields = _IMEX_MESH_PEAK[scheme]
+    extra = fields * z.size * jnp.dtype(z.dtype).itemsize
+    if mesh is not None and advance_in_place(g, shares, extra_bytes=extra):
         raise ValueError(
             f"scheme={scheme!r} on a mesh runs all at once, but this device's share of g "
             f"{tuple(g.shape)} needs the in-place path (hermite.advance_in_place). Use more "
@@ -887,7 +891,7 @@ def _imex222_step(
     closure: str,
     mesh: Mesh | None,
 ) -> KRMHDFields:
-    _imex_mesh_all_at_once("imex_rk222", fields.g, mesh)
+    _imex_mesh_all_at_once("imex_rk222", fields.g, fields.z_plus, mesh)
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
@@ -1096,7 +1100,7 @@ def _imex343_step(
     closure: str,
     mesh: Mesh | None,
 ) -> KRMHDFields:
-    _imex_mesh_all_at_once("imex_ars343", fields.g, mesh)
+    _imex_mesh_all_at_once("imex_ars343", fields.g, fields.z_plus, mesh)
     gam = _ARS343_GAMMA
     c3 = _ARS343_C3
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]

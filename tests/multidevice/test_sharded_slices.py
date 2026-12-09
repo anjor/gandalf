@@ -311,17 +311,19 @@ class _Gpu:
         return self._stats
 
 
-@pytest.mark.parametrize("scheme,shares,fits", [
-    ("imex_rk222", 12.5, True),  # fits 11 shares, not the one-device 14
-    ("imex_ars343", 14.5, False),  # fits 14 shares, not the 15 it holds on a mesh
+@pytest.mark.parametrize("scheme,M,shares,fits", [
+    ("imex_rk222", 31, 12.5, True),  # fits 8 shares + 32 fields, not the one-device 14 shares
+    ("imex_rk222", 7, 12.5, False),  # few moments: the replicated z± work dominates
+    ("imex_ars343", 31, 17, True),
+    ("imex_ars343", 31, 14.5, False),
 ])
-def test_imex_mesh_sizes_its_share_by_the_scheme(monkeypatch, scheme, shares, fits):
+def test_imex_mesh_sizes_its_share_by_the_scheme(monkeypatch, scheme, M, shares, fits):
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=12, Nz=8)
-        kw = _imex_step(scheme, 7)
-        state = _random_state(grid, 7, 1.0, seed=11)
+        kw = _imex_step(scheme, M)
+        state = _random_state(grid, M, 1.0, seed=11)
         one = gandalf_step(state, **kw)
-        share_bytes = (8 // 4) * 12 * 9 * 8 * 16
+        share_bytes = (8 // 4) * 12 * 9 * (M + 1) * 16
         monkeypatch.setattr(hermite.jax, "local_devices", lambda: [_Gpu(int(shares * share_bytes))])
         jax.clear_caches()
         try:

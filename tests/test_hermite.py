@@ -635,15 +635,11 @@ class TestAdvanceInPlace:
         # complex64 halves the bytes: 14 × 4.1 GiB fits 60 GiB
         assert not hermite.advance_in_place(jax.ShapeDtypeStruct(large.shape, jnp.complex64))
 
-    def test_imex_mesh_raises_when_its_share_does_not_fit(self, monkeypatch):
-        from krmhd.timestepping import _imex_mesh_all_at_once
-
-        hermite = self._with_device(monkeypatch, self._Device("gpu", int(14.5 * 2**30)))
+    def test_extra_bytes_count_against_the_limit(self, monkeypatch):
+        hermite = self._with_device(monkeypatch, self._Device("gpu", 15 * 2**30))
         share = jax.ShapeDtypeStruct((2**26,), jnp.complex128)
         assert not hermite.advance_in_place(share)
-        _imex_mesh_all_at_once("imex_rk222", share, mesh=object())
-        with pytest.raises(ValueError, match="needs the in-place path"):
-            _imex_mesh_all_at_once("imex_ars343", share, mesh=object())
+        assert hermite.advance_in_place(share, extra_bytes=2 * 2**30)
 
     def test_cpu_goes_in_place_above_2_to_the_26_entries(self, monkeypatch):
         hermite = self._with_device(monkeypatch, self._Device("cpu"))
