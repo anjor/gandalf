@@ -1825,13 +1825,20 @@ class TestHermiteFreeEnergyClosure:
         from krmhd.diagnostics import hermite_free_energy, hermite_moment_energy
 
         Lambda = -float(np.sqrt(5.0))
-        state = self._smooth_random_state(M=9, Lambda=Lambda, seed=4)
-        E_m = hermite_moment_energy(state)
-        legacy = float((1.0 - 1.0 / Lambda) * E_m[0] + jnp.sum(E_m[1:]))
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, 6)
+        zeros = jnp.zeros(shape[:3], dtype=complex)
+        for seed in range(6):
+            rng = np.random.default_rng(seed)
+            g = jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype=complex)
+            state = KRMHDState(z_plus=zeros, z_minus=zeros, g=g, M=5, beta_i=1.0, v_th=1.0,
+                               nu=0.0, Lambda=Lambda, time=0.0, grid=grid)
+            E_m = hermite_moment_energy(state)
+            legacy = float((1.0 - 1.0 / Lambda) * E_m[0] + jnp.sum(E_m[1:]))
 
-        assert hermite_free_energy(state) == legacy
-        assert hermite_free_energy(state, closure="zero") == legacy
-        assert hermite_free_energy(state, True, "zero") == legacy
+            assert hermite_free_energy(state) == legacy
+            assert hermite_free_energy(state, closure="zero") == legacy
+            assert hermite_free_energy(state, True, "zero") == legacy
 
     def test_symmetric_closure_weights_g_M_only(self):
         """Symmetric minus zero closure is (p_M - 1)·E_M, with p_M from detailed balance."""
