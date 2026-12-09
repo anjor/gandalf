@@ -2747,8 +2747,9 @@ def test_split_inverse_ffts_keep_the_step_peak(scheme, hermite_in_place, monkeyp
 
 @pytest.mark.parametrize("scheme", ["lawson_rk4", "imex_rk222", "imex_ars343"])
 @pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("M", [0, 5])
 @pytest.mark.parametrize("hermite_in_place", [False], indirect=True)
-def test_in_place_step_keeps_dtypes(scheme, mixed, hermite_in_place):
+def test_in_place_step_keeps_dtypes(scheme, mixed, M, hermite_in_place):
     """Issue #186: the in-place path for large g gives the dtypes and values of the
     all-at-once path, also for a complex64 state under float64 and for complex64 g next
     to complex128 z±."""
@@ -2756,8 +2757,10 @@ def test_in_place_step_keeps_dtypes(scheme, mixed, hermite_in_place):
 
     from krmhd.physics import KRMHDState, enforce_hermitian_state
 
+    nu = 0.7 if M >= 2 else 0.0
+
     def step(state):
-        return gandalf_step(state, dt=2e-3, eta=0.4, v_A=1.0, nu=0.7, hyper_r=2,
+        return gandalf_step(state, dt=2e-3, eta=0.4, v_A=1.0, nu=nu, hyper_r=2,
                             hyper_n=3, scheme=scheme, eta_z=0.3, hyper_rz=2)
 
     with enable_x64():
@@ -2773,7 +2776,7 @@ def test_in_place_step_keeps_dtypes(scheme, mixed, hermite_in_place):
         z_dtype = jnp.complex128 if mixed else jnp.complex64
         state = enforce_hermitian_state(KRMHDState(
             z_plus=draw(*shape).astype(z_dtype), z_minus=draw(*shape).astype(z_dtype),
-            g=draw(*shape, 6).astype(jnp.complex64), M=5, beta_i=0.7, v_th=1.0, nu=0.7,
+            g=draw(*shape, M + 1).astype(jnp.complex64), M=M, beta_i=0.7, v_th=1.0, nu=nu,
             Lambda=5.0**0.5, time=0.0, grid=grid,
         ))
         ref = step(state)

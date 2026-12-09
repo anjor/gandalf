@@ -746,7 +746,7 @@ def _hermite_advection(
         return acc + scale * N
 
     if M == 0:
-        return total(jnp.zeros_like(g))
+        return total(jnp.zeros(g.shape, jnp.result_type(g, z_plus, z_minus, kx, ky, kz)))
     kz_zero = jnp.zeros_like(kz)
     if mesh is None:
         return g_rhs(
