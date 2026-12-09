@@ -183,6 +183,15 @@ class TestGaussianWhiteNoise:
             assert jnp.sum(jnp.abs(field[:, :, 0]) ** 2) > 0
             assert _anti_hermitian_fraction(field, Nx) < 1e-10
 
+    def test_gandalf_forcing_skips_kperp_zero(self):
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
+        field, _ = gandalf_forcing_fourier(
+            grid, fampl=1.0, n_min=1, n_max=2, dt=0.01, key=jax.random.PRNGKey(0)
+        )
+        assert jnp.all(field[:, 0, 0] == 0)
+        assert float(jnp.max(jnp.abs(field))) < 100.0
+        assert float(jnp.sum(jnp.abs(field) > 0)) > 0
+
     def test_hermitian_pairs_nyquist_plane(self):
         """Projection must also pair entries on the Nyquist plane for even Nx."""
         Nz, Ny, Nx = 8, 8, 8

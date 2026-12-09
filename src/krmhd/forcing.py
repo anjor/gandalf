@@ -254,31 +254,23 @@ def _gandalf_forcing_fourier_jit(
     # Compute total wavenumber for mask
     k_mag = jnp.sqrt(kx_3d**2 + ky_3d**2 + kz_3d**2)
 
-    # Create spectral mask: force only modes with k ∈ [k_min, k_max]
-    forcing_mask = (k_mag >= k_min) & (k_mag <= k_max)
+    forcing_mask = (k_mag >= k_min) & (k_mag <= k_max) & (k_perp > 0)
 
     # Original GANDALF amplitude formula:
     # amp = (1/|k_perp|) * sqrt((fampl/dt) * |log(random)|)
     # Note: abs(log(random)) ensures positive values since random ∈ (0,1]
-    # Clip k_perp to avoid division by zero (k_perp=0 modes get zero amplitude anyway)
-    k_perp_safe = jnp.maximum(k_perp, 1e-10)
+    inv_k_perp = jnp.where(forcing_mask, 1.0 / jnp.where(forcing_mask, k_perp, 1.0), 0.0)
 
     # Scale factor from logarithmic random modulation
     # Use abs(log) since log of uniform(0,1) gives negative values
     log_factor = jnp.sqrt(jnp.abs((fampl / dt) * jnp.log(random_amplitude)))
 
     # Combined amplitude: (1/k_perp) * sqrt((fampl/dt) * |log(random)|)
-    amplitude = (1.0 / k_perp_safe) * log_factor
+    amplitude = inv_k_perp * log_factor
 
     # Create complex forcing with random phases
     # Original GANDALF uses: phase = π * (2*random - 1) ∈ [-π, π]
     forced_field = amplitude * jnp.exp(1j * random_phase)
-
-    # Apply spectral mask
-    forced_field = forced_field * forcing_mask.astype(forced_field.dtype)
-
-    # Zero out k=0 mode (no forcing of mean field)
-    forced_field = forced_field.at[0, 0, 0].set(0.0 + 0.0j)
 
     # Enforce Hermitian pairs on the kx=0 (and Nyquist) planes (Issue #156)
     forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
