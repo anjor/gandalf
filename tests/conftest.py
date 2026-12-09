@@ -12,14 +12,12 @@ import pytest
 
 from krmhd import hermite
 
-# Persistent compilation cache: a rerun loads most executables from disk
-# instead of compiling them. JAX_COMPILATION_CACHE_DIR overrides the folder.
 if "JAX_COMPILATION_CACHE_DIR" not in os.environ:
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     jax.config.update("jax_compilation_cache_dir", str(cache_home / "gandalf-jax-tests"))
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
-jax.config.update("jax_compilation_cache_max_size", 2**29)  # LRU-evicted past 512 MiB
+jax.config.update("jax_compilation_cache_max_size", 2**29)
 
 
 @pytest.fixture
