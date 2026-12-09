@@ -1,6 +1,8 @@
-# Lawson-RK4 on several GPUs: sharding the Hermite slices
+# Several GPUs: sharding g for Lawson-RK4 and the IMEX schemes
 
 Issue #191, item 2. In the eigenbasis of the streaming matrix the M + 1 Hermite slices are independent between collision updates (#184), so `lawson_rk4` can advance them on different GPUs. This cuts wall time, not cost: the 64³, M = 768 run took 56 h on one B200. On four B200s the step is 4.1 times faster at M = 768 than on one, and 2.7 to 3.1 times faster at 256³ and at 512³, M = 32 (measured, see below). At 512³, M = 32 fits one B200 and M = 64 needs two (Issue #218).
+
+`imex_rk222` and `imex_ars343` take the same mesh, with g split the same way between steps. Their design differs and is described in [The IMEX schemes on a mesh](#the-imex-schemes-on-a-mesh).
 
 ## Usage
 
@@ -17,14 +19,14 @@ config = RunConfig(step=StepParams(eta=eta, v_A=1.0, scheme="lawson_rk4", mesh=m
 loop = DeviceLoop(state, config, key=key)
 ```
 
-- The mesh needs `scheme="lawson_rk4"`, one axis, M ≥ 1 and Nz divisible by the number of devices. Otherwise `gandalf_step` and `DeviceLoop` raise `ValueError`.
+- The mesh needs `scheme` to be `"lawson_rk4"`, `"imex_rk222"` or `"imex_ars343"`, one axis, M ≥ 1 and Nz divisible by the number of devices. Otherwise `gandalf_step` and `DeviceLoop` raise `ValueError`.
 - The state comes back with g split along k_z (Nz/D planes on each of D devices) and z± whole on every device. Diagnostics, checkpoints and accounting hooks use it as any `jax.Array`: XLA adds the reductions over the split axis, and `np.asarray` gathers it.
 - Results match one device to round-off. Without a mesh the step traces exactly as before.
-- `hermite_chunk` and the in-place rule (`hermite.advance_in_place`) apply to each device's share of g.
+- For `lawson_rk4`, `hermite_chunk` and the in-place rule (`hermite.advance_in_place`) apply to each device's share of g. The IMEX schemes run all at once on a mesh and raise `ValueError` when a share would need the in-place path.
 
 ## Design
 
-Between steps g stays in the Hermite basis, split along k_z. One step on device d:
+This section is about `lawson_rk4`. Between steps g stays in the Hermite basis, split along k_z. One step on device d:
 
 1. Advance z± and compute the gradients of Φ and Ψ at the three stage times. Every device does this itself.
 2. Project its k_z planes of g onto all slices, h = P⁻¹g. This is a matmul at each Fourier point and needs no communication.
@@ -65,7 +67,7 @@ Between steps each device holds its share of g. The peak memory of a step per de
 
 ## CPU validation
 
-`tests/test_multidevice.py` runs `tests/multidevice` in a subprocess with four virtual CPU devices (21 tests, about 20 s, on JAX 0.6.2 and 0.7.2). In float64, sharded steps match one device to < 1e-13. On CPU most came out bitwise equal, and the largest difference seen was 8e-16. The tests cover:
+`tests/test_multidevice.py` runs `tests/multidevice` in a subprocess with four virtual CPU devices (34 tests, 13 of them for the IMEX schemes, about 35 s, on JAX 0.6.2 and 0.7.2). In float64, sharded steps match one device to < 1e-13. On CPU most came out bitwise equal, and the largest difference seen was 8e-16. The tests cover:
 
 - 1, 2 and 4 devices
 - M + 1 divisible by the device count or not, and fewer slices than devices
@@ -122,6 +124,64 @@ The overhead check uses 32³, M = 64 on 4 virtual CPU devices that share the mac
 - Steps per τ_A turn these into the cost of a run. At the 9,800 steps per τ_A of krmhd-research study 05 at 512³ (from #218, not measured here), 60 τ_A is 590,000 steps: 5.6 days on four B200s at M = 64 (537 GPU-hours), 3.2 days on four at M = 32 (311 GPU-hours), and 9.5 days on one at M = 32 (229 GPU-hours). The benchmark's physics (β_i = 1) differs from the study's (β_i = 0.3). The step time depends on the grid, M, the path and the device count, not on these parameters.
 - Forcing the all-at-once path at 512³, M = 32 on two GPUs and M = 64 on four (`--path batched`) fitted at 158 GiB per GPU but gave g wrong by factors of 4e165 and 9e165. A batched inverse FFT with 2³¹ or more real output entries is wrong on a GPU (#219). The benchmark marks such rows "differs from reference". At M = 64 on two GPUs all at once runs out of memory.
 - With the fix for #219, the forced all-at-once step at 512³, M = 64 on four GPUs matches the in-place step to 3.1e-18 in g, at 158.7 GiB per GPU and 834 ms per step (`gandalf-results:issue219_multigpu`, from a checkout's `src` packed into the run with `PYTHONPATH=/root/project/src`).
+
+## The IMEX schemes on a mesh
+
+`imex_rk222` and `imex_ars343` keep the layout of `lawson_rk4` between steps and in each step: g split along k_z, Nz/D planes on each of D devices, and z± whole on every device.
+
+One step on device d:
+
+1. Advance z± and compute ∇Φ and ∇Ψ at the stage times. Every device does this itself, as in `lawson_rk4`.
+2. The implicit solves (I − γ·dt·L) are tridiagonal in m and independent at each k_z, so each device factors and solves its own k_z planes. The post-step damping is sliced to the same planes. Neither needs communication.
+3. The explicit advection N(g) = −{Φ, g} − √β_i·{Ψ, T g} needs every k_z plane of a moment for its real-space brackets. One all-to-all gives device d all k_z planes of moments d·n − 1 to d·n + n, with n = ⌈(M+1)/D⌉: its own n moments and one neighbour on each side, which T g couples in. Zero moments pad M + 1 to D·n and stand in for g₋₁. The device computes N for its n moments, and a second all-to-all returns N on its k_z planes.
+
+`imex_rk222` evaluates N twice per step and makes 4 all-to-alls. `imex_ars343` evaluates it four times and makes 8. Neither makes any other collective, in the compiled step or in the forced, adaptive-dt `DeviceLoop` body (`tests/multidevice`). In each evaluation a device sends (D−1)/D of (n+2)/n of its share of g, and (D−1)/D of its share back.
+
+Designs rejected:
+
+- g at home on a moment split. The implicit solve would then sweep m across devices in sequence, and it runs three times per step in `imex_ars343`.
+- A plain all-to-all, then collective-permutes for the two neighbour moments. That moves about the same data in two more collectives per evaluation. The halo costs 2/n more data in the first all-to-all: 22% at D = 4, M = 32, and 3% at D = 8, M = 512.
+- Sending T g next to g instead of a halo. That is twice the data, and 4 inverse FFTs per moment instead of 2.
+
+**In place.** On a mesh the IMEX steps run all at once. When a device's share of g needs the in-place path (`hermite.advance_in_place`), `gandalf_step` and `DeviceLoop` raise `ValueError`. Letting the solve and `g_rhs` run in place on a mesh lowered the compiled peak only from 9.1 to 8.5 shares at 64³, M = 31 on two devices, because the regrouping needs its own g-sized buffers. A share that is large enough to trip the rule needs more devices, or `lawson_rk4`, which runs each share in place. The moments a device regroups are about 2/n larger than its share. When they alone pass the threshold, `g_rhs` runs them in place, and the step still matches one device.
+
+### Memory
+
+Compiled peak per device from `memory_analysis()` (argument + output + temporaries − aliases), complex128, on virtual CPU devices, in MiB and in shares of g (|g|/D). This is compile only. A GPU run must measure `peak_bytes_in_use`.
+
+| scheme | grid, M | 1 device, all at once | 1 device, in place | 2 devices | 4 devices |
+|---|---|---|---|---|---|
+| `imex_rk222` | 64³, M = 31 | 474 (7.2) | 272 (4.1) | 301 (9.1) | 179 (10.9) |
+| `imex_rk222` | 128³, M = 63 | 7378 (7.1) | 3703 (3.6) | 4453 (8.6) | 2373 (9.1) |
+| `imex_ars343` | 64³, M = 31 | 682 (10.3) | 680 (10.3) | 441 (13.4) | 243 (14.7) |
+| `imex_ars343` | 128³, M = 63 | 10578 (10.2) | 10562 (10.2) | 6597 (12.7) | 3477 (13.4) |
+
+- Against one device all at once, two devices cut the peak per device by 1.5 to 1.7 times and four by 2.6 to 3.1 times. The regrouping adds 1.5 to 4.4 shares: the padded, haloed send buffer, the regrouped moments, and N on both layouts.
+- `imex_ars343` on four devices peaks at 13.4 to 14.7 shares, at or above the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS`. Near the in-place threshold it can run out of memory before the rule asks for the in-place path.
+
+### CPU validation and speed
+
+In float64 on 2 and 4 virtual CPU devices, with both closures and M = 1, 2, 7 and 15, three steps of either scheme match one device to 2.1e-16, and z± were bitwise equal where checked. Forced `DeviceLoop` runs with a CFL dt match to 3.7e-16. N on the regrouped moments differs from N on one device by up to 2.2e-16. The implicit solve is bitwise equal. With `g_rhs` forced in place, which takes one moment at a time, the whole step is bitwise equal. So the difference comes from XLA's fused loops over a batch of 11 moments instead of 33 (inferred). Without a mesh the step compiles as before: the same FFTs and peak memory, and bitwise equal on the regression harness.
+
+`imex_rk222` at 64³, M = 32, complex128, `DeviceLoop` with a fixed dt, on the 8 cores of an M1 Pro shared with other work (load average 2.4 to 3.9). The table gives the median of 5 alternating rounds of 5 steps, with `lawson_rk4` at the same size in 3 rounds for comparison.
+
+| scheme | 1 device | 2 devices | 4 devices |
+|---|---|---|---|
+| `imex_rk222`, ms per step | 285.7 | 205.7 (1.39×) | 163.4 (1.75×) |
+| `lawson_rk4`, ms per step | 484.9 | 240.4 (2.02×) | 197.2 (2.46×) |
+
+A trace of 3 steps (`jax.profiler`, events summed over threads) gives the reason the IMEX speed-up is smaller. On one device the FFTs take 237 CPU-ms per step. On four devices they take 455 CPU-ms in all, and the all-to-alls take 70 CPU-ms. The FFTs a device runs per step are:
+
+- one device: 24 for z±, ∇Φ and ∇Ψ, and 6 per moment for 33 moments, 222 in all;
+- each of four devices: the same 24, and 6 per moment for 11 moments (9 of its own and 2 neighbours), 90 in all.
+
+The four devices run 360 FFTs in all, 1.6 times one device's 222. The replicated z± work is 11% of a one-device step's FFTs, against 8% for `lawson_rk4`, which makes 12 FFTs per slice per step instead of 6. The halo adds 2 moments to every 9. The FFT count alone caps the speed-up at 222/90 = 2.5× on four devices, and 1.6× on two (138 FFTs each). Four devices on 8 shared cores also run each FFT 18% slower, and the all-to-alls add about 17 ms per device per step.
+
+What a GPU run must still confirm:
+
+- The all-to-all cost on NVLink. Per step, `imex_rk222` sends 4(D−1)/D·(1 + 1/n) of a share, 2(1 + 1/n) times `lawson_rk4`'s exchange (2.2 times at n = 9), and `imex_ars343` sends twice that again. At 256³, M = 64 on four B200s, `lawson_rk4`'s pair took 7.7 ms of a 98 ms step (above).
+- The peak memory per GPU against the table above, and whether 14 shares leaves `imex_ars343` enough room.
+- The speed-up. The IMEX step replicates a larger part of its work than `lawson_rk4` (11% against 8% of the FFTs at M = 32) and exchanges more, so it should scale below the B200 tables above (inferred).
 
 ## Running on several GPUs on Modal
 

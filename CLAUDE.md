@@ -108,9 +108,12 @@ RMHD is an asymptotic expansion in the small parameter ε:
     `imex_rk222` adds its stage-B N_2 into the right-hand side as `g_rhs` makes it (`acc=`), so
     at 256³, M = 64 it peaks at 37.7 GiB on an A100 and fits the default 75% pool of an 80 GB
     GPU.
-  - Multi-GPU: `lawson_rk4` shards its slices over a one-axis `jax.sharding.Mesh`
-    (`gandalf_step(mesh=...)`, `StepParams(mesh=...)`; Issue #191). g is split along k_z,
-    z± are replicated, and each step makes two all-to-alls of g's size. This cuts wall
+  - Multi-GPU: `lawson_rk4`, `imex_rk222` and `imex_ars343` take a one-axis
+    `jax.sharding.Mesh` (`gandalf_step(mesh=...)`, `StepParams(mesh=...)`; Issue #191). g is
+    split along k_z and z± are replicated. `lawson_rk4` makes two all-to-alls of g's size per
+    step. The IMEX schemes solve on their own k_z planes and regroup g by moments for each
+    advection, so `imex_rk222` makes four and `imex_ars343` eight. On a mesh the IMEX schemes
+    run all at once and raise when a share of g would need the in-place path. This cuts wall
     time, not cost. See docs/multi_gpu_slices.md.
   - Multirate: `scheme="lawson_rk4_multirate"` (krmhd/multirate.py; Issue #191) steps z± at
     their own Courant limit (`compute_cfl_timestep(mode="multirate")`) and each slice with
