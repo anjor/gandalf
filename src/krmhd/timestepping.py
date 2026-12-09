@@ -365,8 +365,8 @@ def _gandalf_step_lawson_rk4_jit(
 
     The eigensystem must be
     - real, so that each slice is the transform of a real field (the real FFTs
-      of _slice_advection_rhs). T has complex eigenvalues at some Λ < 1; a
-      complex eigensystem raises ValueError at trace time.
+      of _slice_advection_rhs). T has complex eigenvalues at some 0 < Λ < 1,
+      where compute_streaming_eigensystem raises.
     - well conditioned: the step loses about cond(P)·eps. cond(P) ≈ 1.4 at
       Λ = √5 for every M ≤ 768. For odd M it grows like (Λ - 1)^(-1/2) as Λ → 1
       (about 10 at Λ = 1.01, 100 at Λ = 1.0001). At Λ = 1 with odd M, T is
@@ -392,20 +392,6 @@ def _gandalf_step_lawson_rk4_jit(
         step, mesh, fields, dt, kx, ky, kz, dealias_mask, eta, beta_i, nu, eta_z,
         streaming_eigenvalues, streaming_P_T, streaming_P_inv_T,
     )
-
-
-def _real_eigenbasis(
-    scheme: str, eigenvalues: Array, P_T: Array, P_inv_T: Array
-) -> Tuple[Array, Array, Array]:
-    """(λ, P, P⁻¹) from a Lawson kernel's P.T, P⁻¹.T; ValueError at trace time unless real."""
-    P, P_inv = P_T.T, P_inv_T.T
-    if any(jnp.iscomplexobj(a) for a in (eigenvalues, P, P_inv)):
-        raise ValueError(
-            f"scheme={scheme!r} needs a real eigensystem of the streaming "
-            "matrix T, but it is complex (T has complex eigenvalues for "
-            "Lambda < 1). Use scheme='imex_rk222' or 'imex_ars343'."
-        )
-    return eigenvalues, P, P_inv
 
 
 def _collision_factors(M: int, nu: float, hyper_n: int, dt: float, dtype) -> Array:
@@ -589,9 +575,7 @@ def _lawson_rk4_step(
     if M == 0:
         g_new = fields.g * uniform_damping
     else:
-        lam, P, P_inv = _real_eigenbasis(
-            "lawson_rk4", streaming_eigenvalues, streaming_P_T, streaming_P_inv_T
-        )
+        lam, P, P_inv = streaming_eigenvalues, streaming_P_T.T, streaming_P_inv_T.T
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
@@ -1490,8 +1474,8 @@ def gandalf_step(
         ValueError: mesh with lawson_rk4_multirate, more than one axis, M = 0,
             or Nz not divisible by its size; an IMEX scheme on a mesh whose share
             of g would need the in-place path (hermite.advance_in_place).
-        ValueError: a Lawson scheme with a complex eigensystem of T, or with
-            cond(P) > 1e3 (compute_streaming_eigensystem).
+        ValueError: a Lawson scheme where T has complex eigenvalues (some
+            0 < Λ < 1) or cond(P) > 1e3 (compute_streaming_eigensystem).
         ValueError: lawson_rk4_multirate with substep_cfl not positive or not a
             scalar or [M+1], or hermite_chunk < 1.
     """
@@ -1509,13 +1493,6 @@ def gandalf_step(
     if scheme == "lawson_rk4_multirate" and hermite_chunk is not None and hermite_chunk < 1:
         raise ValueError(f"hermite_chunk must be >= 1 (got {hermite_chunk})")
     consts = _scheme_constants(state, scheme, closure, substep_cfl)
-    if any(jnp.iscomplexobj(a) for a in consts[:3]):
-        raise ValueError(
-            f"scheme={scheme!r} needs a real eigensystem of the streaming "
-            f"matrix T, but it is complex at Lambda = {state.Lambda} (T has "
-            f"complex eigenvalues for Lambda < 1). Use scheme='imex_rk222' "
-            f"or 'imex_ars343'."
-        )
     new_fields = _scheme_step(
         scheme, fields, dt, state.grid, consts, eta, v_A, state.beta_i, nu_effective,
         state.Lambda, state.M, hyper_r, hyper_n, eta_z, hyper_rz, closure, mesh, hermite_chunk,
@@ -1866,8 +1843,8 @@ def _exact_slice_timestep(state: KRMHDState, closure: str) -> float | None:
     if lam_complex > 0.0:
         raise ValueError(
             "mode='exact' needs real eigenvalues of the streaming matrix T, "
-            f"but T has complex ones for Lambda = {state.Lambda} (Lambda < 1). "
-            "Use mode='courant'."
+            f"but T has complex ones at Lambda = {state.Lambda}, as it can only for "
+            "0 < Lambda < 1. Use mode='courant'."
         )
     grid = state.grid
     sqrt_beta = math.sqrt(state.beta_i)

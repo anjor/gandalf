@@ -51,7 +51,6 @@ from krmhd.timestepping import (
     _collision_factors,
     _elsasser_midpoint,
     _post_step_dissipation,
-    _real_eigenbasis,
     _slice_advection_rhs,
     slice_advection_radius,
 )
@@ -137,8 +136,6 @@ def exact_substep_cfl(
     if not 0 < cfl_safety <= 1:
         raise ValueError(f"cfl_safety must be in (0, 1], got {cfl_safety}")
     _, lam, _, _ = compute_streaming_eigensystem(state.M, state.Lambda, closure)
-    if jnp.iscomplexobj(lam):
-        raise ValueError("exact_substep_cfl needs real eigenvalues of the streaming matrix T")
     grid = state.grid
     c = math.sqrt(state.beta_i) * np.asarray(lam, np.float64)
     spacing = min(grid.Lx / grid.Nx, grid.Ly / grid.Ny, grid.Lz / grid.Nz)
@@ -226,9 +223,6 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     The step always runs in place, like lawson_rk4's in-place path: one g-sized
     buffer holds g, then the slices, then g^(n+1). The eigensystem must be real
     and well conditioned, as for lawson_rk4 (compute_streaming_eigensystem).
-
-    Raises:
-        ValueError: If the eigensystem is complex.
     """
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
@@ -240,9 +234,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     if M == 0:
         g_new = fields.g
     else:
-        lam, P, P_inv = _real_eigenbasis(
-            "lawson_rk4_multirate", streaming_eigenvalues, streaming_P_T, streaming_P_inv_T
-        )
+        lam, P, P_inv = streaming_eigenvalues, streaming_P_T.T, streaming_P_inv_T.T
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
         real = jnp.real(fields.z_plus).dtype

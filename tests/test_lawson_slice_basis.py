@@ -364,18 +364,15 @@ def test_slice_step_conserves_free_energy_without_dissipation():
         assert 48.0 < errs[0] / errs[1] < 80.0, errs
 
 
-def test_complex_eigensystem_raises():
-    """The slice step uses real FFTs, so a complex eigenbasis must be rejected."""
-    grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
-    M, Lambda = 4, math.sqrt(5.0)
-    state = _random_state(grid, M, Lambda, 1.0, seed=8)
-    evals, P, P_inv = _eigensystem(M, Lambda, "zero")
-    with pytest.raises(ValueError, match="real eigensystem"):
-        _kernel_step(state, 1e-3, 1.0, 1.0, 2, 6, 0.0, 1, "zero",
-                     (evals, P.astype(jnp.complex64), P_inv.astype(jnp.complex64)))
-
-
 LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
+
+
+@pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
+def test_lawson_refuses_complex_eigenvalues(scheme):
+    """At Λ = 0.5, M = 16, T has complex eigenvalues; the error says where they occur."""
+    state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 16, 0.5, 0.0, seed=8)
+    with pytest.raises(ValueError, match=r"complex eigenvalues at Lambda=0\.5.* only for 0 < Lambda < 1"):
+        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme)
 
 
 @pytest.mark.parametrize("scheme", LAWSON_SCHEMES)

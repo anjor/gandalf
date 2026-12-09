@@ -342,6 +342,8 @@ def compute_streaming_eigensystem(
     The JAX arrays are in the default float precision of the call (float32, or
     float64 under jax_enable_x64); the cache is keyed on it (Issue #194).
 
+    The arrays are real: this is the one check the Lawson kernels rely on.
+
     Raises:
         ValueError: If T has complex eigenvalues (as for some 0 < Λ < 1; Λ < 0
             gives real ones), or if cond(P) > _MAX_EIGENVECTOR_COND, as at Λ = 1
@@ -362,12 +364,12 @@ def _streaming_eigensystem(
         P_inv = P.T
     else:
         eigenvalues, P = np.linalg.eig(T)
-        if np.any(np.abs(np.imag(eigenvalues)) > 1e-6):
+        if np.iscomplexobj(eigenvalues):
             raise ValueError(
-                f"Streaming matrix has complex eigenvalues for Lambda={Lambda}. "
-                f"The integrating factor requires real eigenvalues for unitarity. "
-                f"RMHD ordering requires Lambda >= 1. Max |Im(eigenvalue)| = "
-                f"{np.max(np.abs(np.imag(eigenvalues))):.2e}"
+                f"The streaming matrix T has complex eigenvalues at Lambda={Lambda}, M={M} "
+                f"(max |Im| = {np.max(np.abs(np.imag(eigenvalues))):.2e}), as it can only for "
+                f"0 < Lambda < 1. The Lawson schemes ('lawson_rk4', 'lawson_rk4_multirate') "
+                f"step in a real eigenbasis of T. Use scheme='imex_rk222' or 'imex_ars343'."
             )
         cond = np.linalg.cond(P)
         if cond > _MAX_EIGENVECTOR_COND:
