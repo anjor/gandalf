@@ -568,6 +568,71 @@ def _collision_factors(M: int, nu: float, hyper_n: int, dt: float, dtype) -> Arr
     )
 
 
+def _damping_factor(
+    dt: float,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    eta: float,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    hyper_r: int,
+    eta_z: float,
+    hyper_rz: int,
+) -> Array:
+    """
+    The post-step damping of z± and of every g_m, one factor [Nz, Ny, Nx//2+1].
+
+    Hyper-resistivity exp(-η·(k⊥²/k⊥²_max)^r·dt) (thesis Eqs. 2.23-2.24), with
+    k⊥_max at the 2/3 boundary, idmax = (N-1)//3, as the original GANDALF
+    normalizes it (damping_kernel.cu:47-50). The overflow bound η·dt < 50 then
+    holds at any resolution; gandalf_step checks it before tracing. Times the
+    parallel analogue exp(-η_z·(kz²/kz²_max)^rz·dt), GANDALF's dampz
+    (damping_kernel.cu:4-33, applied every step in timestep.cu:94-108), with
+    idz_max = (Nz-1)//3. For tiny Nz (Nz = 2 in the 2D-style tests) idz_max = 0
+    and kz_max = 0, where 0·inf would give NaN even at η_z = 0, so the factor is
+    skipped (static branch), as the original guards dampz with Nz > 1.
+
+    Must be called inside a jitted kernel (Nx, Ny, Nz, hyper_r and hyper_rz static).
+    """
+    k_perp_squared = kx[jnp.newaxis, jnp.newaxis, :] ** 2 + ky[jnp.newaxis, :, jnp.newaxis] ** 2
+    k_perp_max_squared = kx[(Nx - 1) // 3] ** 2 + ky[(Ny - 1) // 3] ** 2
+    damping = jnp.exp(-eta * (k_perp_squared / k_perp_max_squared) ** hyper_r * dt)
+    idz_max = (Nz - 1) // 3
+    if idz_max >= 1:
+        kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
+        damping = damping * jnp.exp(-eta_z * (kz_3d**2 / kz[idz_max] ** 2) ** hyper_rz * dt)
+    return damping
+
+
+def _post_step_dissipation(
+    z_plus: Array,
+    z_minus: Array,
+    g: Array,
+    dt: float,
+    kx: Array,
+    ky: Array,
+    kz: Array,
+    dealias_mask: Array,
+    eta: float,
+    Nz: int,
+    Ny: int,
+    Nx: int,
+    hyper_r: int,
+    eta_z: float,
+    hyper_rz: int,
+) -> Tuple[Array, Array, Array]:
+    """_damping_factor on z± and every g_m, and the defensive 2/3 mask on g.
+
+    The z± right-hand side is dealiased, so z± need no mask. Hyper-collisions
+    are not here: the IMEX schemes hold them in L, the Lawson schemes in the
+    back-projection from the slices.
+    """
+    damping = _damping_factor(dt, kx, ky, kz, eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz)
+    return z_plus * damping, z_minus * damping, g * (damping * dealias_mask)
+
+
 def _lawson_euler(
     z_plus: Array, z_minus: Array, nl_plus: Array, nl_minus: Array, kz: Array, s: float
 ) -> Tuple[Array, Array]:
@@ -660,19 +725,6 @@ def _lawson_rk4_step(
     back-projection return its k_z planes of g^(n+1). These two all-to-alls are
     the step's only communication.
     """
-    # Build 3D arrays
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2  # Perpendicular wavenumber (thesis uses k⊥² only)
-
-    # Compute k_perp_max at 2/3 dealiasing boundary (matching original GANDALF normalization)
-    # Original GANDALF uses idmax = (N-1)/3 for normalization (damping_kernel.cu:47-48)
-    # This makes dissipation resolution-independent: exp(-η·(k⊥/k_max)^(2r)·dt)
-    idx_max = (Nx - 1) // 3
-    idy_max = (Ny - 1) // 3
-    k_perp_max_squared = kx[idx_max]**2 + ky[idy_max]**2
-
     # Steps 1-2: Elsasser Lawson midpoint RK2 (_elsasser_midpoint)
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
@@ -681,52 +733,13 @@ def _lawson_rk4_step(
         fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
     )
 
-    # =========================================================================
-    # Step 3: Dissipation factors (thesis Eq. 2.23-2.25)
-    # =========================================================================
+    # Step 3: resistive and k_z damping (_damping_factor). The factor is the
+    # same for every Hermite moment, so it commutes with P and is applied to
+    # the slices before the back-projection, with the defensive 2/3 mask.
+    damping = _damping_factor(dt, kx, ky, kz, eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz)
+    uniform_damping = damping * dealias_mask
 
-    # Elsasser dissipation uses NORMALIZED k_perp^(2r) (perpendicular only, thesis Eq. 2.23)
-    # Original GANDALF normalization: exp(-η·(k⊥²/k⊥²_max)^r·dt)
-    # This makes the overflow constraint resolution-independent: η·dt < 50 (not η·k_max^(2r)·dt!)
-    # Standard (r=1): ξ± → ξ± * exp(-η (k⊥²/k⊥²_max) Δt)
-    # Hyper (r>1): ξ± → ξ± * exp(-η (k⊥²/k⊥²_max)^r Δt)
-    # Note: Overflow validation is performed in gandalf_step() wrapper before JIT compilation
-    k_perp_2r_normalized = (k_perp_squared / k_perp_max_squared) ** hyper_r
-    perp_dissipation_factor = jnp.exp(-eta * k_perp_2r_normalized * dt)
-
-    # Factors that are the same for every Hermite moment commute with P, so
-    # they are applied to the slices before the back-projection:
-    # (1) resistive dissipation, g → g·exp(-η (k⊥²/k⊥²_max)^r δt) (thesis Eq. 2.24);
-    # (2) parallel (kz) hyper-dissipation, below;
-    # (3) the projection onto the resolved 2/3 band. The Hermite RHS is
-    #     already dealiased, so this is a defensive guarantee against
-    #     externally injected or checkpointed out-of-band content.
-    uniform_damping = perp_dissipation_factor
-
-    # Parallel (kz) hyper-dissipation, the parallel analogue of the normalized
-    # perpendicular hyper-resistivity above. Matches original GANDALF dampz
-    # (damping_kernel.cu:4-33), applied every step to the Elsasser fields and
-    # every Hermite moment (timestep.cu:94-108):
-    #   ξ±, g_m → exp(-η_z·(kz²/kz²_max)^rz·dt) with kz_max at the 2/3 dealias
-    #   boundary, idz_max = (Nz-1)//3 (same pattern as idx_max/idy_max above).
-    # Multiplicative factors commute, so ordering within this section is exact.
-    idz_max = (Nz - 1) // 3  # Python int: Nz is static, resolved at trace time
-    if idz_max >= 1:
-        # Static branch: skipped entirely for tiny Nz (e.g. Nz=2 used by 2D-style
-        # tests) where kz[idz_max]=kz[0]=0 would give a divide-by-zero inf, and
-        # 0·inf = NaN inside exp even for eta_z=0. The original GANDALF likewise
-        # guarded dampz with `if (Nz > 1)`.
-        # fftfreq ordering: idz_max < Nz/2 lands in the positive-kz range.
-        kz_max_squared = kz[idz_max] ** 2
-        kz_2rz_normalized = (kz_3d**2 / kz_max_squared) ** hyper_rz
-        z_dissipation_factor = jnp.exp(-eta_z * kz_2rz_normalized * dt)
-        uniform_damping = uniform_damping * z_dissipation_factor
-
-    uniform_damping = uniform_damping * dealias_mask  # Shape: [Nz, Ny, Nx//2+1]
-
-    # =========================================================================
-    # Step 4: Hermite Lawson-RK4 in the slice basis
-    # =========================================================================
+    # Step 4: Hermite Lawson-RK4 in the slice basis.
 
     if M == 0:
         # Static branch: M is in static_argnames. For M = 0 (pure fluid RMHD)
@@ -857,16 +870,10 @@ def _lawson_rk4_step(
         if pad:
             g_new = g_new[: M + 1]
 
-    # =========================================================================
-    # Step 5: Damp the Elsasser fields (after the Hermite stages, which sample
-    # the undamped z^(n+1))
-    # =========================================================================
-
-    z_plus_new = z_plus_new * perp_dissipation_factor
-    z_minus_new = z_minus_new * perp_dissipation_factor
-    if idz_max >= 1:
-        z_plus_new = z_plus_new * z_dissipation_factor
-        z_minus_new = z_minus_new * z_dissipation_factor
+    # Step 5: damp the Elsasser fields (after the Hermite stages, which sample
+    # the undamped z^(n+1)).
+    z_plus_new = z_plus_new * damping
+    z_minus_new = z_minus_new * damping
 
     return KRMHDFields(
         z_plus=z_plus_new,
@@ -1006,15 +1013,6 @@ def _gandalf_step_imex222_jit(
         carry time=t+γ·dt, so a time-dependent term in `_krmhd_rhs_jit`
         would also be sampled at the correct stage time.
     """
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    idx_max = (Nx - 1) // 3
-    idy_max = (Ny - 1) // 3
-    k_perp_max_squared = kx[idx_max]**2 + ky[idy_max]**2
-
     # In g's RHS (physics.g_rhs), kz enters only through the linear streaming
     # term i*kz*(T g), and in the Elsasser RHS only through ±i*kz*z±. With kz
     # and eta set to zero, _krmhd_rhs_jit returns the nonlinear terms alone:
@@ -1080,48 +1078,12 @@ def _gandalf_step_imex222_jit(
         rhs_2 = rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1 + (dt * (1.0 - _IMEX_DELTA)) * N_2
     g_new = imex_solve(factor, rhs_2)
 
-    # -------------------------------------------------------------------------
-    # Post-step dissipation (resistivity) and dealiasing
-    # -------------------------------------------------------------------------
-    k_perp_2r_normalized = (k_perp_squared / k_perp_max_squared) ** hyper_r
-    perp_dissipation_factor = jnp.exp(-eta * k_perp_2r_normalized * dt)
-    z_plus_new = z_plus_new * perp_dissipation_factor
-    z_minus_new = z_minus_new * perp_dissipation_factor
-
-    # Resistive damping on g (from coupling to z+/-, kept exponential).
-    # Hyper-collisional damping is already inside L, so no collision factor
-    # here. Reuses perp_dissipation_factor computed above for the z+/- damping
-    # — the resistive kernel is identical across all three fields.
-    g_new = g_new * perp_dissipation_factor
-
-    # Parallel (kz) hyper-dissipation, the parallel analogue of the normalized
-    # perpendicular hyper-resistivity above. Matches original GANDALF dampz
-    # (damping_kernel.cu:4-33), applied every step to the Elsasser fields and
-    # every Hermite moment (timestep.cu:94-108):
-    #   z±, g_m → exp(-η_z·(kz²/kz²_max)^rz·dt) with kz_max at the 2/3 dealias
-    #   boundary, idz_max = (Nz-1)//3 (same pattern as idx_max/idy_max above).
-    # Same placement as in _gandalf_step_lawson_rk4_jit (post-step dissipation,
-    # before the defensive dealias) so the two schemes stay equivalent.
-    idz_max = (Nz - 1) // 3  # Python int: Nz is static, resolved at trace time
-    if idz_max >= 1:
-        # Static branch: skipped entirely for tiny Nz (e.g. Nz=2 used by 2D-style
-        # tests) where kz[idz_max]=kz[0]=0 would give a divide-by-zero inf, and
-        # 0·inf = NaN inside exp even for eta_z=0. The original GANDALF likewise
-        # guarded dampz with `if (Nz > 1)`.
-        # fftfreq ordering: idz_max < Nz/2 lands in the positive-kz range.
-        kz_max_squared = kz[idz_max] ** 2
-        kz_2rz_normalized = (kz_3d**2 / kz_max_squared) ** hyper_rz
-        z_dissipation_factor = jnp.exp(-eta_z * kz_2rz_normalized * dt)
-        z_plus_new = z_plus_new * z_dissipation_factor
-        z_minus_new = z_minus_new * z_dissipation_factor
-        g_new = g_new * z_dissipation_factor
-
-    # Defensive dealias of Hermite moments. z+/- are NOT dealiased here by
-    # design: their dealiasing is already done inside _krmhd_rhs_jit via the
-    # Poisson-bracket evaluation (spectral.poisson_bracket_3d applies the
-    # mask after the nonlinear product). The Lawson kernel follows the same
-    # convention, so this asymmetry is intentional, not an omission.
-    g_new = g_new * dealias_mask
+    # Resistive and k_z damping, and the 2/3 mask on g. Hyper-collisions are
+    # already inside L.
+    z_plus_new, z_minus_new, g_new = _post_step_dissipation(
+        z_plus_new, z_minus_new, g_new, dt, kx, ky, kz, dealias_mask,
+        eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
+    )
 
     return KRMHDFields(
         z_plus=z_plus_new,
@@ -1187,61 +1149,6 @@ _ARS343_A32: float = (
     + 4.0 - 12.5 * _ARS343_GAMMA + 4.5 * _ARS343_GAMMA**2
 )
 _ARS343_A41: float = 1.0 - _ARS343_A42 - _ARS343_A43
-
-
-def _post_step_dissipation(
-    z_plus: Array,
-    z_minus: Array,
-    g: Array,
-    dt: float,
-    kx: Array,
-    ky: Array,
-    kz: Array,
-    dealias_mask: Array,
-    eta: float,
-    Nz: int,
-    Ny: int,
-    Nx: int,
-    hyper_r: int,
-    eta_z: float,
-    hyper_rz: int,
-) -> Tuple[Array, Array, Array]:
-    """Post-step resistive and parallel damping, then the defensive g dealias.
-
-    Same factors, in the same order, as the end of _gandalf_step_imex222_jit:
-    exp(-η·(k⊥²/k⊥²_max)^r·dt) on z± and every g_m, then
-    exp(-η_z·(kz²/kz²_max)^rz·dt) on all fields when (Nz-1)//3 ≥ 1, then
-    the 2/3 mask on g. Hyper-collisions live in the implicit operator L.
-    Must be called inside a jitted kernel (Nx, Ny, Nz, hyper_r and hyper_rz
-    static).
-    """
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    idx_max = (Nx - 1) // 3
-    idy_max = (Ny - 1) // 3
-    k_perp_max_squared = kx[idx_max]**2 + ky[idy_max]**2
-    k_perp_2r_normalized = (k_perp_squared / k_perp_max_squared) ** hyper_r
-    perp_dissipation_factor = jnp.exp(-eta * k_perp_2r_normalized * dt)
-    z_plus = z_plus * perp_dissipation_factor
-    z_minus = z_minus * perp_dissipation_factor
-    g = g * perp_dissipation_factor
-
-    # Static branch; see the matching block in _gandalf_step_imex222_jit for
-    # why tiny Nz skips the parallel damping.
-    idz_max = (Nz - 1) // 3
-    if idz_max >= 1:
-        kz_max_squared = kz[idz_max] ** 2
-        kz_2rz_normalized = (kz_3d**2 / kz_max_squared) ** hyper_rz
-        z_dissipation_factor = jnp.exp(-eta_z * kz_2rz_normalized * dt)
-        z_plus = z_plus * z_dissipation_factor
-        z_minus = z_minus * z_dissipation_factor
-        g = g * z_dissipation_factor
-
-    g = g * dealias_mask
-    return z_plus, z_minus, g
 
 
 @partial(
