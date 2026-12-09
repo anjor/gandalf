@@ -738,6 +738,12 @@ class TestSpectralPadAndIfft:
         max_error = jnp.max(jnp.abs(field_sampled - field_original))
         assert max_error < 1e-6, f"Sampled values don't match original: {max_error}"
 
+    def test_grid_values_match_with_nyquist_content(self):
+        """A field with power on every Nyquist plane comes back unchanged at the original points."""
+        field_original = jnp.asarray(np.random.default_rng(0).normal(size=(8, 12, 16)))
+        field_fine = spectral_pad_and_ifft(jnp.fft.rfftn(field_original), padding_factor=2)
+        np.testing.assert_allclose(field_fine[::2, ::2, ::2], field_original, atol=1e-5)
+
     def test_padding_increases_resolution(self):
         """Test that padding factor correctly increases grid resolution."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)

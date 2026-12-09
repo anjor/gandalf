@@ -321,7 +321,10 @@ def spectral_pad_and_ifft(
 
     Zero-padding is ideal sinc interpolation, exact on the fine grid points for a
     band-limited field. Values are rescaled by padding_factor³ so the field keeps its
-    amplitude. Output is [Nz·p, Ny·p, Nx·p]: p³ times the memory and FFT cost.
+    amplitude. The kx Nyquist plane becomes an interior plane of the padded grid,
+    where irfftn counts it twice, so it is halved: the fine grid matches irfftn of the
+    field at the original points. Output is [Nz·p, Ny·p, Nx·p]: p³ times the memory
+    and FFT cost.
 
     Raises:
         ValueError: Nx, Ny or Nz < 4.
@@ -338,34 +341,15 @@ def spectral_pad_and_ifft(
     Nz_pad = Nz * padding_factor
     Ny_pad = Ny * padding_factor
     Nx_pad = Nx * padding_factor
-    Nx_pad_half = Nx_pad // 2 + 1
 
-    field_padded = jnp.zeros((Nz_pad, Ny_pad, Nx_pad_half), dtype=complex)
+    def padded_index(N: int) -> np.ndarray:
+        i = np.arange(N)
+        return np.where(i <= N // 2, i, i + N * (padding_factor - 1))
 
-    ky_pos = Ny // 2 + 1  # Number of positive ky frequencies
-    ky_neg = Ny - ky_pos  # Number of negative ky frequencies
-
-    kz_pos = Nz // 2 + 1  # Number of positive kz frequencies
-    kz_neg = Nz - kz_pos  # Number of negative kz frequencies
-
-    field_padded = field_padded.at[:kz_pos, :ky_pos, :Nx_half].set(
-        field_fourier[:kz_pos, :ky_pos, :]
+    field_padded = jnp.zeros((Nz_pad, Ny_pad, Nx_pad // 2 + 1), dtype=complex)
+    field_padded = field_padded.at[np.ix_(padded_index(Nz), padded_index(Ny), np.arange(Nx_half))].set(
+        field_fourier.at[:, :, -1].multiply(0.5)
     )
-
-    if ky_neg > 0:
-        field_padded = field_padded.at[:kz_pos, -ky_neg:, :Nx_half].set(
-            field_fourier[:kz_pos, -ky_neg:, :]
-        )
-
-    if kz_neg > 0:
-        field_padded = field_padded.at[-kz_neg:, :ky_pos, :Nx_half].set(
-            field_fourier[-kz_neg:, :ky_pos, :]
-        )
-
-    if kz_neg > 0 and ky_neg > 0:
-        field_padded = field_padded.at[-kz_neg:, -ky_neg:, :Nx_half].set(
-            field_fourier[-kz_neg:, -ky_neg:, :]
-        )
 
     # irfftn divides by N_pad, not N, so rescale by padding_factor³ = N_pad/N.
     field_real_fine = jnp.fft.irfftn(field_padded, s=(Nz_pad, Ny_pad, Nx_pad))
