@@ -19,11 +19,10 @@ from jax.experimental import enable_x64
 from scipy.sparse.linalg import LinearOperator, eigsh
 
 from krmhd.diagnostics import hermite_free_energy
-from krmhd.physics import KRMHDState, poisson_bracket_3d
+from krmhd.physics import KRMHDState, phi_psi_gradients, poisson_bracket_3d
 from krmhd.spectral import SpectralGrid3D
 from krmhd.timestepping import (
     RK4_IMAGINARY_AXIS_LIMIT,
-    _perp_gradients,
     _slice_advection_rhs,
     _streaming_eigenvalue_extremes,
     compute_cfl_timestep,
@@ -203,7 +202,7 @@ class TestSharpStabilityLimit:
             rad = _radius(grid, z_plus, z_minus, speeds, tol=1e-10)
             noise = np.random.default_rng(0).standard_normal((Nz, Ny, Nx))
             a0 = (jnp.fft.rfftn(noise) * grid.dealias_mask)[jnp.newaxis]
-            grads = _perp_gradients(z_plus, z_minus, grid.kx, grid.ky, Nz, Ny, Nx)
+            grads = phi_psi_gradients(z_plus, z_minus, grid.kx, grid.ky, Nz, Ny, Nx)
             for j, c in enumerate(speeds):
                 c_j = jnp.array([c])
 

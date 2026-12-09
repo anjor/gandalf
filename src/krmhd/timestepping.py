@@ -57,9 +57,13 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from krmhd.physics import (
     KRMHDState,
-    z_plus_rhs,
-    z_minus_rhs,
+    PhiPsiGradients,
+    _phi_psi,
+    _real_gradient,
+    elsasser_nonlinear,
+    elsasser_rhs,
     g_rhs,
+    phi_psi_gradients,
 )
 from krmhd.hermite import (
     advance_in_place,
@@ -70,9 +74,7 @@ from krmhd.hermite import (
     imex_solve,
     validate_closure,
 )
-from krmhd.spectral import (
-    SpectralGrid3D, derivative_x, derivative_y, irfftn_batched, rfftn_inverse,
-)
+from krmhd.spectral import SpectralGrid3D, irfftn_batched
 
 
 # =============================================================================
@@ -202,56 +204,18 @@ def _krmhd_rhs_jit(
     This is the hot-path function that gets JIT-compiled for performance.
     All array operations happen here with no Pydantic overhead.
     """
-    # Compute Elsasser RHS using GANDALF's energy-conserving formulation
-    # (already JIT-compiled in physics.py)
-    dz_plus_dt = z_plus_rhs(
-        fields.z_plus,
-        fields.z_minus,
-        kx,
-        ky,
-        kz,
-        dealias_mask,
-        eta,
-        Nz,
-        Ny,
-        Nx,
+    dz_plus_dt, dz_minus_dt, grads = elsasser_rhs(
+        fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx
     )
-
-    dz_minus_dt = z_minus_rhs(
-        fields.z_plus,
-        fields.z_minus,
-        kx,
-        ky,
-        kz,
-        dealias_mask,
-        eta,
-        Nz,
-        Ny,
-        Nx,
-    )
-
-    # Hermite moment evolution (Issue #49 - now fully implemented!)
-    # **OPTIMIZATION**: For M=0 (pure fluid mode), skip all kinetic physics computation.
-    # This is critical for benchmarks like Orszag-Tang that test fluid-only dynamics.
     if M == 0:
-        # Pure fluid mode: no kinetic response, g = 0 throughout evolution
+        # Pure fluid (Orszag-Tang and the like): g stays zero.
         dg_dt = jnp.zeros_like(fields.g)
     else:
-        # Full kinetic mode: all moments of the Hermite hierarchy (thesis Eqs. 2.7-2.10)
+        # All moments of the Hermite hierarchy (thesis Eqs. 2.7-2.10), with the
+        # gradients of Φ and Ψ the Elsasser evaluation already made.
         dg_dt = g_rhs(
-            fields.g,
-            fields.z_plus,
-            fields.z_minus,
-            kx,
-            ky,
-            kz,
-            dealias_mask,
-            beta_i,
-            Lambda,
-            Nz,
-            Ny,
-            Nx,
-            closure=closure,
+            fields.g, fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda,
+            Nz, Ny, Nx, closure=closure, grads=grads,
         )
 
     return KRMHDFields(
@@ -363,23 +327,8 @@ def _apply_moment_matrix_in_place(g: Array, A: Array) -> Array:
     return jax.lax.fori_loop(0, g.shape[1], plane, g)
 
 
-def _perp_gradients(
-    z_plus: Array, z_minus: Array, kx: Array, ky: Array, Nz: int, Ny: int, Nx: int
-) -> Tuple[Array, Array, Array, Array]:
-    """Real-space ∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ, with Φ = (ξ⁺ + ξ⁻)/2 and Ψ = (ξ⁺ - ξ⁻)/2."""
-    phi = (z_plus + z_minus) / 2.0
-    psi = (z_plus - z_minus) / 2.0
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    return tuple(
-        jnp.fft.irfftn(1j * k_3d * f, s=(Nz, Ny, Nx), axes=(-3, -2, -1))
-        for f in (phi, psi)
-        for k_3d in (kx_3d, ky_3d)
-    )
-
-
 def _slice_advection_rhs(
-    grads: Tuple[Array, Array, Array, Array],
+    grads: PhiPsiGradients,
     h: Array,
     slice_speeds: Array,
     kx: Array,
@@ -403,14 +352,14 @@ def _slice_advection_rhs(
     The streaming part -i√β_i k_z λ_j h_j is diagonal too and is integrated
     exactly by the Lawson integrating factor in _gandalf_step_lawson_rk4_jit.
 
-    Cost: the gradients of Φ and Ψ (4 inverse FFTs, _perp_gradients) are
-    shared by all slices; each slice then needs ∂x h_j and ∂y h_j (2 inverse
+    Cost: the gradients of Φ and Ψ (physics.PhiPsiGradients) are shared by
+    all slices; each slice then needs ∂x h_j and ∂y h_j (2 inverse
     FFTs) and one forward FFT of its bracket, batched over the group. The
     Hermite-basis RHS needs 6 FFTs per moment instead (two brackets per
     moment).
 
     Args:
-        grads: Real-space (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ) from _perp_gradients
+        grads: Real-space (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ) (physics.PhiPsiGradients)
         h: Slices in Fourier space, moment-major [C, Nz, Ny, Nx//2+1]
         slice_speeds: √β_i λ_j, the coefficient of Ψ in slice j's stream
             function [C] (real)
@@ -582,7 +531,8 @@ def _gandalf_step_lawson_rk4_jit(
         Updated KRMHDFields after full timestep
 
     Note:
-        Per step: two Elsasser RHS evaluations (real kz, η = 0) and four
+        Per step: two Elsasser evaluations (physics.elsasser_nonlinear, which
+        also give ∇Φ and ∇Ψ at t and t + dt/2), ∇Φ and ∇Ψ at t + dt, and four
         Hermite stages in the slice basis, each stage one batched advection
         per group of slices. For M = 0 (pure fluid) the Hermite sector is only
         damped and dealiased, as before.
@@ -618,9 +568,28 @@ def _collision_factors(M: int, nu: float, hyper_n: int, dt: float, dtype) -> Arr
     )
 
 
+def _lawson_euler(
+    z_plus: Array, z_minus: Array, nl_plus: Array, nl_minus: Array, kz: Array, s: float
+) -> Tuple[Array, Array]:
+    """Forward Euler over a time s in the interaction picture: ξ± → e^(±ikz·s)·(ξ± + s·NL±).
+
+    w(s) = e^(∓ikz·s)·ξ±(s) obeys dw/ds = e^(∓ikz·s)·NL(ξ±(s)), so the phase
+    multiplies the whole bracket once, as the original GANDALF (timestep.cu,
+    alf_adv) applies linstep to the NL term once. v_A is absent: in the thesis
+    normalization τ_A = L_z/v_A = 1.
+    """
+    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
+    return (
+        jnp.exp(+1j * kz_3d * s) * (z_plus + s * nl_plus),
+        jnp.exp(-1j * kz_3d * s) * (z_minus + s * nl_minus),
+    )
+
+
 def _elsasser_midpoint(
     z_plus: Array,
     z_minus: Array,
+    nl_plus: Array,
+    nl_minus: Array,
     dt: float,
     kx: Array,
     ky: Array,
@@ -629,70 +598,27 @@ def _elsasser_midpoint(
     Nz: int,
     Ny: int,
     Nx: int,
-) -> Tuple[Array, Array, Array, Array]:
+) -> Tuple[PhiPsiGradients, Array, Array]:
     """
-    The Elsasser part of the Lawson steps: midpoint RK2 in the interaction picture.
+    The Elsasser step of the Lawson and IMEX-RK222 schemes: midpoint RK2 in the interaction picture.
 
-    Returns z± at t + dt/2 (the Euler predictor) and at t + dt, both undamped.
-    The Hermite stages of lawson_rk4 sample Φ and Ψ at t, at the predictor and
-    at t + dt; lawson_rk4_multirate interpolates between the same three states.
+    Given NL± at t (elsasser_nonlinear), returns the gradients of Φ and Ψ at
+    the Euler predictor to t + dt/2 (_lawson_euler) and z± at t + dt, undamped:
+        ξ±,n+1 = e^(±ikz·Δt)·ξ±,n + e^(±ikz·Δt/2)·Δt·NL±(ξ^(n+1/2))
+    The half phase on the increment propagates the midpoint transfer over
+    [Δt/2, Δt]. The original CUDA GANDALF applied the full phase e^(±ikz·Δt)
+    to it; the two differ by O(kz·Δt²) locally and are both second order.
     """
+    z_plus_half, z_minus_half = _lawson_euler(z_plus, z_minus, nl_plus, nl_minus, kz, dt / 2.0)
+    nl_plus_half, nl_minus_half, grads_half = elsasser_nonlinear(
+        z_plus_half, z_minus_half, kx, ky, dealias_mask, Nz, Ny, Nx
+    )
     kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
-
-    # Integrating factors (thesis Eq. 2.13-2.14)
-    # For ∂ξ⁺/∂t - ikz·ξ⁺ = [NL]: multiply by e^(+ikz*t)
-    # For ∂ξ⁻/∂t + ikz·ξ⁻ = [NL]: multiply by e^(-ikz*t)
-    # Note: v_A is absent by convention — KRMHD uses thesis normalization with
-    # τ_A = L_z/v_A = 1, so v_A enters only through the nonlinear Poisson
-    # bracket (via {ψ, …}) and the CFL timestep, not the linear Alfven phase.
     phase_plus_half = jnp.exp(+1j * kz_3d * dt / 2.0)
     phase_minus_half = jnp.exp(-1j * kz_3d * dt / 2.0)
-    phase_plus_full = jnp.exp(+1j * kz_3d * dt)
-    phase_minus_full = jnp.exp(-1j * kz_3d * dt)
-
-    def elsasser_nl(z_plus: Array, z_minus: Array) -> Tuple[Array, Array]:
-        """Elsasser nonlinear terms: the RHS with η = 0 minus the linear ±ikz·ξ± terms.
-
-        Same formula as the Elsasser part of _krmhd_rhs_jit, which the IMEX
-        kernels use, so the z± trajectory is unchanged.
-        """
-        rhs_plus = z_plus_rhs(z_plus, z_minus, kx, ky, kz, dealias_mask, 0.0, Nz, Ny, Nx)
-        rhs_minus = z_minus_rhs(z_plus, z_minus, kx, ky, kz, dealias_mask, 0.0, Nz, Ny, Nx)
-        return rhs_plus - 1j * kz_3d * z_plus, rhs_minus + 1j * kz_3d * z_minus
-
-    # =========================================================================
-    # Step 1: Elsasser half-step (integrating-factor predictor, cf. thesis §2.4)
-    # =========================================================================
-
-    # Half-step update in the interaction picture (Lawson form): define
-    # w(s) = e^(∓ikz·s)·ξ±(s), so that dw/ds = e^(∓ikz·s)·NL(ξ±(s)).
-    # Forward-Euler predictor over [0, Δt/2] in w, mapped back to ξ±:
-    #   ξ±,n+1/2 = e^(±ikz·Δt/2) · [ξ±,n + Δt/2 · NL^n]
-    # The phase multiplies the whole bracket exactly ONCE. (An earlier version
-    # applied the phase a second time to the nonlinear increment, citing
-    # thesis Eq. 2.14; the original CUDA GANDALF (timestep.cu, alf_adv)
-    # applies linstep to the NL term exactly once, matching this form.)
-    nl_plus_0, nl_minus_0 = elsasser_nl(z_plus, z_minus)
-    z_plus_half = phase_plus_half * (z_plus + (dt / 2.0) * nl_plus_0)
-    z_minus_half = phase_minus_half * (z_minus + (dt / 2.0) * nl_minus_0)
-
-    # =========================================================================
-    # Step 2: Elsasser midpoint RHS and full step
-    # =========================================================================
-
-    # Midpoint rule in the interaction picture:
-    #   w^(n+1) = w^n + Δt · e^(∓ikz·Δt/2) · NL^(n+1/2)
-    #   =>  ξ±,n+1 = e^(±ikz·Δt) · ξ±,n + e^(±ikz·Δt/2) · Δt · NL^(n+1/2)
-    # The half phase on the increment propagates the midpoint nonlinear
-    # transfer over the remaining half interval [Δt/2, Δt]. Note: the original
-    # CUDA GANDALF applied the full phase e^(±ikz·Δt) (once) to the corrector
-    # increment; the consistent Lawson midpoint uses e^(±ikz·Δt/2). The
-    # difference is an O(kz·Δt²) local term, so both are formally 2nd order.
-    nl_plus_half, nl_minus_half = elsasser_nl(z_plus_half, z_minus_half)
-    z_plus_new = phase_plus_full * z_plus + phase_plus_half * dt * nl_plus_half
-    z_minus_new = phase_minus_full * z_minus + phase_minus_half * dt * nl_minus_half
-
-    return z_plus_half, z_minus_half, z_plus_new, z_minus_new
+    z_plus_new = jnp.exp(+1j * kz_3d * dt) * z_plus + phase_plus_half * dt * nl_plus_half
+    z_minus_new = jnp.exp(-1j * kz_3d * dt) * z_minus + phase_minus_half * dt * nl_minus_half
+    return grads_half, z_plus_new, z_minus_new
 
 
 def _lawson_rk4_step(
@@ -748,8 +674,11 @@ def _lawson_rk4_step(
     k_perp_max_squared = kx[idx_max]**2 + ky[idy_max]**2
 
     # Steps 1-2: Elsasser Lawson midpoint RK2 (_elsasser_midpoint)
-    z_plus_half, z_minus_half, z_plus_new, z_minus_new = _elsasser_midpoint(
-        fields.z_plus, fields.z_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
+    nl_plus, nl_minus, grads_n = elsasser_nonlinear(
+        fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
+    )
+    grads_half, z_plus_new, z_minus_new = _elsasser_midpoint(
+        fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
     )
 
     # =========================================================================
@@ -819,10 +748,9 @@ def _lawson_rk4_step(
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
-        # Φ and Ψ gradients at the three Elsasser stage times, shared by all slices.
-        grads_n = _perp_gradients(fields.z_plus, fields.z_minus, kx, ky, Nz, Ny, Nx)
-        grads_half = _perp_gradients(z_plus_half, z_minus_half, kx, ky, Nz, Ny, Nx)
-        grads_new = _perp_gradients(z_plus_new, z_minus_new, kx, ky, Nz, Ny, Nx)
+        # Φ and Ψ gradients at the three Elsasser stage times, shared by all
+        # slices; the Elsasser evaluations above made those at t and t + dt/2.
+        grads_new = phi_psi_gradients(z_plus_new, z_minus_new, kx, ky, Nz, Ny, Nx)
 
         def rk4(h: Array, lam_c: Array) -> Array:
             """One Lawson-RK4 step of the slices h [C, Nz, Ny, Nx//2+1] with
@@ -1006,12 +934,8 @@ def _gandalf_step_imex222_jit(
     Linear Hermite streaming and hyper-collisional damping are treated
     implicitly via a tridiagonal solve along m per Fourier point
     (hermite.imex_factor, hermite.imex_solve); the Poisson-bracket nonlinear
-    advection is treated explicitly. Elsasser z+/z- use the current
-    integrating-factor RK2 midpoint. The Elsasser formula is identical to
-    the Lawson path (z_plus_rhs / z_minus_rhs do not depend on g), but the
-    two schemes produce a different JIT graph, so the realized z+/- trajectory
-    agrees only to ~float32 accumulation error (~5e-4 over 200 steps, see
-    test_imex222_nontrivial_vA_matches_lawson), not to machine precision.
+    advection is treated explicitly. Elsasser z+/z- take lawson_rk4's
+    integrating-factor RK2 midpoint step (_elsasser_midpoint).
 
     Butcher tableau (γ=(2-√2)/2 ≈ 0.2929, δ=1-1/(2γ) ≈ -0.7071; see Ascher,
     Ruuth, Spiteri 1997, Table IV). Below "g" in the Hermite field and "γ"
@@ -1091,71 +1015,23 @@ def _gandalf_step_imex222_jit(
     idy_max = (Ny - 1) // 3
     k_perp_max_squared = kx[idx_max]**2 + ky[idy_max]**2
 
-    # -------------------------------------------------------------------------
-    # Elsasser integrating-factor RK2 midpoint (unchanged from Lawson path).
-    # Phase factors match _gandalf_step_lawson_rk4_jit byte-for-byte. v_A does
-    # not appear here: KRMHD uses thesis normalization with τ_A = L_z/v_A = 1,
-    # so v_A enters only through the nonlinear Poisson bracket and CFL.
-    # -------------------------------------------------------------------------
-    phase_plus_half = jnp.exp(+1j * kz_3d * dt / 2.0)
-    phase_minus_half = jnp.exp(-1j * kz_3d * dt / 2.0)
-    phase_plus_full = jnp.exp(+1j * kz_3d * dt)
-    phase_minus_full = jnp.exp(-1j * kz_3d * dt)
-    # Stage-B coupling time t+γ·dt (Issue #158); see the docstring.
-    phase_plus_gamma = jnp.exp(+1j * kz_3d * (_IMEX_GAMMA * dt))
-    phase_minus_gamma = jnp.exp(-1j * kz_3d * (_IMEX_GAMMA * dt))
-
-    # In g's RHS (physics.g_rhs), kz enters only through the
-    # linear streaming term i*kz*(T g) that couples m to m+/-1. The
-    # perpendicular Poisson brackets {Phi, g_m} and {Psi, (T g)_m} and
-    # the (1-1/Lambda) kinetic correction are all kz-independent. Forcing
-    # kz to zero therefore strips ONLY the streaming contribution and leaves
-    # the nonlinear advection intact — which is exactly what N must be.
-    # No double-counting of collisions: g_rhs does NOT take nu, and its
-    # docstring states that collisions are applied in the
-    # timestepper, not in the RHS. The nu argument below is a no-op for
-    # g's RHS; collisions enter only via D inside the implicit operator L.
+    # In g's RHS (physics.g_rhs), kz enters only through the linear streaming
+    # term i*kz*(T g), and in the Elsasser RHS only through ±i*kz*z±. With kz
+    # and eta set to zero, _krmhd_rhs_jit returns the nonlinear terms alone:
+    # NL± and N(g). Collisions enter only via the implicit operator L; nu is
+    # zero here so the explicit RHS does not count them twice.
     kz_zero = jnp.zeros_like(kz)
 
-    def compute_nl_g(stage_fields: KRMHDFields) -> Array:
-        """Evaluate Hermite nonlinear RHS with kz forced to zero (strips streaming)."""
+    def nonlinear(stage_fields: KRMHDFields) -> KRMHDFields:
         return _krmhd_rhs_jit(
-            stage_fields,
-            kx,
-            ky,
-            kz_zero,
-            dealias_mask,
-            0.0,
-            v_A,
-            beta_i,
-            _NU_IN_IMPLICIT_OPERATOR,
-            Lambda,
-            M,
-            Nz,
-            Ny,
-            Nx,
-            closure=closure,
-        ).g
+            stage_fields, kx, ky, kz_zero, dealias_mask, 0.0, v_A, beta_i,
+            _NU_IN_IMPLICIT_OPERATOR, Lambda, M, Nz, Ny, Nx, closure=closure,
+        )
 
-    # Elsasser half-step. Passing nu=0.0 explicitly (not nu) makes it visible
-    # that _krmhd_rhs_jit's nu argument is intentionally a no-op on the IMEX
-    # path: collisional damping lives in L, not in the RHS. If someone later
-    # adds a nu-dependent term to the RHS, the zero here is a signpost that
-    # the IMEX path needs separate handling.
-    rhs_0 = _krmhd_rhs_jit(
-        fields, kx, ky, kz, dealias_mask, 0.0, v_A, beta_i,
-        _NU_IN_IMPLICIT_OPERATOR, Lambda, M, Nz, Ny, Nx, closure=closure,
-    )
-    nl_plus_0 = rhs_0.z_plus - (1j * kz_3d * fields.z_plus)
-    nl_minus_0 = rhs_0.z_minus + (1j * kz_3d * fields.z_minus)
-    # Interaction-picture (Lawson) forward-Euler predictor over [0, Δt/2]:
-    # ξ±,n+1/2 = e^(±ikz·Δt/2)·[ξ±,n + Δt/2·NL^n] — single phase application;
-    # see the derivation in _gandalf_step_lawson_rk4_jit (identical block).
-    z_plus_half = phase_plus_half * (fields.z_plus + (dt / 2.0) * nl_plus_0)
-    z_minus_half = phase_minus_half * (fields.z_minus + (dt / 2.0) * nl_minus_0)
-
-    # IMEX tableau stage 2 (c=gamma): N evaluated at (g^n, z+/-^n); u^(1)=g^n is trivial
-    N_1 = compute_nl_g(fields)
+    # IMEX tableau stage 2 (c=gamma): N_1 at (g^n, z+/-^n); u^(1)=g^n is
+    # trivial. The same evaluation gives the Elsasser NL^n.
+    nl_0 = nonlinear(fields)
+    N_1 = nl_0.g
 
     # Solve (I - dt*gamma*L) g^(1) = g^n + dt*gamma * N_1. Both stages share
     # the diagonal gamma, so one factorization serves both solves.
@@ -1166,36 +1042,20 @@ def _gandalf_step_imex222_jit(
     rhs_2 = fields.g + (dt * _IMEX_DELTA) * N_1
     g_1 = imex_solve(factor, rhs_1)
 
-    # Elsasser midpoint RHS (needed for the z+/- full-step update only)
-    fields_half = KRMHDFields(
-        z_plus=z_plus_half,
-        z_minus=z_minus_half,
-        g=g_1,
-        time=fields.time + dt / 2.0,
+    # Elsasser midpoint RK2, as in lawson_rk4.
+    _, z_plus_new, z_minus_new = _elsasser_midpoint(
+        fields.z_plus, fields.z_minus, nl_0.z_plus, nl_0.z_minus, dt, kx, ky, kz,
+        dealias_mask, Nz, Ny, Nx,
     )
-    # nu=0.0 here for the same reason as in the half-step call above.
-    rhs_half = _krmhd_rhs_jit(
-        fields_half, kx, ky, kz, dealias_mask, 0.0, v_A, beta_i,
-        _NU_IN_IMPLICIT_OPERATOR, Lambda, M, Nz, Ny, Nx, closure=closure,
-    )
-    nl_plus_half = rhs_half.z_plus - (1j * kz_3d * fields_half.z_plus)
-    nl_minus_half = rhs_half.z_minus + (1j * kz_3d * fields_half.z_minus)
-
-    # Elsasser full-step: midpoint rule in the interaction picture,
-    # ξ±,n+1 = e^(±ikz·Δt)·ξ±,n + e^(±ikz·Δt/2)·Δt·NL^(n+1/2)
-    # (matches Lawson path exactly given same nl_plus/minus_half; see the
-    # derivation and CUDA-comparison note in _gandalf_step_lawson_rk4_jit)
-    z_plus_new = phase_plus_full * fields.z_plus + phase_plus_half * dt * nl_plus_half
-    z_minus_new = phase_minus_full * fields.z_minus + phase_minus_half * dt * nl_minus_half
 
     # IMEX tableau stage 3 (c=1): N at (g^(1), z+/-^(γ)), both at t+γ·dt
     # (Issue #158). z+/-^(γ) is the Lawson forward-Euler predictor over
     # [0, γ·dt], i.e. the explicit tableau's stage-2 row applied to z+/-.
     # Sampling z+/- at the midpoint t+dt/2 instead drops the coupled g-z+/-
-    # trajectory to first order. Reuses nl_plus_0/nl_minus_0, so no extra
-    # RHS evaluation. compute_nl_g strips streaming (kz=0), unlike rhs_half.g.
-    z_plus_gamma = phase_plus_gamma * (fields.z_plus + (dt * _IMEX_GAMMA) * nl_plus_0)
-    z_minus_gamma = phase_minus_gamma * (fields.z_minus + (dt * _IMEX_GAMMA) * nl_minus_0)
+    # trajectory to first order.
+    z_plus_gamma, z_minus_gamma = _lawson_euler(
+        fields.z_plus, fields.z_minus, nl_0.z_plus, nl_0.z_minus, kz, dt * _IMEX_GAMMA
+    )
     fields_gamma = KRMHDFields(
         z_plus=z_plus_gamma,
         z_minus=z_minus_gamma,
@@ -1216,7 +1076,7 @@ def _gandalf_step_imex222_jit(
             acc=rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1, scale=dt * (1.0 - _IMEX_DELTA),
         )
     else:
-        N_2 = compute_nl_g(fields_gamma)
+        N_2 = nonlinear(fields_gamma).g
         rhs_2 = rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1 + (dt * (1.0 - _IMEX_DELTA)) * N_2
     g_new = imex_solve(factor, rhs_2)
 
@@ -1484,9 +1344,8 @@ def _gandalf_step_imex343_jit(
         theta = kz_3d * (s * dt)
         return jnp.exp(1j * theta), jnp.exp(-1j * theta)
 
-    # The phase offsets cᵢ - cⱼ and 1 - cⱼ that occur: γ, c₃, (1-γ)/2
-    # (= c₃ - γ = 1 - c₃), 1 - γ and 1.
-    ep_gam, em_gam = propagator(gam)
+    # The phase offsets cᵢ - cⱼ and 1 - cⱼ that occur after stage 2: c₃,
+    # (1-γ)/2 (= c₃ - γ = 1 - c₃), 1 - γ and 1.
     ep_c3, em_c3 = propagator(c3)
     ep_half, em_half = propagator((1.0 - gam) / 2.0)
     ep_1mg, em_1mg = propagator(1.0 - gam)
@@ -1499,8 +1358,7 @@ def _gandalf_step_imex343_jit(
     nlp_1, nlm_1, N_1 = nonlinear(fields)
 
     # Stage 2 (c = γ).
-    zp_2 = ep_gam * (zp_n + (dt * gam) * nlp_1)
-    zm_2 = em_gam * (zm_n + (dt * gam) * nlm_1)
+    zp_2, zm_2 = _lawson_euler(zp_n, zm_n, nlp_1, nlm_1, kz, dt * gam)
     rhs_2 = g_n + (dt * gam) * N_1
     G_2 = imex_solve(factor, rhs_2)
     dtLG_2 = (G_2 - rhs_2) / gam
@@ -1763,9 +1621,8 @@ def gandalf_step(
         scheme: Hermite integrator choice (default "imex_rk222" per Issue #137).
             - "imex_rk222": ARS(2,2,2) IMEX scheme. Streaming and
               hyper-collisional damping are implicit (unconditionally stable);
-              nonlinear advection is explicit. Elsasser z+/z- formula matches
-              the Lawson path (z_plus_rhs/z_minus_rhs do not depend on g);
-              realized trajectories agree to ~float32 accumulation error.
+              nonlinear advection is explicit. Elsasser z+/z- take the
+              lawson_rk4 midpoint step.
               Its explicit stage has |R(iy)|² = 1 + y⁴/4, so advection grows
               at every dt unless hyper-collisions and hyper-resistivity damp
               it faster (Issue #166).
@@ -1915,17 +1772,19 @@ def gandalf_step(
           (Issue #187). Each step factors it on the device in O(M·Nz) and
           solves it with two O(M) sweeps per Fourier point
           (hermite.imex_factor, hermite.imex_solve).
-        - IMEX calls `_krmhd_rhs_jit` 4 times per step (2 real k_z for
-          the Elsasser midpoint + 2 k_z=0 for the IMEX nonlinear stages).
-          XLA drops the unused half of each call, so the compiled step
-          evaluates the Hermite RHS twice: 6 FFTs per moment (Issue #141).
-        - lawson_rk4 evaluates the Elsasser RHS twice and advances g in the
+        - An Elsasser evaluation (physics.elsasser_nonlinear) costs 8
+          inverse and 2 forward FFTs and gives ∇Φ and ∇Ψ for the Hermite
+          brackets at the same z±; ∇Φ and ∇Ψ alone cost 4 inverse FFTs.
+        - imex_rk222 evaluates the Elsasser terms at t and t + dt/2, ∇Φ and
+          ∇Ψ at t + γ·dt, and the Hermite RHS twice: 6 FFTs per moment
+          (Issue #141).
+        - lawson_rk4 evaluates the Elsasser terms twice and advances g in the
           eigenbasis of T (Issue #184): 4 stages of 3 FFTs per slice,
           batched over all slices, plus one projection onto the slices and
           one back (2 dense (M+1)x(M+1) matmuls per step). Its compile time
           does not grow with M.
-        - imex_ars343 also evaluates `_krmhd_rhs_jit` 4 times per step, all
-          with k_z=0, one per stage. It makes three tridiagonal solves to
+        - imex_ars343 evaluates the Elsasser terms and the Hermite RHS once
+          per stage, 4 times per step. It makes three tridiagonal solves to
           imex_rk222's two and skips the `L*g` stencil.
         - Resistive damping is applied as a post-step exp() factor, the same
           as the Lawson convention. This is a 1st-order Strang split with
@@ -2327,26 +2186,17 @@ def cfl_timestep_estimate(
     dz = grid.Lz / grid.Nz
     min_spacing = min(dx, dy, dz)
 
-    def perp_gradient(field: Array) -> Tuple[Array, Array]:
-        """Real-space (∂x f, ∂y f) for a Fourier-space field f."""
-        df_dx = derivative_x(field, grid.kx)
-        df_dy = derivative_y(field, grid.ky)
-        return (
-            rfftn_inverse(df_dx, grid.Nz, grid.Ny, grid.Nx),
-            rfftn_inverse(df_dy, grid.Nz, grid.Ny, grid.Nx),
-        )
-
-    def max_perp_gradient(field: Array) -> Array:
-        """Max over real space of |∇⊥f| for a Fourier-space field f."""
-        df_dx_real, df_dy_real = perp_gradient(field)
-        return jnp.sqrt(df_dx_real**2 + df_dy_real**2).max()
+    def max_norm(df_dx: Array, df_dy: Array) -> Array:
+        return jnp.sqrt(df_dx**2 + df_dy**2).max()
 
     # Elsasser cross-advection speeds: z± is advected by ẑ×∇z∓, so both
     # |∇⊥z⁺| and |∇⊥z⁻| bound the perpendicular dynamics. This dominates
     # the |∇⊥φ| estimate (φ is the average of z±, so its gradient never
     # exceeds the larger of the two).
-    v_z_plus_max = max_perp_gradient(z_plus)
-    v_z_minus_max = max_perp_gradient(z_minus)
+    dz_plus = _real_gradient(z_plus, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx)
+    dz_minus = _real_gradient(z_minus, grid.kx, grid.ky, grid.Nz, grid.Ny, grid.Nx)
+    v_z_plus_max = max_norm(*dz_plus)
+    v_z_minus_max = max_norm(*dz_minus)
 
     v_max = jnp.maximum(v_A, jnp.maximum(v_z_plus_max, v_z_minus_max))
 
@@ -2359,10 +2209,7 @@ def cfl_timestep_estimate(
             M, float(Lambda), closure
         )
         sqrt_beta = math.sqrt(beta_i)
-        Phi = (z_plus + z_minus) / 2.0
-        Psi = (z_plus - z_minus) / 2.0
-        dPhi_dx, dPhi_dy = perp_gradient(Phi)
-        dPsi_dx, dPsi_dy = perp_gradient(Psi)
+        dPhi_dx, dPhi_dy, dPsi_dx, dPsi_dy = _phi_psi(dz_plus, dz_minus)
 
         def max_speed(c: float) -> Array:
             return jnp.sqrt(
@@ -2501,7 +2348,7 @@ def slice_advection_radius(
     def per_slice(x: Array) -> Array:
         return x[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
 
-    grads = _perp_gradients(zp, zm, kx, ky, Nz, Ny, Nx)
+    grads = phi_psi_gradients(zp, zm, kx, ky, Nz, Ny, Nx)
 
     def minus_A_squared(v: Array) -> Array:
         # _slice_advection_rhs returns -A_c v; two applications give A_c².

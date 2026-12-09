@@ -65,14 +65,13 @@ import numpy as np
 from jax import Array
 
 from krmhd.hermite import compute_streaming_eigensystem
-from krmhd.physics import KRMHDState
+from krmhd.physics import KRMHDState, PhiPsiGradients, elsasser_nonlinear, phi_psi_gradients
 from krmhd.timestepping import (
     RK4_IMAGINARY_AXIS_LIMIT,
     KRMHDFields,
     _apply_moment_matrix_in_place,
     _collision_factors,
     _elsasser_midpoint,
-    _perp_gradients,
     _post_step_dissipation,
     _slice_advection_rhs,
     slice_advection_radius,
@@ -87,13 +86,11 @@ MAX_SUBSTEPS = 4096
 # substep: a dt from compute_cfl_timestep(mode="courant") gives every slice one.
 COURANT_RTOL = 1e-5
 
-Gradients = Tuple[Array, Array, Array, Array]
 
-
-def _slice_courant_speeds(grads: Gradients, slice_speeds: Array) -> Array:
+def _slice_courant_speeds(grads: PhiPsiGradients, slice_speeds: Array) -> Array:
     """v_j = max over space of |∇⊥(Φ + c_j Ψ)| for each slice speed c_j.
 
-    grads are the real-space (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ) of _perp_gradients. One
+    grads are the real-space (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ) (physics.phi_psi_gradients). One
     reduction per slice, in sequence, so no [S, Nz, Ny, Nx] temporary.
     """
     dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
@@ -143,7 +140,7 @@ def multirate_substeps(
         n_j [S] (int32). Σ_j n_j is the step's count of slice updates;
         lawson_rk4 at the same dt makes S.
     """
-    grads = _perp_gradients(z_plus, z_minus, kx, ky, Nz, Ny, Nx)
+    grads = phi_psi_gradients(z_plus, z_minus, kx, ky, Nz, Ny, Nx)
     return _substep_counts(_slice_courant_speeds(grads, slice_speeds), dt, substep_courant)
 
 
@@ -177,8 +174,8 @@ def exact_substep_cfl(
     kx_max = float(grid.kx[(grid.Nx - 1) // 3])
     ky_max = float(grid.ky[(grid.Ny - 1) // 3])
     courant = cfl_safety * RK4_IMAGINARY_AXIS_LIMIT / (math.hypot(kx_max, ky_max) * spacing)
-    grads = _perp_gradients(state.z_plus, state.z_minus, grid.kx, grid.ky,
-                            grid.Nz, grid.Ny, grid.Nx)
+    grads = phi_psi_gradients(state.z_plus, state.z_minus, grid.kx, grid.ky,
+                              grid.Nz, grid.Ny, grid.Nx)
     v = np.asarray(_slice_courant_speeds(grads, jnp.asarray(c, jnp.real(state.z_plus).dtype)))
     radius = slice_advection_radius(
         state.z_plus, state.z_minus, jnp.asarray(c), grid.kx, grid.ky, grid.dealias_mask,
@@ -197,7 +194,9 @@ def exact_substep_cfl(
     )
 
 
-def _stage_gradients(grads: Tuple[Gradients, Gradients, Gradients], theta: Array) -> Gradients:
+def _stage_gradients(
+    grads: Tuple[PhiPsiGradients, PhiPsiGradients, PhiPsiGradients], theta: Array
+) -> PhiPsiGradients:
     """Gradients of Φ and Ψ at t + θH from the quadratic through θ = 0, 1/2, 1.
 
     The Lagrange weights are exactly (1, 0, 0), (0, 1, 0) and (0, 0, 1) at
@@ -263,8 +262,11 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     compute_streaming_eigensystem raises a ValueError (Issue #192).
     """
     # z± exactly as in lawson_rk4: at t + dt/2 (Euler predictor) and at t + dt, undamped
-    z_plus_half, z_minus_half, z_plus_new, z_minus_new = _elsasser_midpoint(
-        fields.z_plus, fields.z_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
+    nl_plus, nl_minus, grads_n = elsasser_nonlinear(
+        fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
+    )
+    grads_half, z_plus_new, z_minus_new = _elsasser_midpoint(
+        fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
     )
 
     if M == 0:
@@ -283,14 +285,8 @@ def _gandalf_step_lawson_rk4_multirate_jit(
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
         real = jnp.real(fields.z_plus).dtype
 
-        grads = tuple(
-            _perp_gradients(zp, zm, kx, ky, Nz, Ny, Nx)
-            for zp, zm in (
-                (fields.z_plus, fields.z_minus),
-                (z_plus_half, z_minus_half),
-                (z_plus_new, z_minus_new),
-            )
-        )
+        grads_new = phi_psi_gradients(z_plus_new, z_minus_new, kx, ky, Nz, Ny, Nx)
+        grads = (grads_n, grads_half, grads_new)
         counts = _substep_counts(
             _slice_courant_speeds(grads[0], sqrt_beta * lam), dt, substep_courant
         )
@@ -313,7 +309,7 @@ def _gandalf_step_lawson_rk4_multirate_jit(
             lam_4d = lam_c[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
             E_half = jnp.exp(-1j * sqrt_beta * kz_4d * lam_4d * step / 2.0)
 
-            def advect(stage_grads: Gradients, h_stage: Array) -> Array:
+            def advect(stage_grads: PhiPsiGradients, h_stage: Array) -> Array:
                 return _slice_advection_rhs(
                     stage_grads, h_stage, slice_speeds, kx, ky, dealias_mask, Nz, Ny, Nx
                 )

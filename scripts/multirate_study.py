@@ -50,7 +50,7 @@ import numpy as np  # noqa: E402
 from krmhd.forcing import WhiteNoiseBand  # noqa: E402
 from krmhd.hermite import compute_streaming_eigensystem, free_energy_weights  # noqa: E402
 from krmhd.multirate import exact_substep_cfl, multirate_substeps  # noqa: E402
-from krmhd.physics import KRMHDState, enforce_hermitian_state  # noqa: E402
+from krmhd.physics import KRMHDState, enforce_hermitian_state, phi_psi_gradients  # noqa: E402
 from krmhd.runloop import (  # noqa: E402
     Accounting,
     CflDt,
@@ -63,7 +63,6 @@ from krmhd.runloop import (  # noqa: E402
 from krmhd.spectral import SpectralGrid3D  # noqa: E402
 from krmhd.timestepping import (  # noqa: E402
     RK4_IMAGINARY_AXIS_LIMIT,
-    _perp_gradients,
     compute_cfl_timestep,
     gandalf_step,
     slice_advection_radius,
@@ -268,8 +267,8 @@ def cmd_frozen(a) -> None:
     rho = np.asarray(slice_advection_radius(
         state0.z_plus, state0.z_minus, jnp.asarray(c), grid.kx, grid.ky, grid.dealias_mask,
         grid.Nz, grid.Ny, grid.Nx, tol=1e-10).rho)
-    dphi = np.asarray(_perp_gradients(state0.z_plus, state0.z_minus, grid.kx, grid.ky,
-                                      grid.Nz, grid.Ny, grid.Nx)[0])
+    dphi = np.asarray(phi_psi_gradients(state0.z_plus, state0.z_minus, grid.kx, grid.ky,
+                                        grid.Nz, grid.Ny, grid.Nx)[0])
     v = np.abs(1 + c / 2) * np.abs(dphi).max()
     kappa = float(rho[np.argmax(rho)] / v[np.argmax(rho)])
     spacing = grid.Lx / N
@@ -310,8 +309,8 @@ def cmd_radii(a) -> None:
         state = load(out / name)
         grid, M = state.grid, state.M
         c = slice_speeds(M)
-        grads = _perp_gradients(state.z_plus, state.z_minus, grid.kx, grid.ky,
-                                grid.Nz, grid.Ny, grid.Nx)
+        grads = phi_psi_gradients(state.z_plus, state.z_minus, grid.kx, grid.ky,
+                                  grid.Nz, grid.Ny, grid.Nx)
         dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = (np.asarray(x) for x in grads)
         v = np.array([np.hypot(dphi_dx + cj * dpsi_dx, dphi_dy + cj * dpsi_dy).max() for cj in c])
         rad = slice_advection_radius(state.z_plus, state.z_minus, jnp.asarray(c), grid.kx, grid.ky,
