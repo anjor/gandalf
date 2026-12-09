@@ -363,6 +363,14 @@ LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
 
 
 @pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
+@pytest.mark.parametrize("hermite_chunk", [0, -1])
+def test_lawson_refuses_hermite_chunk_below_one(scheme, hermite_chunk):
+    state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 4, math.sqrt(5.0), 0.0)
+    with pytest.raises(ValueError, match="hermite_chunk must be >= 1"):
+        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme, hermite_chunk=hermite_chunk)
+
+
+@pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
 def test_lawson_refuses_complex_eigenvalues(scheme):
     """At Λ = 0.5, M = 16, T has complex eigenvalues; the error says where they occur."""
     state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 16, 0.5, 0.0, seed=8)

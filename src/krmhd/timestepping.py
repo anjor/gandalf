@@ -1470,7 +1470,8 @@ def gandalf_step(
         ValueError: a Lawson scheme where T has complex eigenvalues (some
             0 < Λ < 1) or cond(P) > 1e3 (compute_streaming_eigensystem).
         ValueError: lawson_rk4_multirate with substep_cfl not positive or not a
-            scalar or [M+1], or hermite_chunk < 1.
+            scalar or [M+1].
+        ValueError: hermite_chunk < 1.
     """
     nu_effective = nu if nu is not None else state.nu
 
@@ -1483,7 +1484,7 @@ def gandalf_step(
     if mesh is not None:
         fields = place_on_mesh(fields, mesh)
 
-    if scheme == "lawson_rk4_multirate" and hermite_chunk is not None and hermite_chunk < 1:
+    if hermite_chunk is not None and hermite_chunk < 1:
         raise ValueError(f"hermite_chunk must be >= 1 (got {hermite_chunk})")
     consts = _scheme_constants(state, scheme, closure, substep_cfl)
     new_fields = _scheme_step(
