@@ -2660,17 +2660,26 @@ class TestIMEXARS343:
         assert metadata.get("scheme") == "imex_ars343"
 
 
-def test_imex222_step_memory():
+@pytest.mark.parametrize("scheme, bound", [("imex_rk222", 4.0), ("imex_ars343", 6.7)])
+def test_imex_step_memory(scheme, bound):
     """Issue #186: at 256³ the Hermite RHS goes through the moments in groups of eight
-    and the implicit solves one k_z plane at a time, in place. The stage-B right-hand
-    side absorbs N_1 before N_2 exists, and g_rhs adds N_2 into it group by group.
-    XLA's memory analysis of the compiled step (arguments + outputs + temporaries; the
-    CPU compiler here, nothing is allocated) stays below 4 copies of g at M = 63 (3.6
-    measured). It was 4.6 with N_2 formed whole and 7.1 before the in-place path."""
+    and the implicit solves one k_z plane at a time, in place. XLA's memory analysis of
+    the compiled step (arguments + outputs + temporaries; the CPU compiler here, nothing
+    is allocated) stays below `bound` copies of g at M = 63.
+
+    imex_rk222, 3.6 measured: the stage-B right-hand side absorbs N_1 before N_2
+    exists, and g_rhs adds N_2 into it group by group. It was 4.6 with N_2 formed
+    whole and 7.1 before the in-place path.
+
+    imex_ars343, 6.3 measured: the solves return γ·dt·L·Gᵢ in rhsᵢ's buffer, rhs_4 and
+    the final update's sum of N_1 and N_2 are made before N_3, and g_rhs adds N_3 and
+    N_4 into them. It was 10.2, with g_rhs's zero buffers shared and G_2, rhs_2, N_1
+    to N_3 alive to the end."""
     import math
 
-    from krmhd.timestepping import KRMHDFields, _gandalf_step_imex222_jit
+    from krmhd.timestepping import KRMHDFields, _gandalf_step_imex222_jit, _gandalf_step_imex343_jit
 
+    step = {"imex_rk222": _gandalf_step_imex222_jit, "imex_ars343": _gandalf_step_imex343_jit}[scheme]
     Nx = Ny = Nz = 256
     M = 63
     real = jnp.zeros(()).dtype
@@ -2682,7 +2691,7 @@ def test_imex222_step_memory():
         g=S((M + 1, Nz, Ny, Nx // 2 + 1), cplx),
         time=S((), real),
     )
-    compiled = _gandalf_step_imex222_jit.lower(
+    compiled = step.lower(
         fields, 1e-3, S((Nx // 2 + 1,), real), S((Ny,), real), S((Nz,), real),
         S((Nz, Ny, Nx // 2 + 1), jnp.bool_), 1.0, 1.0, 1.0, 1.0, math.sqrt(5.0),
         M, Nz, Ny, Nx, 2, 3, eta_z=0.0, hyper_rz=1, closure="zero",
@@ -2691,7 +2700,7 @@ def test_imex222_step_memory():
     peak = (stats.argument_size_in_bytes + stats.output_size_in_bytes
             + stats.temp_size_in_bytes - stats.alias_size_in_bytes)
     g_bytes = Nz * Ny * (Nx // 2 + 1) * (M + 1) * cplx.itemsize
-    assert peak < 4.0 * g_bytes, f"peak = {peak / g_bytes:.2f} × g"
+    assert peak < bound * g_bytes, f"peak = {peak / g_bytes:.2f} × g"
 
 
 @pytest.mark.parametrize("scheme", ["lawson_rk4", "imex_rk222"])
