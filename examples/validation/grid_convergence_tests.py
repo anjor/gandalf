@@ -109,7 +109,7 @@ def analytical_alfven_solution(
     The solution at time t is just the initial condition propagated.
     """
     # Initialize at t=0 (M >= 2 required for gandalf_step validation)
-    state0 = initialize_alfven_wave(grid, M=M, kz_mode=kz_mode, amplitude=amplitude)
+    state0 = initialize_alfven_wave(grid, M=M, kz=kz_mode, amplitude=amplitude)
 
     # Compute frequency: ω = kz·v_A
     kz = 2.0 * jnp.pi * kz_mode / grid.Lz
@@ -213,7 +213,7 @@ def test_alfven_wave_convergence(
         )
 
         # Initialize (M >= 2 required for gandalf_step validation)
-        state = initialize_alfven_wave(grid, M=M, kz_mode=kz_mode, amplitude=amplitude)
+        state = initialize_alfven_wave(grid, M=M, kz=kz_mode, amplitude=amplitude)
 
         # Compute analytical solution at t_final
         state_exact = analytical_alfven_solution(grid, t_final, kz_mode, amplitude, v_A, M=M)
@@ -278,7 +278,6 @@ def test_orszag_tang_convergence(
     print(f"Computing reference solution at N={reference_resolution}... ", end='', flush=True)
     start_time = time.time()
 
-    B0 = 1.0 / np.sqrt(4 * np.pi)
     v_A = 1.0
 
     # Reference grid (Orszag-Tang is 2D problem with no z-variation)
@@ -290,7 +289,7 @@ def test_orszag_tang_convergence(
         Lx=1.0, Ly=1.0, Lz=1.0
     )
 
-    state_ref = initialize_orszag_tang(grid_ref, M=2, B0=B0)
+    state_ref = initialize_orszag_tang(grid_ref, M=2)
 
     # Evolve reference
     dt_ref = compute_cfl_timestep(state_ref, v_A=v_A, cfl_safety=0.3)
@@ -318,7 +317,7 @@ def test_orszag_tang_convergence(
 
         # Create grid (2D problem, minimal Nz=2)
         grid = SpectralGrid3D.create(Nx=N, Ny=N, Nz=2, Lx=1.0, Ly=1.0, Lz=1.0)
-        state = initialize_orszag_tang(grid, M=2, B0=B0)
+        state = initialize_orszag_tang(grid, M=2)
 
         # Evolve
         dt = compute_cfl_timestep(state, v_A=v_A, cfl_safety=0.3)

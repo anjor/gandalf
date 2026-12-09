@@ -35,7 +35,7 @@ from krmhd import (
     initialize_orszag_tang,
     initialize_random_spectrum,
 )
-from krmhd.config import GridConfig, InitialConditionConfig, SimulationConfig
+from krmhd.config import AlfvenWaveIC, GridConfig, OrszagTangIC, RandomSpectrumIC, SimulationConfig, ZeroIC
 from krmhd.io import HERMITIAN_GHOST_TOLERANCE, load_checkpoint, save_checkpoint
 from krmhd.physics import physical_to_elsasser
 from krmhd.spectral import rfftn_inverse
@@ -191,14 +191,6 @@ def test_enforce_hermitian_state_keeps_real_space_and_scalars():
         assert getattr(clean, name) == getattr(dirty, name)
 
 
-def test_forcing_alias_is_spectral_helper():
-    """forcing keeps its private name, bound to the shared implementation."""
-    from krmhd import forcing, spectral
-
-    assert forcing._enforce_rfft_hermitian is spectral.enforce_hermitian
-    assert forcing._rfft_partner is spectral._rfft_partner
-
-
 # =============================================================================
 # Built-in initializers
 # =============================================================================
@@ -287,14 +279,14 @@ def test_alfven_wave_hermitian(Nx, Ny, Nz, kx_mode, ky_mode, kz_mode):
     grid = SpectralGrid3D.create(Nx=Nx, Ny=Ny, Nz=Nz)
     if kx_mode == "nyquist":
         kx_mode = float(grid.kx[-1])
-    state = initialize_alfven_wave(grid, M=4, kx_mode=kx_mode, ky_mode=ky_mode, kz_mode=kz_mode)
+    state = initialize_alfven_wave(grid, M=4, kx=kx_mode, ky=ky_mode, kz=kz_mode)
     _assert_state_hermitian(state)
 
 
 def test_alfven_wave_kx0_sets_conjugate_partner():
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
     a = 0.1
-    state = initialize_alfven_wave(grid, M=2, kx_mode=0.0, ky_mode=2.0, kz_mode=1.0, amplitude=a)
+    state = initialize_alfven_wave(grid, M=2, kx=0.0, ky=2.0, kz=1.0, amplitude=a)
     phi = np.asarray(state.phi)
     A = np.asarray(state.A_parallel)
     # Mode (kx, ky, kz) = (0, 2, 1) and its stored partner (0, -2, -1)
@@ -308,8 +300,8 @@ def test_alfven_wave_kx0_sets_conjugate_partner():
 def test_alfven_wave_kx0_matches_kx_positive_wave():
     """Same |k⊥|, kz and amplitude: same energy and real-space amplitude."""
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
-    wave_x = initialize_alfven_wave(grid, M=2, kx_mode=2.0, ky_mode=0.0, kz_mode=1.0)
-    wave_y = initialize_alfven_wave(grid, M=2, kx_mode=0.0, ky_mode=2.0, kz_mode=1.0)
+    wave_x = initialize_alfven_wave(grid, M=2, kx=2.0, ky=0.0, kz=1.0)
+    wave_y = initialize_alfven_wave(grid, M=2, kx=0.0, ky=2.0, kz=1.0)
 
     E_x, E_y = energy(wave_x), energy(wave_y)
     for key in ("magnetic", "kinetic", "total"):
@@ -327,7 +319,7 @@ def test_alfven_wave_self_conjugate_mode_is_real():
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
     a = 0.1
     state = initialize_alfven_wave(
-        grid, M=2, kx_mode=0.0, ky_mode=float(grid.ky[grid.Ny // 2]), kz_mode=0.0, amplitude=a
+        grid, M=2, kx=0.0, ky=float(grid.ky[grid.Ny // 2]), kz=0.0, amplitude=a
     )
     A = np.asarray(state.A_parallel)
     assert A[0, grid.Ny // 2, 0] == pytest.approx(2.0 * a)
@@ -363,13 +355,13 @@ def test_orszag_tang_and_hermite_moments_hermitian():
 @pytest.mark.parametrize(
     "ic",
     [
-        InitialConditionConfig(type="random_spectrum", M=4, k_max=1e3, g_perturbation_amplitude=1e-3),
-        InitialConditionConfig(type="alfven_wave", M=4, k_wave=[0.0, 2.0, 1.0]),
-        InitialConditionConfig(type="alfven_wave", M=4, k_wave=[0.0, 0.0, 1.0]),
-        InitialConditionConfig(type="orszag_tang", M=2),
-        InitialConditionConfig(type="zero", M=2),
+        RandomSpectrumIC(M=4, k_max=1e3, g_perturbation_amplitude=1e-3),
+        AlfvenWaveIC(M=4, k_wave=[0.0, 2.0, 1.0]),
+        AlfvenWaveIC(M=4, k_wave=[0.0, 0.0, 1.0]),
+        OrszagTangIC(M=2),
+        ZeroIC(M=2),
     ],
-    ids=lambda ic: f"{ic.type}-{ic.k_wave}",
+    ids=lambda ic: f"{ic.type}-{getattr(ic, 'k_wave', '')}",
 )
 def test_config_initial_states_hermitian(ic):
     config = SimulationConfig(grid=GridConfig(Nx=16, Ny=16, Nz=8), initial_condition=ic)

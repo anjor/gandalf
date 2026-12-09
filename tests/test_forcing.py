@@ -26,7 +26,6 @@ from krmhd.spectral import enforce_hermitian, rfftn_inverse
 from krmhd.forcing import (
     gaussian_white_noise_fourier_perp_lowkz,
     gandalf_forcing_fourier,
-    _enforce_rfft_hermitian,
 )
 
 
@@ -198,7 +197,7 @@ class TestGaussianWhiteNoise:
         rng = np.random.default_rng(0)
         shape = (Nz, Ny, Nx // 2 + 1)
         f = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
-        g = _enforce_rfft_hermitian(f, Nx)
+        g = enforce_hermitian(f, Nx)
         assert _anti_hermitian_fraction(g, Nx) < 1e-12
         # Interior kx planes are untouched
         assert jnp.array_equal(g[:, :, 1:-1], f[:, :, 1:-1])
@@ -209,7 +208,7 @@ class TestGaussianWhiteNoise:
         rng = np.random.default_rng(1)
         shape = (N, N, N // 2 + 1)
         f = jnp.asarray(rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
-        g = _enforce_rfft_hermitian(f, N)
+        g = enforce_hermitian(f, N)
         p_real = float(jnp.sum(f[:, :, 0].real ** 2))
         p_proj = float(jnp.sum(jnp.abs(g[:, :, 0]) ** 2))
         assert abs(p_proj / p_real - 1.0) < 0.05
@@ -321,7 +320,7 @@ class TestAlfvenForcing:
     def test_alfven_forcing_identical(self):
         """z⁺ and z⁻ should receive IDENTICAL forcing."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
 
         state_forced, key = force_alfven_modes(
@@ -338,7 +337,7 @@ class TestAlfvenForcing:
     def test_phi_forced_A_parallel_unchanged(self):
         """Forcing should drive φ only, leaving A∥ unchanged."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
 
         # Compute φ and A∥ before forcing
@@ -362,7 +361,7 @@ class TestAlfvenForcing:
     def test_energy_injection_positive(self):
         """Forcing should inject energy (E_after > E_before)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         key = jax.random.PRNGKey(42)
 
         E_before = energy(state)["total"]
@@ -379,7 +378,7 @@ class TestAlfvenForcing:
     def test_forcing_concentrated_at_k_band(self):
         """Forcing should be concentrated at specified mode number band."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.0)  # Zero initial
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.0)
         key = jax.random.PRNGKey(42)
         n_min, n_max = 1, 2
 
@@ -414,7 +413,7 @@ class TestAlfvenForcing:
     def test_deterministic_with_fixed_seed(self):
         """Fixed seed should produce deterministic forcing."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         key1 = jax.random.PRNGKey(42)
         state_forced1, _ = force_alfven_modes(
@@ -457,7 +456,7 @@ class TestAlfvenForcingBand:
     @staticmethod
     def _increment(band_kwargs, seed=7, Nx=32, Nz=16):
         grid = SpectralGrid3D.create(Nx=Nx, Ny=Nx, Nz=Nz)
-        state = initialize_alfven_wave(grid, M=4, kz_mode=1, amplitude=0.0)
+        state = initialize_alfven_wave(grid, M=4, kz=1, amplitude=0.0)
         state_forced, _ = force_alfven_modes(
             state, amplitude=1.0, n_min=1, n_max=2, dt=0.01,
             key=jax.random.PRNGKey(seed), **band_kwargs
@@ -524,7 +523,7 @@ class TestAlfvenForcingBand:
     def test_invalid_band_arguments(self):
         """Band options are rejected with the shell and for unknown bands."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
-        state = initialize_alfven_wave(grid, M=4, kz_mode=1, amplitude=0.0)
+        state = initialize_alfven_wave(grid, M=4, kz=1, amplitude=0.0)
         key = jax.random.PRNGKey(0)
         for kwargs in ({"max_nz": 1}, {"include_nz0": False}, {"band": "perp"}):
             with pytest.raises(ValueError):
@@ -544,7 +543,7 @@ class TestEnergyInjection:
     def test_energy_injection_rate_positive(self):
         """Energy injection rate should be positive for forcing."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -566,7 +565,7 @@ class TestEnergyInjection:
         see driven_turbulence.py example (~200 steps, ensemble averaging).
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         dt = 0.01
 
         # Weak forcing
@@ -592,7 +591,7 @@ class TestEnergyInjection:
     def test_cumulative_energy_over_multiple_steps(self):
         """Cumulative energy injection over multiple steps."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.01)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.01)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -621,7 +620,7 @@ class TestIntegrationWithTimestepping:
     def test_forcing_plus_timestepping(self):
         """Forcing followed by timestepping should work correctly."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -640,7 +639,7 @@ class TestIntegrationWithTimestepping:
     def test_forced_evolution_loop(self):
         """Run forced evolution loop (forcing + evolution repeatedly)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         key = jax.random.PRNGKey(42)
         dt = 0.01
 
@@ -866,6 +865,30 @@ class TestSpecificModeForcing:
         # Check max absolute difference (avoids floating-point signed zero issues)
         max_diff = jnp.max(jnp.abs(A_after - A_before))
         assert max_diff < 1e-9  # Should be numerically zero
+
+    @pytest.mark.parametrize("mode", [(0, 0, 1), (0, 16, -1)])
+    def test_mode_with_zero_kperp_is_rejected(self, mode):
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        state = initialize_random_spectrum(grid, M=2, amplitude=0.01)
+        with pytest.raises(ValueError, match="k⊥ = 0"):
+            force_alfven_modes_specific(state, [(1, 0, 1), mode], 1.0, 0.005, jax.random.PRNGKey(0))
+
+    def test_draw_keeps_the_precision_of_a_float64_run(self):
+        from jax.experimental import enable_x64
+        from krmhd.forcing import force_hermite_moments_specific
+
+        with enable_x64():
+            grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+            state = initialize_random_spectrum(grid, M=2, amplitude=0.01)
+            state = state.model_copy(update={"z_plus": state.z_plus.astype(jnp.complex128),
+                                             "z_minus": state.z_minus.astype(jnp.complex128)})
+            modes = [(1, 0, 1), (0, 1, 1), (1, 1, -1)]
+            forced, _ = force_alfven_modes_specific(state, modes, 1.0, 0.005, jax.random.PRNGKey(0))
+            forced_g, _ = force_hermite_moments_specific(state, modes, 1.0, 0.005, jax.random.PRNGKey(0))
+            for increment in (forced.z_plus - state.z_plus, forced_g.g - state.g):
+                assert increment.dtype == jnp.complex128
+                rounded = increment.astype(jnp.complex64).astype(jnp.complex128)
+                assert not jnp.array_equal(increment, rounded)
 
     def test_input_validation_empty_modes(self):
         """Should raise ValueError if mode_triplets is empty."""

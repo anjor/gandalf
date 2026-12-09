@@ -96,7 +96,7 @@ class TestKzDampingDecayRate:
         kz_mode = 2.0
         # M=0 keeps it fluid; small amplitude so nonlinearity is negligible
         # (a single perpendicular mode has vanishing Poisson bracket anyway).
-        state = initialize_alfven_wave(grid, M=0, kz_mode=kz_mode, amplitude=1e-3)
+        state = initialize_alfven_wave(grid, M=0, kz=kz_mode, amplitude=1e-3)
 
         eta_z = 1.0
         dt = 0.01
@@ -131,7 +131,7 @@ class TestKzDampingDecayRate:
     def test_kz_zero_mode_unaffected(self):
         """A kz=0 mode must not be damped by parallel dissipation."""
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
-        state = initialize_alfven_wave(grid, M=0, kz_mode=0.0, amplitude=1e-3)
+        state = initialize_alfven_wave(grid, M=0, kz=0.0, amplitude=1e-3)
 
         current = state
         for _ in range(20):
@@ -222,7 +222,7 @@ class TestKzDampingValidation:
     @staticmethod
     def _small_state():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
-        return initialize_alfven_wave(grid, M=0, kz_mode=1.0, amplitude=1e-3)
+        return initialize_alfven_wave(grid, M=0, kz=1.0, amplitude=1e-3)
 
     def test_invalid_hyper_rz_raises(self):
         state = self._small_state()

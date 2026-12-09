@@ -103,7 +103,7 @@ class TestKRMHDRHS:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
         # Initialize Alfvén wave (nonzero fields)
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Compute RHS
         rhs = krmhd_rhs(state, eta=0.01, v_A=1.0)
@@ -181,7 +181,7 @@ class TestGandalfStep:
 
         state = initialize_alfven_wave(
             grid,
-            kz_mode=1,
+            kz=1,
             amplitude=0.1,
             M=20,
         )
@@ -203,7 +203,7 @@ class TestGandalfStep:
         """
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         dt = 0.01
         for _ in range(5):
@@ -218,7 +218,7 @@ class TestGandalfStep:
         """GANDALF should produce deterministic results."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Run twice with same inputs
         new_state_1 = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
@@ -233,7 +233,7 @@ class TestGandalfStep:
         """GANDALF should preserve reality condition f(-k) = f*(k)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Take a timestep
         new_state = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0)
@@ -346,12 +346,12 @@ class TestCFLCalculator:
 
         # Coarse grid
         grid_coarse = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state_coarse = initialize_alfven_wave(grid_coarse, M=20, kz_mode=1, amplitude=0.01)
+        state_coarse = initialize_alfven_wave(grid_coarse, M=20, kz=1, amplitude=0.01)
         dt_coarse = compute_cfl_timestep(state_coarse, v_A, cfl_safety)
 
         # Fine grid (2x resolution)
         grid_fine = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        state_fine = initialize_alfven_wave(grid_fine, M=20, kz_mode=1, amplitude=0.01)
+        state_fine = initialize_alfven_wave(grid_fine, M=20, kz=1, amplitude=0.01)
         dt_fine = compute_cfl_timestep(state_fine, v_A, cfl_safety)
 
         # dt should scale linearly with spacing (halve when doubling resolution)
@@ -365,11 +365,11 @@ class TestCFLCalculator:
         cfl_safety = 0.3
 
         # Small amplitude wave
-        state_small = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.01)
+        state_small = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.01)
         dt_small = compute_cfl_timestep(state_small, v_A=1.0, cfl_safety=cfl_safety)
 
         # Larger amplitude wave (stronger flows)
-        state_large = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.5)
+        state_large = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.5)
         dt_large = compute_cfl_timestep(state_large, v_A=1.0, cfl_safety=cfl_safety)
 
         # Larger amplitude → stronger flows → smaller timestep
@@ -378,7 +378,7 @@ class TestCFLCalculator:
     def test_cfl_safety_factor(self):
         """CFL timestep should scale linearly with safety factor."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
         v_A = 1.0
 
         dt_conservative = compute_cfl_timestep(state, v_A, cfl_safety=0.1)
@@ -547,7 +547,7 @@ class TestAlfvenWavePropagation:
         omega_expected = kz * v_A  # ω = k∥v_A = 1.0
 
         # Initialize Alfvén wave
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Measure initial energy
         E_dict_0 = energy(state)
@@ -577,7 +577,7 @@ class TestAlfvenWavePropagation:
     def test_wave_does_not_grow_exponentially(self):
         """Wave energy should remain bounded (numerical stability test)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # CFL-limited timestep
         dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3)
@@ -610,7 +610,7 @@ class TestAlfvenWavePropagation:
 
         # Initialize Alfvén wave with known k⊥
         kz_mode = 1
-        state = initialize_alfven_wave(grid, M=20, kz_mode=kz_mode, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=kz_mode, amplitude=0.1)
 
         E_dict_0 = energy(state)
         E_0 = E_dict_0['total']
@@ -622,7 +622,6 @@ class TestAlfvenWavePropagation:
         total_time = dt * n_steps
 
         # Calculate expected dissipation for dominant mode (kx=1, ky=0)
-        # For Alfvén wave initialized with kx_mode=1.0, ky_mode=0.0:
         kx_dominant = 2.0 * jnp.pi / grid.Lx  # = 1.0
         ky_dominant = 0.0
         k_perp_squared = kx_dominant**2 + ky_dominant**2
@@ -687,7 +686,7 @@ class TestConvergence:
         eta = 0.0  # Inviscid for cleaner convergence test
 
         # Reference solution: very small timestep (effectively "exact")
-        state_ref = initialize_alfven_wave(grid, kz_mode=1, amplitude=0.1, M=20)
+        state_ref = initialize_alfven_wave(grid, kz=1, amplitude=0.1, M=20)
         dt_ref = 1e-4
         t_final = 0.1
         n_steps_ref = int(t_final / dt_ref)
@@ -703,7 +702,7 @@ class TestConvergence:
         errors = []
 
         for dt in timesteps:
-            state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+            state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
             n_steps = int(t_final / dt)
 
             for _ in range(n_steps):
@@ -819,7 +818,7 @@ class TestHermiteMomentIntegration:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
         # Initialize with perturbed Hermite moments
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Verify initial g moments are non-zero (have small perturbation from initialization)
         initial_g_norm = jnp.linalg.norm(state.g)
@@ -847,7 +846,7 @@ class TestHermiteMomentIntegration:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
 
         # Initialize with Alfvén wave (has both Elsasser and Hermite perturbations)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1, beta_i=1.0)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1, beta_i=1.0)
 
         # Compute initial RHS
         rhs = krmhd_rhs(state, eta=0.0, v_A=1.0)
@@ -873,7 +872,7 @@ class TestHyperdissipation:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Initialize same state
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
 
         # Standard call (no hyper parameters)
         dt = 0.01
@@ -899,7 +898,7 @@ class TestHyperdissipation:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Initialize state with non-zero Hermite moments (M=10 for reasonable test time)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Use moderate parameters with both mechanisms at comparable strength
         # NORMALIZED dissipation: eta and nu can be larger since constraint is eta·dt < 50
@@ -958,7 +957,7 @@ class TestHyperdissipationValidation:
     def test_invalid_hyper_r(self):
         """Invalid hyper_r should raise ValueError."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Invalid hyper_r values
         invalid_r_values = [0, 3, 5, 6, 7, 9, 10]
@@ -970,7 +969,7 @@ class TestHyperdissipationValidation:
     def test_invalid_hyper_n(self):
         """Invalid hyper_n should raise ValueError."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Invalid hyper_n values
         invalid_n_values = [0, 5, 7, 8]
@@ -982,7 +981,7 @@ class TestHyperdissipationValidation:
     def test_hyper_n_thesis_value_6(self):
         """hyper_n=6 should be accepted for the validated thesis benchmark."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         result = gandalf_step(state, dt=0.01, eta=0.01, v_A=1.0, hyper_n=6)
 
@@ -996,7 +995,7 @@ class TestHyperdissipationValidation:
         # Choose nu to violate: ν·dt ≥ 50
         dt = 0.1
         nu_overflow = 60.0 / dt  # nu·dt = 60 > 50, triggers overflow
-        state = initialize_alfven_wave(grid, M=20, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=20, kz=1, amplitude=0.1)
         state.nu = nu_overflow
 
         with pytest.raises(ValueError, match="Hyper-collision rate too high: nu·dt = 600"):
@@ -1010,7 +1009,7 @@ class TestHyperdissipationValidation:
         # Test moderate rate: 20 ≤ ν·dt < 50 (should warn but not error)
         dt = 0.01
         nu_moderate = 25.0 / dt  # nu·dt = 25, in warning range [20, 50)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
         state.nu = nu_moderate
 
         import warnings
@@ -1026,7 +1025,7 @@ class TestHyperdissipationValidation:
 
     def test_hyperresistivity_overflow_error(self):
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # NORMALIZED constraint: η·dt < 50 (independent of k_max, r, or resolution!)
         # Choose eta to violate: η·dt ≥ 50
@@ -1039,7 +1038,7 @@ class TestHyperdissipationValidation:
     def test_hyperresistivity_overflow_warning(self):
         """Moderate hyper-resistivity rate should emit warning or succeed."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # NORMALIZED constraint: η·dt < 50, warning threshold is η·dt ≥ 20
         # Test moderate rate: 20 ≤ η·dt < 50 (should warn but not error)
@@ -1066,7 +1065,7 @@ class TestHyperdissipationValidation:
         eta_safe = 10.0 / dt     # eta·dt = 10 < 20, very safe
         nu_safe = 10.0 / dt      # nu·dt = 10 < 20, very safe
 
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         import warnings
         with warnings.catch_warnings(record=True) as w:
@@ -1094,7 +1093,7 @@ class TestHyperdissipationEdgeCases:
         """Hyper-dissipation should work with non-square grids (Nx != Ny)."""
         # Create rectangular grid: 64x32x16
         grid = SpectralGrid3D.create(Nx=64, Ny=32, Nz=16, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Use moderate hyper-dissipation (eta scaled for larger k_max)
         dt = 0.01
@@ -1115,7 +1114,7 @@ class TestHyperdissipationEdgeCases:
         # Create grid with arbitrary domain size
         Lx, Ly, Lz = 4.0, 6.0, 8.0
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16, Lx=Lx, Ly=Ly, Lz=Lz)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Use moderate hyper-dissipation
         dt = 0.01
@@ -1137,7 +1136,7 @@ class TestHyperdissipationEdgeCases:
     def test_mixed_hyper_parameters_r2_n4(self):
         """Test mixed hyper parameters: r=2 (moderate resistivity), n=4 (strong collisions)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Mixed parameters: r=2 (easy to tune), n=4 (strong collisions)
         # NORMALIZED dissipation allows larger parameters: eta·dt < 50, nu·dt < 50
@@ -1162,7 +1161,7 @@ class TestHyperdissipationEdgeCases:
     def test_mixed_hyper_parameters_r4_n2(self):
         """Test mixed hyper parameters: r=4 (strong resistivity), n=2 (moderate collisions)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Mixed parameters: r=4 (strong resistivity), n=2 (moderate collisions)
         # NORMALIZED dissipation: even r=4 works with moderate eta
@@ -1188,7 +1187,7 @@ class TestHyperdissipationEdgeCases:
         # Anisotropic domain: long in x, short in z
         grid = SpectralGrid3D.create(Nx=64, Ny=32, Nz=16,
                                      Lx=8*jnp.pi, Ly=4*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # Use moderate hyper-dissipation (eta scaled for grid)
         dt = 0.01
@@ -1293,7 +1292,7 @@ class TestHyperdissipationDegenerateCases:
         """Hyper-dissipation should work with very coarse grids (Nx=8)."""
         # Very coarse grid: 8x8x8
         grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
-        state = initialize_alfven_wave(grid, M=5, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=5, kz=1, amplitude=0.1)
 
         # Even for a coarse grid, r=8 requires tiny eta
         # k_max ~ 4.12, so k_max^16 ~ 7e9 (still huge!)
@@ -1357,7 +1356,7 @@ class TestHyperdissipationDegenerateCases:
     def test_warning_threshold_exact(self):
         """Verify warnings trigger at exactly the documented threshold (20.0)."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kz_mode=1, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kz=1, amplitude=0.1)
 
         # NORMALIZED constraint: warning threshold is ν·dt = 20.0
         # Independent of M, n, or resolution! This is a Lawson-path-only
@@ -1402,7 +1401,7 @@ class TestExtremeHyperDissipation:
     def test_hyper_dissipation_r8_no_overflow(self):
         """Verify exp(-η·1^8·dt) doesn't produce NaN/Inf for extreme r=8."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         # Extreme but valid parameters: r=8 (thesis value), η near upper limit
         eta = 10.0  # High but below η·dt < 50
@@ -1425,7 +1424,7 @@ class TestExtremeHyperDissipation:
     def test_hyper_collision_n4_no_overflow(self):
         """Verify exp(-ν·(m/M)^8·dt) doesn't produce NaN/Inf for extreme n=4."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         # Extreme but valid parameters: n=4, ν near upper limit
         nu = 10.0  # High but below ν·dt < 50
@@ -1445,7 +1444,7 @@ class TestExtremeHyperDissipation:
     def test_combined_extreme_parameters(self):
         """Verify r=8, n=4 together don't cause overflow."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         # Both extreme parameters simultaneously
         eta = 10.0
@@ -1476,7 +1475,7 @@ class TestExtremeHyperDissipation:
 
         # Run at 32³
         grid_32 = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        state_32 = initialize_alfven_wave(grid_32, M=10, kz_mode=1, amplitude=0.1)
+        state_32 = initialize_alfven_wave(grid_32, M=10, kz=1, amplitude=0.1)
         state_32_new = gandalf_step(state_32, dt, eta=eta, nu=0.0, v_A=1.0, hyper_r=hyper_r)
         E_32_initial = energy(state_32)['total']
         E_32_final = energy(state_32_new)['total']
@@ -1484,7 +1483,7 @@ class TestExtremeHyperDissipation:
 
         # Run at 64³ with SAME eta (this is the key test!)
         grid_64 = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
-        state_64 = initialize_alfven_wave(grid_64, M=10, kz_mode=1, amplitude=0.1)
+        state_64 = initialize_alfven_wave(grid_64, M=10, kz=1, amplitude=0.1)
         state_64_new = gandalf_step(state_64, dt, eta=eta, nu=0.0, v_A=1.0, hyper_r=hyper_r)
         E_64_initial = energy(state_64)['total']
         E_64_final = energy(state_64_new)['total']

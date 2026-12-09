@@ -23,14 +23,6 @@ physics:
 
 initial_condition:
   type: orszag_tang
-  amplitude: 1.0
-  alpha: 1.667
-  k_min: 1.0
-  k_max: 10.0
-  k_wave:
-  - 0.0
-  - 0.0
-  - 1.0
   M: 20
 
 forcing:

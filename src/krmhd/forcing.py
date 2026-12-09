@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from jax import Array
 
 from krmhd.physics import KRMHDState, energy
-from krmhd.spectral import SpectralGrid3D, enforce_hermitian, _rfft_partner  # noqa: F401
+from krmhd.spectral import SpectralGrid3D, enforce_hermitian
 
 
 def _mode_to_wavenumber(n: int, L: float) -> float:
@@ -30,8 +30,6 @@ def _mode_to_wavenumber(n: int, L: float) -> float:
         raise ValueError(f"Mode number must be positive, got n={n}")
     return 2.0 * jnp.pi * n / L
 
-
-_enforce_rfft_hermitian = enforce_hermitian
 
 
 @partial(jax.jit, static_argnums=(10,))
@@ -55,7 +53,6 @@ def _gaussian_white_noise_fourier_perp_lowkz_jit(
     """
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
 
     k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
 
@@ -68,7 +65,7 @@ def _gaussian_white_noise_fourier_perp_lowkz_jit(
 
     forced_field = noise * mask.astype(noise.dtype)
 
-    forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
+    forced_field = enforce_hermitian(forced_field, Nx_full)
 
     forced_field = forced_field.at[0, 0, 0].set(0.0 + 0.0j)
     return forced_field
@@ -109,7 +106,7 @@ def _gaussian_white_noise_fourier_jit(
 
     forced_field = forced_field.at[0, 0, 0].set(0.0 + 0.0j)
 
-    forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
+    forced_field = enforce_hermitian(forced_field, Nx_full)
 
     return forced_field
 
@@ -151,7 +148,7 @@ def _gandalf_forcing_fourier_jit(
     # Phase in [0, 2π]; the original draws π(2r - 1) ∈ [-π, π], the same distribution.
     forced_field = amplitude * jnp.exp(1j * random_phase)
 
-    forced_field = _enforce_rfft_hermitian(forced_field, Nx_full)
+    forced_field = enforce_hermitian(forced_field, Nx_full)
 
     return forced_field
 
@@ -619,7 +616,7 @@ def _gandalf_forcing_specific_jit(
     Nz, Ny, Nx_rfft = shape
     nyquist_idx = Nx_rfft - 1 if Nx_full % 2 == 0 else -1
 
-    forced_field = jnp.zeros((Nz, Ny, Nx_rfft), dtype=jnp.complex64)
+    forced_field = jnp.zeros((Nz, Ny, Nx_rfft), dtype=amplitudes.dtype)
 
     for i in range(mode_indices.shape[0]):
         iz, iy, ix = mode_indices[i]
@@ -640,7 +637,7 @@ def _gandalf_forcing_specific_jit(
 
     # Self-conjugate modes (partner == mode) must be real; projection fixes them
     # and leaves every properly paired entry unchanged.
-    return _enforce_rfft_hermitian(forced_field, Nx_full)
+    return enforce_hermitian(forced_field, Nx_full)
 
 
 def force_alfven_modes_specific(
@@ -658,7 +655,10 @@ def force_alfven_modes_specific(
     Each gets |F| = (1/k⊥)·sqrt((fampl/dt)·|log r|) with a random phase. Forcing
     only |n_z| = 1 respects k⊥ >> k∥ and injects 10-20× less energy than band
     forcing, which reaches k_z ~ 30 at 64³ and drives an exponential instability.
-    Returns (new_state, new_key).
+    The draw is in the precision of z±. Returns (new_state, new_key).
+
+    Raises:
+        ValueError: fampl or dt not positive, no modes, or a mode with k⊥ = 0.
     """
     if fampl <= 0:
         raise ValueError(f"fampl must be positive, got {fampl}")
@@ -668,6 +668,9 @@ def force_alfven_modes_specific(
         raise ValueError("mode_triplets cannot be empty")
 
     grid = state.grid
+    for nx, ny, nz in mode_triplets:
+        if nx == 0 and ny % grid.Ny == 0:
+            raise ValueError(f"mode ({nx}, {ny}, {nz}) has k⊥ = 0, where |F| ∝ 1/k⊥ is undefined")
     Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
 
     rfft_modes = _get_rfft_compatible_modes(mode_triplets)
@@ -692,10 +695,9 @@ def force_alfven_modes_specific(
         kx = grid.kx[ix] if ix < len(grid.kx) else 0.0
         ky = grid.ky[iy] if iy < len(grid.ky) else 0.0
         k_perp = jnp.sqrt(kx**2 + ky**2)
-        k_perp_safe = jnp.maximum(k_perp, 1e-10)
 
         log_factor = jnp.sqrt(jnp.abs((fampl / dt) * jnp.log(random_amp[i])))
-        amplitude_mag = (1.0 / k_perp_safe) * log_factor
+        amplitude_mag = (1.0 / k_perp) * log_factor
 
         amplitude = amplitude_mag * jnp.exp(1j * random_phase[i])
 
@@ -705,7 +707,7 @@ def force_alfven_modes_specific(
 
     mode_indices = jnp.array(mode_indices, dtype=jnp.int32)
     conjugate_flags = jnp.array(conjugate_flags, dtype=jnp.bool_)
-    amplitudes = jnp.array(amplitudes, dtype=jnp.complex64)
+    amplitudes = jnp.array(amplitudes, dtype=state.z_plus.dtype)
 
     shape = (Nz, Ny, Nx // 2 + 1)
     forcing = _gandalf_forcing_specific_jit(shape, mode_indices,
@@ -769,7 +771,6 @@ def force_hermite_moments(
     max_nz and include_nz0 must be None with band="shell".
     Returns (new_state, new_key).
     """
-    from typing import Tuple as TupleType
 
     if amplitude <= 0:
         raise ValueError(f"amplitude must be positive, got {amplitude}")
@@ -842,7 +843,6 @@ def force_hermite_moments_specific(
     collisions; the expected spectrum is E_m ~ m^(-1/2). dE/dt ∝ amplitude²/dt²
     (see module docstring). Returns (new_state, new_key).
     """
-    from typing import Tuple as TupleType
 
     if amplitude <= 0:
         raise ValueError(f"amplitude must be positive, got {amplitude}")
@@ -891,7 +891,7 @@ def force_hermite_moments_specific(
 
     mode_indices = jnp.array(mode_indices, dtype=jnp.int32)
     conjugate_flags = jnp.array(conjugate_flags, dtype=jnp.bool_)
-    amplitudes = jnp.array(amplitudes, dtype=jnp.complex64)
+    amplitudes = jnp.array(amplitudes, dtype=state.g.dtype)
 
     shape = (Nz, Ny, Nx // 2 + 1)
     forcing = _gandalf_forcing_specific_jit(shape, mode_indices,

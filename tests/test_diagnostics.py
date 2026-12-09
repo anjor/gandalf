@@ -51,7 +51,7 @@ class TestEnergySpectrum1D:
         in the bin containing |k| = √(kx² + ky² + kz²).
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k, E_k = energy_spectrum_1d(state, n_bins=32)
 
@@ -240,7 +240,7 @@ class TestEnergySpectrumPerpendicularKinetic:
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Initialize pure Alfvén wave: z+ and z- have same amplitude → pure velocity
-        state = initialize_alfven_wave(grid, M=10, kx_mode=2.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=2.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k_perp, E_kin = energy_spectrum_perpendicular_kinetic(state, n_bins=32)
 
@@ -334,7 +334,7 @@ class TestEnergySpectrumPerpendicularMagnetic:
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
 
         # Initialize pure Alfvén wave
-        state = initialize_alfven_wave(grid, M=10, kx_mode=2.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=2.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k_perp, E_mag = energy_spectrum_perpendicular_magnetic(state, n_bins=32)
 
@@ -401,7 +401,7 @@ class TestAlfvenicEquipartition:
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
 
         # Pure Alfvén wave: z+ propagates, z- = 0 → equal E_kin and E_mag
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=1.0, amplitude=0.1)
 
         k_perp_kin, E_kin = energy_spectrum_perpendicular_kinetic(state, n_bins=32)
         k_perp_mag, E_mag = energy_spectrum_perpendicular_magnetic(state, n_bins=32)
@@ -514,7 +514,7 @@ class TestEnergySpectrumParallel:
         Energy should be concentrated in the kz bin corresponding to the mode.
         """
         grid = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
-        state = initialize_alfven_wave(grid, M=10, kx_mode=1.0, ky_mode=0.0, kz_mode=2.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M=10, kx=1.0, ky=0.0, kz=2.0, amplitude=0.1)
 
         kz, E_parallel = energy_spectrum_parallel(state)
 
@@ -737,6 +737,11 @@ class TestSpectralPadAndIfft:
         # Should match original values (tolerance for float32 precision)
         max_error = jnp.max(jnp.abs(field_sampled - field_original))
         assert max_error < 1e-6, f"Sampled values don't match original: {max_error}"
+
+    def test_grid_values_match_with_nyquist_content(self):
+        field_original = jnp.asarray(np.random.default_rng(0).normal(size=(8, 12, 16)))
+        field_fine = spectral_pad_and_ifft(jnp.fft.rfftn(field_original), padding_factor=2)
+        np.testing.assert_allclose(field_fine[::2, ::2, ::2], field_original, atol=1e-5)
 
     def test_padding_increases_resolution(self):
         """Test that padding factor correctly increases grid resolution."""
@@ -1819,13 +1824,20 @@ class TestHermiteFreeEnergyClosure:
         from krmhd.diagnostics import hermite_free_energy, hermite_moment_energy
 
         Lambda = -float(np.sqrt(5.0))
-        state = self._smooth_random_state(M=9, Lambda=Lambda, seed=4)
-        E_m = hermite_moment_energy(state)
-        legacy = float((1.0 - 1.0 / Lambda) * E_m[0] + jnp.sum(E_m[1:]))
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, 6)
+        zeros = jnp.zeros(shape[:3], dtype=complex)
+        for seed in range(6):
+            rng = np.random.default_rng(seed)
+            g = jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype=complex)
+            state = KRMHDState(z_plus=zeros, z_minus=zeros, g=g, M=5, beta_i=1.0, v_th=1.0,
+                               nu=0.0, Lambda=Lambda, time=0.0, grid=grid)
+            E_m = hermite_moment_energy(state)
+            legacy = float((1.0 - 1.0 / Lambda) * E_m[0] + jnp.sum(E_m[1:]))
 
-        assert hermite_free_energy(state) == legacy
-        assert hermite_free_energy(state, closure="zero") == legacy
-        assert hermite_free_energy(state, True, "zero") == legacy
+            assert hermite_free_energy(state) == legacy
+            assert hermite_free_energy(state, closure="zero") == legacy
+            assert hermite_free_energy(state, True, "zero") == legacy
 
     def test_symmetric_closure_weights_g_M_only(self):
         """Symmetric minus zero closure is (p_M - 1)·E_M, with p_M from detailed balance."""
@@ -2016,9 +2028,9 @@ class TestTurbulenceDiagnostics:
         state = initialize_alfven_wave(
             grid=grid,
             M=10,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=1.0,
+            kx=1.0,
+            ky=0.0,
+            kz=1.0,
             amplitude=0.5,  # Velocity amplitude
         )
 
@@ -2082,9 +2094,9 @@ class TestTurbulenceDiagnostics:
         state = initialize_alfven_wave(
             grid=grid,
             M=10,
-            kx_mode=2.0,
-            ky_mode=2.0,
-            kz_mode=1.0,
+            kx=2.0,
+            ky=2.0,
+            kz=1.0,
             amplitude=0.1,
         )
 

@@ -29,6 +29,7 @@ from krmhd.physics import (
     g_rhs,
     KRMHDState,
     initialize_alfven_wave,
+    energy,
 )
 
 
@@ -358,13 +359,13 @@ class TestKRMHDState:
         M = 10
 
         # Test equilibrium (zero perturbation)
-        g = initialize_hermite_moments(grid, M, v_th=1.0, perturbation_amplitude=0.0)
+        g = initialize_hermite_moments(grid, M, perturbation_amplitude=0.0)
 
         assert g.shape == (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
         assert jnp.all(g == 0.0), "Equilibrium should be all zeros in Fourier space"
 
         # Test with perturbation
-        g_pert = initialize_hermite_moments(grid, M, v_th=1.0, perturbation_amplitude=0.1)
+        g_pert = initialize_hermite_moments(grid, M, perturbation_amplitude=0.1)
 
         assert g_pert.shape == (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
         # Zeroth moment should still be zero
@@ -430,6 +431,11 @@ class TestKRMHDState:
         high_k = g[:, :, :, 1] * (~grid.dealias_mask)
         assert jnp.allclose(high_k, 0.0, atol=1e-6), "g_1 perturbation should be dealiased"
 
+    def test_initialize_alfven_wave_follows_x64(self):
+        with enable_x64():
+            state = initialize_alfven_wave(SpectralGrid3D.create(Nx=16, Ny=16, Nz=8), M=2)
+            assert state.z_plus.dtype == state.z_minus.dtype == state.g.dtype == jnp.complex128
+
     def test_initialize_alfven_wave(self):
         """Test Alfvén wave initialization."""
         from krmhd.physics import initialize_alfven_wave
@@ -440,9 +446,9 @@ class TestKRMHDState:
         state = initialize_alfven_wave(
             grid,
             M,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=1.0,
+            kx=1.0,
+            ky=0.0,
+            kz=1.0,
             amplitude=0.1,
             v_th=1.0,
             beta_i=1.0,
@@ -550,8 +556,8 @@ class TestKRMHDState:
         state = initialize_alfven_wave(
             grid,
             M,
-            kx_mode=2.0,
-            kz_mode=1.0,
+            kx=2.0,
+            kz=1.0,
             amplitude=0.1,
         )
 
@@ -660,64 +666,29 @@ class TestKRMHDState:
         assert E["kinetic"] == 0.0
         assert E["total"] == 0.0
 
-    def test_energy_parseval_validation(self):
-        """Test Parseval's theorem: energy in Fourier space matches direct calculation."""
-        from krmhd.physics import initialize_alfven_wave, energy
-
-        grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        M = 10
-
-        state = initialize_alfven_wave(
-            grid,
-            M,
-            kx_mode=2.0,
-            kz_mode=1.0,
-            amplitude=0.1,
+    def test_energy_matches_real_space_parseval_on_any_box(self):
+        grid = SpectralGrid3D.create(Nx=16, Ny=8, Nz=4, Lx=1.0, Ly=3.0, Lz=1.0)
+        rng = np.random.default_rng(0)
+        shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1)
+        z_plus, z_minus = (
+            enforce_hermitian(jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape)), grid.Nx)
+            for _ in range(2)
         )
-
-        # Compute energy using energy() function
-        E_auto = energy(state)
-
-        # Manually compute energy in Fourier space for validation.
-        # energy() normalizes perpendicular gradient energies by Nx*Ny only,
-        # summing over all z-planes (convention set in PR #77).
-        Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-        norm_factor = 1.0 / (Nx * Ny)
-
-        kx_3d = grid.kx[jnp.newaxis, jnp.newaxis, :]
-        ky_3d = grid.ky[jnp.newaxis, :, jnp.newaxis]
-        k_perp_squared = kx_3d**2 + ky_3d**2
-
-        # rfft double-counting: factor 2 for 0 < kx < Nyquist (implicit negative-kx
-        # partner), factor 1 for kx=0 and the real-valued kx=Nyquist plane —
-        # mirrors the kx_middle mask in energy()
-        kx_zero = (kx_3d == 0.0)
-        kx_nyquist = (
-            (kx_3d == Nx // 2) if (Nx % 2 == 0)
-            else jnp.zeros_like(kx_3d, dtype=bool)
+        state = KRMHDState(
+            z_plus=z_plus, z_minus=z_minus, g=jnp.zeros(shape + (1,), dtype=complex), M=0,
+            beta_i=1.0, v_th=1.0, nu=0.0, Lambda=1.0, time=0.0, grid=grid,
         )
-        kx_middle = ~(kx_zero | kx_nyquist)
+        kx = 2 * np.pi * np.fft.fftfreq(grid.Nx, grid.Lx / grid.Nx)
+        ky = 2 * np.pi * np.fft.fftfreq(grid.Ny, grid.Ly / grid.Ny)
+        k_perp_squared = kx[None, None, :] ** 2 + ky[None, :, None] ** 2
 
-        # Manual calculation
-        A_mag_sq = k_perp_squared * jnp.abs(state.A_parallel) ** 2
-        E_mag_manual = 0.5 * norm_factor * jnp.sum(
-            jnp.where(kx_middle, 2.0 * A_mag_sq, A_mag_sq)
-        ).real
+        def parseval(field):
+            full = np.fft.fftn(np.fft.irfftn(np.asarray(field), s=(grid.Nz, grid.Ny, grid.Nx)))
+            return 0.5 * np.sum(k_perp_squared * np.abs(full) ** 2) / (grid.Nx * grid.Ny)
 
-        phi_mag_sq = k_perp_squared * jnp.abs(state.phi) ** 2
-        E_kin_manual = 0.5 * norm_factor * jnp.sum(
-            jnp.where(kx_middle, 2.0 * phi_mag_sq, phi_mag_sq)
-        ).real
-
-        # Should match exactly (same calculation)
-        assert jnp.isclose(E_auto["magnetic"], E_mag_manual, rtol=1e-10), \
-            f"Magnetic energy mismatch: auto={E_auto['magnetic']}, manual={E_mag_manual}"
-        assert jnp.isclose(E_auto["kinetic"], E_kin_manual, rtol=1e-10), \
-            f"Kinetic energy mismatch: auto={E_auto['kinetic']}, manual={E_kin_manual}"
-
-        # Also check that energy values are reasonable (not zero, not too large)
-        assert E_auto["total"] > 0.0, "Total energy should be positive"
-        assert E_auto["total"] < 1.0, f"Total energy suspiciously large: {E_auto['total']}"
+        E = energy(state)
+        assert E["kinetic"] == pytest.approx(parseval(state.phi), rel=1e-5)
+        assert E["magnetic"] == pytest.approx(parseval(state.A_parallel), rel=1e-5)
 
     def test_energy_alfven_equipartition(self):
         """Test equipartition E_mag ≈ E_kin for Alfvén wave with precise check."""
@@ -730,9 +701,9 @@ class TestKRMHDState:
         state = initialize_alfven_wave(
             grid,
             M,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=1.0,
+            kx=1.0,
+            ky=0.0,
+            kz=1.0,
             amplitude=0.05,  # Small amplitude for linear regime
         )
 
@@ -793,7 +764,7 @@ class TestKRMHDState:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         M = 10
 
-        state = initialize_alfven_wave(grid, M, kx_mode=2.0, kz_mode=1.0, amplitude=0.1)
+        state = initialize_alfven_wave(grid, M, kx=2.0, kz=1.0, amplitude=0.1)
 
         # Check reality condition for phi: transform to real space and back
         phi_real = rfftn_inverse(state.phi, grid.Nz, grid.Ny, grid.Nx)
@@ -1615,56 +1586,40 @@ class TestKRMHDStatePytree:
     """Test suite for JAX pytree registration of KRMHDState."""
 
     def test_krmhd_state_tree_flatten_unflatten(self):
-        """Test that KRMHDState can be flattened and unflattened."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
-        state = initialize_alfven_wave(
-            grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
-            amplitude=0.1,
-            M=5,
-            beta_i=1.0,
-            v_th=1.0,
-            nu=0.01,
-        )
+        state = initialize_alfven_wave(grid=grid, kx=1.0, kz=2.0, amplitude=0.1, M=5, nu=0.01)
+        state.time = 0.75
 
-        # Flatten
-        from krmhd.physics import _krmhd_state_flatten, _krmhd_state_unflatten
-        children, aux_data = _krmhd_state_flatten(state)
+        leaves, treedef = jax.tree_util.tree_flatten(state)
+        rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
 
-        # Check children are arrays or pytrees (4 fields: z_plus, z_minus, g, grid)
-        assert len(children) == 4
-        # First 3 should be arrays
-        assert all(isinstance(c, jax.Array) for c in children[:3])
-        # Last one is grid (also a pytree)
-        assert isinstance(children[3], SpectralGrid3D)
+        for name in ("M", "beta_i", "v_th", "nu", "Lambda", "time"):
+            assert getattr(rebuilt, name) == getattr(state, name)
+        for name in ("z_plus", "z_minus", "g"):
+            assert jnp.array_equal(getattr(rebuilt, name), getattr(state, name))
 
-        # Check aux_data contains static fields
-        M, beta_i, v_th, nu, Lambda, time = aux_data
-        assert M == 5
-        assert beta_i == 1.0
-        assert v_th == 1.0
-        assert nu == 0.01
-        assert time == 0.0
+    def test_jit_over_a_state_traces_once_across_times(self):
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        state = initialize_alfven_wave(grid=grid, M=2, amplitude=0.1)
+        traces = []
 
-        # Unflatten and verify roundtrip
-        state_reconstructed = _krmhd_state_unflatten(aux_data, children)
-        assert state_reconstructed.M == state.M
-        assert state_reconstructed.beta_i == state.beta_i
-        assert state_reconstructed.time == state.time
-        assert jnp.allclose(state_reconstructed.z_plus, state.z_plus)
-        assert jnp.allclose(state_reconstructed.z_minus, state.z_minus)
-        assert jnp.allclose(state_reconstructed.g, state.g)
+        @jax.jit
+        def energy_plus_time(s):
+            traces.append(None)
+            return jnp.sum(jnp.abs(s.z_plus) ** 2) + s.time
+
+        results = [energy_plus_time(state.model_copy(update={"time": t})) for t in (0.0, 0.5, 1.0)]
+        assert len(traces) == 1
+        assert float(results[2] - results[0]) == pytest.approx(1.0)
 
     def test_krmhd_state_tree_map(self):
         """Test that jax.tree_map works on KRMHDState."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1701,9 +1656,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1728,9 +1683,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=5,
             beta_i=1.0,
@@ -1753,9 +1708,9 @@ class TestKRMHDStatePytree:
         def create_state(amp):
             return initialize_alfven_wave(
                 grid=grid,
-                kx_mode=1.0,
-                ky_mode=0.0,
-                kz_mode=2.0,
+                kx=1.0,
+                ky=0.0,
+                kz=2.0,
                 amplitude=amp,
                 M=3,
                 beta_i=1.0,
@@ -1817,9 +1772,9 @@ class TestKRMHDStatePytree:
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16)
         state = initialize_alfven_wave(
             grid=grid,
-            kx_mode=1.0,
-            ky_mode=0.0,
-            kz_mode=2.0,
+            kx=1.0,
+            ky=0.0,
+            kz=2.0,
             amplitude=0.1,
             M=3,
             beta_i=1.0,

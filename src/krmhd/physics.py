@@ -25,6 +25,7 @@ from krmhd.spectral import (
     enforce_hermitian,
     irfftn_batched,
     _rfft_paired_planes,
+    rfft_weights,
 )
 from krmhd.hermite import advance_in_place, compute_streaming_matrix, scratch_like, vary_like
 
@@ -106,28 +107,17 @@ G_RHS_IN_PLACE_GROUP = 8
 
 
 def _krmhd_state_flatten(state: KRMHDState):
-    """Aux data: M, beta_i, v_th, nu, Lambda, time. Aux data is static, so a new
-    value of any of them retraces a jitted function of the state.
-    """
-    children = (state.z_plus, state.z_minus, state.g, state.grid)
-    aux_data = (state.M, state.beta_i, state.v_th, state.nu, state.Lambda, state.time)
+    children = (state.z_plus, state.z_minus, state.g, state.grid, state.time)
+    aux_data = (state.M, state.beta_i, state.v_th, state.nu, state.Lambda)
     return children, aux_data
 
 
 def _krmhd_state_unflatten(aux_data, children):
-    M, beta_i, v_th, nu, Lambda, time = aux_data
-    z_plus, z_minus, g, grid = children
-    return KRMHDState(
-        z_plus=z_plus,
-        z_minus=z_minus,
-        g=g,
-        M=M,
-        beta_i=beta_i,
-        v_th=v_th,
-        nu=nu,
-        Lambda=Lambda,
-        time=time,
-        grid=grid,
+    M, beta_i, v_th, nu, Lambda = aux_data
+    z_plus, z_minus, g, grid, time = children
+    return KRMHDState.model_construct(
+        z_plus=z_plus, z_minus=z_minus, g=g, M=M, beta_i=beta_i, v_th=v_th, nu=nu,
+        Lambda=Lambda, time=time, grid=grid,
     )
 
 
@@ -529,7 +519,7 @@ def g_rhs(
 def initialize_hermite_moments(
     grid: SpectralGrid3D,
     M: int,
-    v_th: float = 1.0,
+    *,
     perturbation_amplitude: float = 0.0,
     seed: int = 42,
 ) -> Array:
@@ -539,7 +529,7 @@ def initialize_hermite_moments(
     real-space Gaussian noise of standard deviation perturbation_amplitude,
     projected onto the 2/3 band. The noise is drawn and selected with jnp.where
     whatever the amplitude, so the function vmaps over perturbation_amplitude
-    and seed (Issue #83). v_th is unused.
+    and seed (Issue #83).
     """
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1, M + 1)
 
@@ -563,12 +553,21 @@ def initialize_hermite_moments(
     return g
 
 
+def _add_mode_and_partner(field: Array, index: tuple, value: complex, Nx: int) -> Array:
+    iz, iy, ix = index
+    Nz, Ny = field.shape[:2]
+    partner = ((Nz - iz) % Nz, (Ny - iy) % Ny, ix)
+    paired = (ix == 0) | (ix == Nx // 2)
+    field = field.at[index].add(value)
+    return field.at[partner].add(jnp.where(paired, jnp.conj(value), 0.0))
+
+
 def initialize_alfven_wave(
     grid: SpectralGrid3D,
     M: int,
-    kx_mode: float = 1.0,
-    ky_mode: float = 0.0,
-    kz_mode: float = 1.0,
+    kx: float = 1.0,
+    ky: float = 0.0,
+    kz: float = 1.0,
     amplitude: float = 0.1,
     v_th: float = 1.0,
     beta_i: float = 1.0,
@@ -577,33 +576,26 @@ def initialize_alfven_wave(
 ) -> KRMHDState:
     """Single Fourier mode for linear validation: φ̂ = i·amplitude, Â∥ = amplitude.
 
-    The mode sits at the grid wavenumber nearest (kx_mode, ky_mode, kz_mode);
-    these are wavenumbers, not mode numbers. φ and A∥ in quadrature give
+    The mode sits at the grid wavenumber nearest (kx, ky, kz); these are
+    wavenumbers, not mode numbers. φ and A∥ in quadrature give
     |ξ̂⁺| = |ξ̂⁻|. g is initialize_hermite_moments with g_1 noise of 0.01·amplitude.
 
     A mode on the kx=0 (or Nyquist) plane is stored together with its conjugate
     partner (kx, -ky, -kz), so it has the real-space amplitude and energy of a
     kx > 0 mode of equal amplitude (Issue #165).
     """
-    phi = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-    A_parallel = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=jnp.complex64)
-
-    ikx = jnp.argmin(jnp.abs(grid.kx - kx_mode))
-    iky = jnp.argmin(jnp.abs(grid.ky - ky_mode))
-    ikz = jnp.argmin(jnp.abs(grid.kz - kz_mode))
-
-    phi = phi.at[ikz, iky, ikx].set(amplitude * 1.0j)
-    A_parallel = A_parallel.at[ikz, iky, ikx].set(amplitude * 1.0)
-
-    on_paired_plane = (ikx == 0) | ((grid.Nx % 2 == 0) & (ikx == grid.Nx // 2))
-    phi = jnp.where(on_paired_plane, 2.0 * enforce_hermitian(phi, grid.Nx), phi)
-    A_parallel = jnp.where(
-        on_paired_plane, 2.0 * enforce_hermitian(A_parallel, grid.Nx), A_parallel
+    zeros = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=complex)
+    index = (
+        jnp.argmin(jnp.abs(grid.kz - kz)),
+        jnp.argmin(jnp.abs(grid.ky - ky)),
+        jnp.argmin(jnp.abs(grid.kx - kx)),
     )
+    phi = _add_mode_and_partner(zeros, index, amplitude * 1.0j, grid.Nx)
+    A_parallel = _add_mode_and_partner(zeros, index, amplitude * 1.0, grid.Nx)
 
     z_plus, z_minus = physical_to_elsasser(phi, A_parallel)
 
-    g = initialize_hermite_moments(grid, M, v_th, perturbation_amplitude=0.01 * amplitude)
+    g = initialize_hermite_moments(grid, M, perturbation_amplitude=0.01 * amplitude)
 
     return KRMHDState(
         z_plus=z_plus,
@@ -700,11 +692,7 @@ def initialize_random_spectrum(
 
     g_key = jax.random.fold_in(jax.random.PRNGKey(seed), 1)
     g_seed = int(jax.random.randint(g_key, (), 0, 2**31 - 1))
-    g = initialize_hermite_moments(
-        grid, M, v_th,
-        perturbation_amplitude=g_perturbation_amplitude,
-        seed=g_seed,
-    )
+    g = initialize_hermite_moments(grid, M, perturbation_amplitude=g_perturbation_amplitude, seed=g_seed)
 
     return KRMHDState(
         z_plus=z_plus,
@@ -735,33 +723,12 @@ def energy(state: KRMHDState) -> Dict[str, float]:
     diagnostics.hermite_moment_energy.
     """
     grid = state.grid
+    norm_factor = 1.0 / (grid.Nx * grid.Ny)
+    k_perp_squared = grid.kx[jnp.newaxis, jnp.newaxis, :]**2 + grid.ky[jnp.newaxis, :, jnp.newaxis]**2
+    weights = rfft_weights(grid.Nx)
 
-    Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-    N_perp = Nx * Ny
-    norm_factor = 1.0 / N_perp
-
-    kx_3d = grid.kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = grid.ky[jnp.newaxis, :, jnp.newaxis]
-
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == Nx // 2) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)  # All other positive kx values
-
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    phi_3d = 0.5 * (state.z_plus + state.z_minus)  # Shape: (Nz, Ny, Nx//2+1)
-    A_par_3d = 0.5 * (state.z_plus - state.z_minus)
-
-    phi_grad_squared = k_perp_squared * jnp.abs(phi_3d) ** 2
-    A_par_grad_squared = k_perp_squared * jnp.abs(A_par_3d) ** 2
-
-    E_kinetic = 0.5 * norm_factor * (
-        jnp.sum(jnp.where(kx_middle, 2.0 * phi_grad_squared, phi_grad_squared))
-    ).real
-    E_magnetic = 0.5 * norm_factor * (
-        jnp.sum(jnp.where(kx_middle, 2.0 * A_par_grad_squared, A_par_grad_squared))
-    ).real
-
+    E_kinetic = 0.5 * norm_factor * jnp.sum(weights * (k_perp_squared * jnp.abs(state.phi) ** 2))
+    E_magnetic = 0.5 * norm_factor * jnp.sum(weights * (k_perp_squared * jnp.abs(state.A_parallel) ** 2))
     E_total = E_magnetic + E_kinetic
 
     return {
@@ -774,7 +741,7 @@ def energy(state: KRMHDState) -> Dict[str, float]:
 def initialize_orszag_tang(
     grid: SpectralGrid3D,
     M: int = 0,
-    B0: float = None,
+    *,
     v_th: float = 1.0,
     beta_i: float = 1.0,
     nu: float = 0.0,
@@ -788,24 +755,13 @@ def initialize_orszag_tang(
     with kx = 2π/Lx and ky = 2π/Ly. The Fourier coefficients are the original
     GANDALF's (init_func.cu:111-141) times Nx, so energy() gives E_total = 4
     (thesis Fig. 3.1) when Nx = Ny and Lx = Ly = 2π; the real-space fields are
-    the ones above divided by Ny·Nz. B0 is unused: A∥ has the thesis amplitude.
+    the ones above divided by Ny·Nz.
 
     g = 0, the fluid limit. The modes are not dealiased; they lie inside the 2/3
     band once Nx ≥ 8 and Ny ≥ 4.
 
     Reference: Orszag & Tang (1979) J. Fluid Mech. 90:129.
     """
-    if B0 is None:
-        B0 = 1.0 / jnp.sqrt(4 * jnp.pi)
-
-    x = jnp.linspace(0, grid.Lx, grid.Nx, endpoint=False)
-    y = jnp.linspace(0, grid.Ly, grid.Ny, endpoint=False)
-    z = jnp.linspace(-grid.Lz / 2, grid.Lz / 2, grid.Nz, endpoint=False)
-    Z, Y, X = jnp.meshgrid(z, y, x, indexing="ij")
-
-    kx = 2 * jnp.pi / grid.Lx  # Fundamental wavenumber in x
-    ky = 2 * jnp.pi / grid.Ly  # Fundamental wavenumber in y
-
     z_plus_k = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=complex)
     z_minus_k = jnp.zeros((grid.Nz, grid.Ny, grid.Nx // 2 + 1), dtype=complex)
 

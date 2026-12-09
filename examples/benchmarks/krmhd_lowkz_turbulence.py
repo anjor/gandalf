@@ -84,7 +84,7 @@ def main():
     # Initialize
     grid = SpectralGrid3D.create(Nx=N, Ny=N, Nz=N, Lx=Lx, Ly=Ly, Lz=Lz)
     state = initialize_alfven_wave(
-        grid, M=M, kz_mode=1, amplitude=0.001, beta_i=beta_i
+        grid, M=M, kz=1, amplitude=0.001, beta_i=beta_i
     )
     key = jax.random.PRNGKey(42)
 

@@ -296,6 +296,16 @@ def test_jit_compilation():
 class TestStreamingMatrix:
     """Test Hermite streaming matrix construction and eigendecomposition."""
 
+    def test_editing_the_returned_matrix_cannot_change_later_calls(self):
+        from krmhd.hermite import compute_streaming_matrix
+
+        T = compute_streaming_matrix(4, 2.0)
+        try:
+            T[0, 1] = 99.0
+        except ValueError:
+            pass
+        assert compute_streaming_matrix(4, 2.0)[0, 1] == 0.5 ** 0.5
+
     def test_streaming_matrix_shape(self):
         """Streaming matrix should be (M+1) x (M+1)."""
         from krmhd.hermite import compute_streaming_matrix
@@ -656,5 +666,8 @@ class TestAdvanceInPlace:
     @pytest.mark.parametrize("hermite_in_place, expected", [(True, True), (False, False)],
                              indirect=["hermite_in_place"])
     def test_an_entry_count_forces_the_path_on_any_device(self, monkeypatch, hermite_in_place, expected):
-        hermite = self._with_device(monkeypatch, self._Device("gpu", 60 * 2**30))
-        assert hermite.advance_in_place(jnp.zeros((4, 4, 3, 9), jnp.complex64)) is expected
+        hermite = self._with_device(monkeypatch, self._Device("gpu", 60 * 2**30 if expected else 2**10))
+        g = jnp.zeros((4, 4, 3, 9), jnp.complex64)
+        assert hermite.advance_in_place(g) is expected
+        monkeypatch.setattr(hermite, "HERMITE_IN_PLACE_ENTRIES", None)
+        assert hermite.advance_in_place(g) is not expected

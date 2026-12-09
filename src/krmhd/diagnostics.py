@@ -14,7 +14,7 @@ energy_spectrum_parallel is per kz mode: Σ E = E_total.
 References: Boldyrev (2006) PRL 96:115002; Schekochihin et al. (2009) ApJS 182:310.
 """
 
-from typing import Optional, Tuple, Dict, List
+from typing import Dict, List, Literal, Optional, Tuple
 from dataclasses import dataclass, field
 from functools import partial
 import warnings
@@ -33,12 +33,39 @@ from krmhd.spectral import (
     rfftn_inverse,
     derivative_x,
     derivative_y,
+    rfft_weights,
 )
 
 
 B_MAGNITUDE_MIN = 1e-8
 
 FIELD_LINE_SAFETY_FACTOR = 10
+
+
+def _energy_density(state: KRMHDState, part: Literal["kinetic", "magnetic", "total"] = "total") -> Array:
+    grid = state.grid
+    k_perp_squared = grid.kx[jnp.newaxis, jnp.newaxis, :]**2 + grid.ky[jnp.newaxis, :, jnp.newaxis]**2
+    phi = (state.z_plus + state.z_minus) / 2.0
+    A_parallel = (state.z_plus - state.z_minus) / 2.0
+    if part == "kinetic":
+        squared = jnp.abs(phi)**2
+    elif part == "magnetic":
+        squared = jnp.abs(A_parallel)**2
+    else:
+        squared = jnp.abs(phi)**2 + jnp.abs(A_parallel)**2
+    return 0.5 * k_perp_squared * squared * rfft_weights(grid.Nx)
+
+
+def _binned_density(
+    energy_density: Array, k: Array, k_max: Array, n_bins: int, grid: SpectralGrid3D
+) -> Tuple[Array, Array]:
+    k_bins = jnp.linspace(0, k_max, n_bins + 1)
+    k_centers = 0.5 * (k_bins[:-1] + k_bins[1:])
+    k_indices = jnp.digitize(jnp.broadcast_to(k, energy_density.shape).flatten(), k_bins) - 1
+    k_indices = jnp.clip(k_indices, 0, n_bins - 1)
+    E_k = segment_sum(energy_density.flatten(), k_indices, num_segments=n_bins)
+    dk = jnp.maximum(k_bins[1] - k_bins[0], 1e-10)
+    return k_centers, E_k / (grid.Nx * grid.Ny * dk)
 
 
 @partial(jax.jit, static_argnames=('n_bins',))
@@ -53,47 +80,24 @@ def energy_spectrum_1d(
     the normalization). n_bins is static under jit.
     """
     grid = state.grid
-    if n_bins is None:
-        n_bins = grid.Nx // 2
+    k_mag = jnp.sqrt(
+        grid.kx[jnp.newaxis, jnp.newaxis, :]**2
+        + grid.ky[jnp.newaxis, :, jnp.newaxis]**2
+        + grid.kz[:, jnp.newaxis, jnp.newaxis]**2
+    )
+    k_max = jnp.sqrt(grid.kx[-1]**2 + grid.ky[grid.Ny//2]**2 + grid.kz[grid.Nz//2]**2)
+    n_bins = grid.Nx // 2 if n_bins is None else n_bins
+    return _binned_density(_energy_density(state), k_mag, k_max, n_bins, grid)
 
-    z_plus = state.z_plus
-    z_minus = state.z_minus
-    kx = grid.kx
-    ky = grid.ky
-    kz = grid.kz
-    Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
 
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # Shape: [1, 1, Nx//2+1]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # Shape: [1, Ny, 1]
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]  # Shape: [Nz, 1, 1]
-
-    k_mag = jnp.sqrt(kx_3d**2 + ky_3d**2 + kz_3d**2)
-
-    k_perp_squared = kx_3d**2 + ky_3d**2
-    phi = (z_plus + z_minus) / 2.0
-    A_parallel = (z_plus - z_minus) / 2.0
-    energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
-
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)
-    doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
-    energy_density = energy_density * doubling_factor
-
-    k_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2 + kz[Nz//2]**2)
-    k_bins = jnp.linspace(0, k_max, n_bins + 1)
-    k_centers = 0.5 * (k_bins[:-1] + k_bins[1:])
-
-    k_indices = jnp.digitize(k_mag.flatten(), k_bins) - 1
-    k_indices = jnp.clip(k_indices, 0, n_bins - 1)
-    energy_flat = energy_density.flatten()
-    E_k = segment_sum(energy_flat, k_indices, num_segments=n_bins)
-
-    N_perp = Nx * Ny
-    dk = jnp.maximum(k_bins[1] - k_bins[0], 1e-10)
-    E_k = E_k / (N_perp * dk)
-
-    return k_centers, E_k
+def _perp_spectrum(state: KRMHDState, n_bins: Optional[int], part: str) -> Tuple[Array, Array]:
+    grid = state.grid
+    n_bins = grid.Nx // 2 if n_bins is None else n_bins
+    if n_bins < 2:
+        raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
+    k_perp = jnp.sqrt(grid.kx[jnp.newaxis, jnp.newaxis, :]**2 + grid.ky[jnp.newaxis, :, jnp.newaxis]**2)
+    k_perp_max = jnp.sqrt(grid.kx[-1]**2 + grid.ky[grid.Ny//2]**2)
+    return _binned_density(_energy_density(state, part), k_perp, k_perp_max, n_bins, grid)
 
 
 @partial(jax.jit, static_argnames=('n_bins',))
@@ -110,51 +114,7 @@ def energy_spectrum_perpendicular(
     Raises:
         ValueError: n_bins < 2.
     """
-    grid = state.grid
-    if n_bins is None:
-        n_bins = grid.Nx // 2
-
-    if n_bins < 2:
-        raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
-
-    z_plus = state.z_plus
-    z_minus = state.z_minus
-    kx = grid.kx
-    ky = grid.ky
-    Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
-
-    k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
-    
-    k_perp_squared = kx_3d**2 + ky_3d**2
-    phi = (z_plus + z_minus) / 2.0
-    A_parallel = (z_plus - z_minus) / 2.0
-    energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
-    
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)
-    doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
-    energy_density = energy_density * doubling_factor
-    
-    k_perp_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2)
-    k_perp_bins = jnp.linspace(0, k_perp_max, n_bins + 1)
-    k_perp_centers = 0.5 * (k_perp_bins[:-1] + k_perp_bins[1:])
-
-    k_perp = jnp.broadcast_to(k_perp, (Nz, Ny, Nx//2+1))
-
-    k_perp_indices = jnp.digitize(k_perp.flatten(), k_perp_bins) - 1
-    k_perp_indices = jnp.clip(k_perp_indices, 0, n_bins - 1)
-    energy_flat = energy_density.flatten()
-    E_perp = segment_sum(energy_flat, k_perp_indices, num_segments=n_bins)
-
-    N_perp = Nx * Ny
-    dk = jnp.maximum(k_perp_bins[1] - k_perp_bins[0], 1e-10)
-    E_perp = E_perp / (N_perp * dk)
-    
-    return k_perp_centers, E_perp
+    return _perp_spectrum(state, n_bins, "total")
 
 
 @partial(jax.jit, static_argnames=('n_bins',))
@@ -167,50 +127,7 @@ def energy_spectrum_perpendicular_kinetic(
     Raises:
         ValueError: n_bins < 2.
     """
-    grid = state.grid
-    if n_bins is None:
-        n_bins = grid.Nx // 2
-
-    if n_bins < 2:
-        raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
-
-    z_plus = state.z_plus
-    z_minus = state.z_minus
-    kx = grid.kx
-    ky = grid.ky
-    Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
-
-    k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    phi = (z_plus + z_minus) / 2.0
-    energy_density = 0.5 * k_perp_squared * jnp.abs(phi)**2
-
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)
-    doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
-    energy_density = energy_density * doubling_factor
-
-    k_perp_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2)
-    k_perp_bins = jnp.linspace(0, k_perp_max, n_bins + 1)
-    k_perp_centers = 0.5 * (k_perp_bins[:-1] + k_perp_bins[1:])
-
-    k_perp = jnp.broadcast_to(k_perp, (Nz, Ny, Nx//2+1))
-
-    k_perp_indices = jnp.digitize(k_perp.flatten(), k_perp_bins) - 1
-    k_perp_indices = jnp.clip(k_perp_indices, 0, n_bins - 1)
-    energy_flat = energy_density.flatten()
-    E_kin_perp = segment_sum(energy_flat, k_perp_indices, num_segments=n_bins)
-
-    N_perp = Nx * Ny
-    dk_perp = jnp.maximum(k_perp_bins[1] - k_perp_bins[0], 1e-10)
-    E_kin_perp = E_kin_perp / (N_perp * dk_perp)
-
-    return k_perp_centers, E_kin_perp
+    return _perp_spectrum(state, n_bins, "kinetic")
 
 
 @partial(jax.jit, static_argnames=('n_bins',))
@@ -223,53 +140,10 @@ def energy_spectrum_perpendicular_magnetic(
     Raises:
         ValueError: n_bins < 2.
     """
-    grid = state.grid
-    if n_bins is None:
-        n_bins = grid.Nx // 2
-
-    if n_bins < 2:
-        raise ValueError(f"n_bins must be >= 2 to create valid bins, got {n_bins}")
-
-    z_plus = state.z_plus
-    z_minus = state.z_minus
-    kx = grid.kx
-    ky = grid.ky
-    Nx, Ny, Nz = grid.Nx, grid.Ny, grid.Nz
-
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
-
-    k_perp = jnp.sqrt(kx_3d**2 + ky_3d**2)
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    A_parallel = (z_plus - z_minus) / 2.0
-    energy_density = 0.5 * k_perp_squared * jnp.abs(A_parallel)**2
-
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)
-    doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
-    energy_density = energy_density * doubling_factor
-
-    k_perp_max = jnp.sqrt(kx[-1]**2 + ky[Ny//2]**2)
-    k_perp_bins = jnp.linspace(0, k_perp_max, n_bins + 1)
-    k_perp_centers = 0.5 * (k_perp_bins[:-1] + k_perp_bins[1:])
-
-    k_perp = jnp.broadcast_to(k_perp, (Nz, Ny, Nx//2+1))
-
-    k_perp_indices = jnp.digitize(k_perp.flatten(), k_perp_bins) - 1
-    k_perp_indices = jnp.clip(k_perp_indices, 0, n_bins - 1)
-    energy_flat = energy_density.flatten()
-    E_mag_perp = segment_sum(energy_flat, k_perp_indices, num_segments=n_bins)
-
-    N_perp = Nx * Ny
-    dk_perp = jnp.maximum(k_perp_bins[1] - k_perp_bins[0], 1e-10)
-    E_mag_perp = E_mag_perp / (N_perp * dk_perp)
-
-    return k_perp_centers, E_mag_perp
+    return _perp_spectrum(state, n_bins, "magnetic")
 
 
-@partial(jax.jit)
+@jax.jit
 def energy_spectrum_parallel(
     state: KRMHDState,
 ) -> Tuple[Array, Array]:
@@ -278,34 +152,8 @@ def energy_spectrum_parallel(
     Not a density: no division by Δkz, so Σ E = E_total (original GANDALF convention).
     kz is the grid's z, not the field-line k∥.
     """
-    z_plus = state.z_plus
-    z_minus = state.z_minus
     grid = state.grid
-    kx = grid.kx
-    ky = grid.ky
-    kz = grid.kz
-    Nx, Ny = grid.Nx, grid.Ny
-    
-    kx_3d = kx[jnp.newaxis, jnp.newaxis, :]  # [1, 1, Nx//2+1]
-    ky_3d = ky[jnp.newaxis, :, jnp.newaxis]  # [1, Ny, 1]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    phi = (z_plus + z_minus) / 2.0
-    A_parallel = (z_plus - z_minus) / 2.0
-    energy_density = 0.5 * k_perp_squared * (jnp.abs(phi)**2 + jnp.abs(A_parallel)**2)
-    
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)
-    doubling_factor = jnp.where(kx_middle, 2.0, 1.0)
-    energy_density = energy_density * doubling_factor
-    
-    E_parallel = jnp.sum(energy_density, axis=(1, 2))  # Sum over ky, kx
-
-    N_perp = Nx * Ny
-    E_parallel = E_parallel / N_perp
-
-    return kz, E_parallel
+    return grid.kz, jnp.sum(_energy_density(state), axis=(1, 2)) / (grid.Nx * grid.Ny)
 
 
 @dataclass
@@ -370,9 +218,7 @@ def compute_turbulence_diagnostics(
     ky = state.grid.ky  # Shape: [Ny]
     kz = state.grid.kz  # Shape: [Nz]
 
-    velocity_fourier = (state.z_plus + state.z_minus) / 2.0
-    velocity_real = rfftn_inverse(velocity_fourier, Nz, Ny, Nx)
-    max_velocity = jnp.max(jnp.abs(velocity_real))
+    max_velocity = jnp.max(jnp.abs(rfftn_inverse(state.phi, Nz, Ny, Nx)))
 
     cfl_number = max_velocity * dt / min_dx
 
@@ -383,11 +229,6 @@ def compute_turbulence_diagnostics(
 
     lap_z_plus = -(k_perp_sq + kz_3d**2) * state.z_plus
     lap_z_minus = -(k_perp_sq + kz_3d**2) * state.z_minus
-
-    z_plus_real = rfftn_inverse(state.z_plus, Nz, Ny, Nx)
-    z_minus_real = rfftn_inverse(state.z_minus, Nz, Ny, Nx)
-    lap_z_plus_real = rfftn_inverse(lap_z_plus, Nz, Ny, Nx)
-    lap_z_minus_real = rfftn_inverse(lap_z_minus, Nz, Ny, Nx)
 
     dz_plus_dx_real = rfftn_inverse(derivative_x(state.z_plus, kx), Nz, Ny, Nx)
     dz_plus_dy_real = rfftn_inverse(derivative_y(state.z_plus, ky), Nz, Ny, Nx)
@@ -414,29 +255,9 @@ def compute_turbulence_diagnostics(
     k_max_y = (2 * jnp.pi / Ly) * idx_max_y
     k_max = jnp.sqrt(k_max_x**2 + k_max_y**2)
 
-    from krmhd.physics import energy as compute_energy_components
-
-    energy_dict = compute_energy_components(state)
-    energy_total_physical = energy_dict["total"]
-
-    kx_3d = state.grid.kx[jnp.newaxis, jnp.newaxis, :]
-    ky_3d = state.grid.ky[jnp.newaxis, :, jnp.newaxis]
-    k_perp_squared = kx_3d**2 + ky_3d**2
-
-    # Elsasser → φ, A∥ gradient energy
-    phi_3d = 0.5 * (state.z_plus + state.z_minus)
-    A_par_3d = 0.5 * (state.z_plus - state.z_minus)
-    energy_density = 0.5 * k_perp_squared * (jnp.abs(phi_3d)**2 + jnp.abs(A_par_3d)**2)
-
-    kx_zero = (kx_3d == 0.0)
-    kx_nyquist = (kx_3d == kx_3d[0, 0, -1]) if (Nx % 2 == 0) else jnp.zeros_like(kx_3d, dtype=bool)
-    kx_middle = ~(kx_zero | kx_nyquist)
-    rfft_factor = jnp.where(kx_middle, 2.0, 1.0)
-
-    high_k_mask = k_perp > (k_threshold * k_max)
-
-    energy_highk_normalized = jnp.sum(jnp.where(high_k_mask, rfft_factor * energy_density, 0.0)) / (Nx * Ny)
-    energy_total_from_gradient = jnp.sum(rfft_factor * energy_density) / (Nx * Ny)
+    energy_density = _energy_density(state)
+    energy_highk_normalized = jnp.sum(jnp.where(k_perp > (k_threshold * k_max), energy_density, 0.0)) / (Nx * Ny)
+    energy_total_from_gradient = jnp.sum(energy_density) / (Nx * Ny)
 
     energy_highk_fraction = energy_highk_normalized / (energy_total_from_gradient + 1e-30)
 
@@ -468,7 +289,6 @@ def compute_turbulence_diagnostics(
 
     cb_ratio_value = float(cb_ratio_median.item() if hasattr(cb_ratio_median, 'item') else cb_ratio_median)
     if cb_ratio_value > 1e10 or jnp.isnan(cb_ratio_value):
-        import warnings
         warnings.warn(
             f"Critical balance ratio unreliable ({cb_ratio_value:.2e}): "
             f"likely too few modes in inertial range or near-zero k_parallel. "
@@ -486,7 +306,7 @@ def compute_turbulence_diagnostics(
         max_nonlinear=float(max_nonlinear.item()),
         energy_highk=float(energy_highk_fraction.item()),
         critical_balance_ratio=cb_ratio_value,  # Already converted to float and validated
-        energy_total=float(energy_total_physical),  # Use physics.energy() for consistency
+        energy_total=compute_energy(state)["total"],
     )
 
 
@@ -499,7 +319,9 @@ def spectral_pad_and_ifft(
 
     Zero-padding is ideal sinc interpolation, exact on the fine grid points for a
     band-limited field. Values are rescaled by padding_factor³ so the field keeps its
-    amplitude. Output is [Nz·p, Ny·p, Nx·p]: p³ times the memory and FFT cost.
+    amplitude. The kx Nyquist plane becomes an interior plane of the padded grid,
+    where irfftn counts it twice, so it is halved: the fine grid matches irfftn of the
+    field at the original points. Output is [Nz·p, Ny·p, Nx·p].
 
     Raises:
         ValueError: Nx, Ny or Nz < 4.
@@ -516,34 +338,15 @@ def spectral_pad_and_ifft(
     Nz_pad = Nz * padding_factor
     Ny_pad = Ny * padding_factor
     Nx_pad = Nx * padding_factor
-    Nx_pad_half = Nx_pad // 2 + 1
 
-    field_padded = jnp.zeros((Nz_pad, Ny_pad, Nx_pad_half), dtype=complex)
+    def padded_index(N: int) -> np.ndarray:
+        i = np.arange(N)
+        return np.where(i <= N // 2, i, i + N * (padding_factor - 1))
 
-    ky_pos = Ny // 2 + 1  # Number of positive ky frequencies
-    ky_neg = Ny - ky_pos  # Number of negative ky frequencies
-
-    kz_pos = Nz // 2 + 1  # Number of positive kz frequencies
-    kz_neg = Nz - kz_pos  # Number of negative kz frequencies
-
-    field_padded = field_padded.at[:kz_pos, :ky_pos, :Nx_half].set(
-        field_fourier[:kz_pos, :ky_pos, :]
+    field_padded = jnp.zeros((Nz_pad, Ny_pad, Nx_pad // 2 + 1), dtype=complex)
+    field_padded = field_padded.at[np.ix_(padded_index(Nz), padded_index(Ny), np.arange(Nx_half))].set(
+        field_fourier.at[:, :, -1].multiply(0.5)
     )
-
-    if ky_neg > 0:
-        field_padded = field_padded.at[:kz_pos, -ky_neg:, :Nx_half].set(
-            field_fourier[:kz_pos, -ky_neg:, :]
-        )
-
-    if kz_neg > 0:
-        field_padded = field_padded.at[-kz_neg:, :ky_pos, :Nx_half].set(
-            field_fourier[-kz_neg:, :ky_pos, :]
-        )
-
-    if kz_neg > 0 and ky_neg > 0:
-        field_padded = field_padded.at[-kz_neg:, -ky_neg:, :Nx_half].set(
-            field_fourier[-kz_neg:, -ky_neg:, :]
-        )
 
     # irfftn divides by N_pad, not N, so rescale by padding_factor³ = N_pad/N.
     field_real_fine = jnp.fft.irfftn(field_padded, s=(Nz_pad, Ny_pad, Nx_pad))
@@ -992,8 +795,6 @@ def plot_parallel_spectrum_comparison(
 
     The field-line k∥ spectrum is not implemented, so both panels show E(kz).
     """
-    grid = state.grid
-
     kz, E_kz = energy_spectrum_parallel(state)  # This is actually E(kz)
 
     k_parallel = kz
@@ -1098,55 +899,12 @@ def hermite_flux(state: KRMHDState) -> Array:
     return flux
 
 
-def _compute_rfft_weighted_energy(
-    field_squared: Array,
-    mask: Optional[Array],
-    grid: SpectralGrid3D,
-    sum_axes: tuple,
-) -> Array:
-    """Sum field_squared over sum_axes and the kx axis (axis 2) with rfft mode weights.
-
-    kx = 0 and the even-Nx Nyquist plane count once, other kx twice. mask, if given,
-    multiplies field_squared first. sum_axes must not include axis 2.
-    """
-    if mask is not None:
-        field_squared = field_squared * mask
-
-    kx_axis = 2
-
-    assert field_squared.ndim >= 3, \
-        f"Expected at least 3D array for rfft weighting, got {field_squared.ndim}D"
-
-    energy_kx0 = jnp.sum(
-        jnp.take(field_squared, 0, axis=kx_axis),
-        axis=sum_axes
+def _rfft_weighted_sum(field_squared: Array) -> Array:
+    return (
+        jnp.sum(field_squared[:, :, 0], axis=(0, 1))
+        + 2.0 * jnp.sum(field_squared[:, :, 1:-1], axis=(0, 1, 2))
+        + jnp.sum(field_squared[:, :, -1], axis=(0, 1))
     )
-
-    if grid.Nx % 2 == 0:
-        energy_kx_nyquist = jnp.sum(
-            jnp.take(field_squared, -1, axis=kx_axis),
-            axis=sum_axes
-        )
-
-        slices = [slice(None)] * field_squared.ndim
-        slices[kx_axis] = slice(1, -1)
-        field_squared_middle = field_squared[tuple(slices)]
-
-        sum_axes_with_kx = tuple(ax if ax < kx_axis else ax for ax in sum_axes) + (kx_axis,)
-        energy_kx_pos = jnp.sum(field_squared_middle, axis=sum_axes_with_kx)
-
-        energy = energy_kx0 + 2.0 * energy_kx_pos + energy_kx_nyquist
-    else:
-        slices = [slice(None)] * field_squared.ndim
-        slices[kx_axis] = slice(1, None)
-        field_squared_pos = field_squared[tuple(slices)]
-
-        sum_axes_with_kx = tuple(ax if ax < kx_axis else ax for ax in sum_axes) + (kx_axis,)
-        energy_kx_pos = jnp.sum(field_squared_pos, axis=sum_axes_with_kx)
-
-        energy = energy_kx0 + 2.0 * energy_kx_pos
-
-    return energy
 
 
 def hermite_moment_energy(state: KRMHDState, account_for_rfft: bool = True) -> Array:
@@ -1154,26 +912,11 @@ def hermite_moment_energy(state: KRMHDState, account_for_rfft: bool = True) -> A
 
     This is not the conserved free energy. For finite Λ, T[1,0] carries the (1 - 1/Λ)
     factor, so Σₘ Eₘ is not conserved by streaming; use hermite_free_energy for
-    budgets. account_for_rfft=False skips the rfft weights (see
-    _compute_rfft_weighted_energy). A converged truncation has E_M ≪ E_0.
+    budgets. account_for_rfft=False skips the rfft weights (kx = 0 and Nyquist once,
+    other kx twice).
     """
-    M = state.M
-    g = state.g  # Shape: [Nz, Ny, Nx//2+1, M+1]
-    grid = state.grid
-
-    g_squared = jnp.abs(g) ** 2  # Shape: [Nz, Ny, Nx//2+1, M+1]
-
-    if account_for_rfft:
-        energy = _compute_rfft_weighted_energy(
-            g_squared,
-            mask=None,  # No mask - sum all modes
-            grid=grid,
-            sum_axes=(0, 1),  # Sum over z, y (keep moment axis)
-        )
-    else:
-        energy = jnp.sum(g_squared, axis=(0, 1, 2))  # Shape: [M+1]
-
-    return energy
+    g_squared = jnp.abs(state.g) ** 2
+    return _rfft_weighted_sum(g_squared) if account_for_rfft else jnp.sum(g_squared, axis=(0, 1, 2))
 
 
 def hermite_free_energy(
@@ -1240,6 +983,17 @@ def hermite_free_energy(
     return float(w0 * E_m[0] + jnp.sum(w_tail * E_m[1:]))
 
 
+def _flux_signed_energy(state: KRMHDState, m: int, account_for_rfft: bool, mixing: bool) -> float:
+    if m >= state.M:
+        raise ValueError(f"Moment index m={m} must be < M={state.M}")
+    flux_m = hermite_flux(state)[:, :, :, m]
+    selected = flux_m > 0.0 if mixing else flux_m < 0.0
+    g_m_squared = jnp.abs(state.g[:, :, :, m]) ** 2
+    if account_for_rfft:
+        return float(_rfft_weighted_sum((g_m_squared * selected)[..., jnp.newaxis])[0])
+    return float(jnp.sum(g_m_squared * selected))
+
+
 def phase_mixing_energy(state: KRMHDState, m: int, account_for_rfft: bool = True) -> float:
     """Σₖ |gₘ,ₖ|² over the modes whose hermite_flux F_{m+½,k} > 0 (phase mixing, m → m+1).
 
@@ -1249,32 +1003,7 @@ def phase_mixing_energy(state: KRMHDState, m: int, account_for_rfft: bool = True
     Raises:
         ValueError: m >= M.
     """
-    if m >= state.M:
-        raise ValueError(f"Moment index m={m} must be < M={state.M}")
-
-    flux = hermite_flux(state)  # Shape: [Nz, Ny, Nx//2+1, M]
-    flux_m = flux[:, :, :, m]   # Shape: [Nz, Ny, Nx//2+1]
-
-    mixing_mask = flux_m > 0.0  # Boolean mask: [Nz, Ny, Nx//2+1]
-
-    g_m = state.g[:, :, :, m]  # Shape: [Nz, Ny, Nx//2+1]
-    g_m_squared = jnp.abs(g_m) ** 2
-
-    if account_for_rfft:
-        g_m_squared_4d = g_m_squared[:, :, :, jnp.newaxis]
-        mixing_mask_4d = mixing_mask[:, :, :, jnp.newaxis]
-
-        energy_array = _compute_rfft_weighted_energy(
-            g_m_squared_4d,
-            mask=mixing_mask_4d,
-            grid=state.grid,
-            sum_axes=(0, 1),  # Sum over z, y (keep dummy moment axis)
-        )
-        E_mixing = float(energy_array[0])
-    else:
-        E_mixing = float(jnp.sum(g_m_squared * mixing_mask))
-
-    return E_mixing
+    return _flux_signed_energy(state, m, account_for_rfft, mixing=True)
 
 
 def phase_unmixing_energy(state: KRMHDState, m: int, account_for_rfft: bool = True) -> float:
@@ -1287,29 +1016,4 @@ def phase_unmixing_energy(state: KRMHDState, m: int, account_for_rfft: bool = Tr
     Raises:
         ValueError: m >= M.
     """
-    if m >= state.M:
-        raise ValueError(f"Moment index m={m} must be < M={state.M}")
-
-    flux = hermite_flux(state)  # Shape: [Nz, Ny, Nx//2+1, M]
-    flux_m = flux[:, :, :, m]   # Shape: [Nz, Ny, Nx//2+1]
-
-    unmixing_mask = flux_m < 0.0  # Boolean mask: [Nz, Ny, Nx//2+1]
-
-    g_m = state.g[:, :, :, m]  # Shape: [Nz, Ny, Nx//2+1]
-    g_m_squared = jnp.abs(g_m) ** 2
-
-    if account_for_rfft:
-        g_m_squared_4d = g_m_squared[:, :, :, jnp.newaxis]
-        unmixing_mask_4d = unmixing_mask[:, :, :, jnp.newaxis]
-
-        energy_array = _compute_rfft_weighted_energy(
-            g_m_squared_4d,
-            mask=unmixing_mask_4d,
-            grid=state.grid,
-            sum_axes=(0, 1),  # Sum over z, y (keep dummy moment axis)
-        )
-        E_unmixing = float(energy_array[0])
-    else:
-        E_unmixing = float(jnp.sum(g_m_squared * unmixing_mask))
-
-    return E_unmixing
+    return _flux_signed_energy(state, m, account_for_rfft, mixing=False)

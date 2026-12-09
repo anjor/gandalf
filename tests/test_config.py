@@ -16,7 +16,9 @@ import yaml
 from krmhd.config import (
     GridConfig,
     PhysicsConfig,
-    InitialConditionConfig,
+    RandomSpectrumIC,
+    AlfvenWaveIC,
+    ZeroIC,
     ForcingConfig,
     TimeIntegrationConfig,
     IOConfig,
@@ -178,19 +180,23 @@ class TestPhysicsConfig:
 
 
 class TestInitialConditionConfig:
-    """Tests for InitialConditionConfig model."""
-
     def test_default_random_spectrum(self):
         """Test default random spectrum IC."""
-        config = InitialConditionConfig()
+        config = SimulationConfig().initial_condition
         assert config.type == "random_spectrum"
         assert config.amplitude == 1.0
         assert config.M == 20
 
+    def test_mapping_is_keyed_on_type(self):
+        ic = SimulationConfig(initial_condition={"type": "alfven_wave", "k_wave": [1, 0, 2]}).initial_condition
+        assert isinstance(ic, AlfvenWaveIC) and ic.k_wave == [1.0, 0.0, 2.0]
+        assert isinstance(SimulationConfig(initial_condition={"M": 4}).initial_condition, RandomSpectrumIC)
+        with pytest.raises(Exception):
+            SimulationConfig(initial_condition={"type": "kinetic_alfven_wave"})
+
     def test_alfven_wave_ic(self):
         """Test Alfvén wave IC configuration."""
-        config = InitialConditionConfig(
-            type="alfven_wave",
+        config = AlfvenWaveIC(
             k_wave=[1.0, 0.0, 2.0],
             amplitude=0.1
         )
@@ -201,7 +207,7 @@ class TestInitialConditionConfig:
     def test_k_wave_validation(self):
         """Test k_wave must have 3 components."""
         with pytest.raises(Exception):
-            InitialConditionConfig(k_wave=[1.0, 2.0])  # Only 2 components
+            AlfvenWaveIC(k_wave=[1.0, 2.0])
 
 
 class TestForcingConfig:
@@ -288,7 +294,7 @@ class TestSimulationConfig:
         assert config.name == "krmhd_simulation"
         assert isinstance(config.grid, GridConfig)
         assert isinstance(config.physics, PhysicsConfig)
-        assert isinstance(config.initial_condition, InitialConditionConfig)
+        assert isinstance(config.initial_condition, RandomSpectrumIC)
         assert isinstance(config.forcing, ForcingConfig)
         assert isinstance(config.time_integration, TimeIntegrationConfig)
         assert isinstance(config.io, IOConfig)
@@ -349,8 +355,7 @@ class TestSimulationConfig:
         """Test random spectrum state creation."""
         config = SimulationConfig(
             grid=GridConfig(Nx=32, Ny=32, Nz=16),
-            initial_condition=InitialConditionConfig(
-                type="random_spectrum",
+            initial_condition=RandomSpectrumIC(
                 M=10
             )
         )
@@ -364,8 +369,7 @@ class TestSimulationConfig:
         """Test Alfvén wave state creation."""
         config = SimulationConfig(
             grid=GridConfig(Nx=32, Ny=32, Nz=16),
-            initial_condition=InitialConditionConfig(
-                type="alfven_wave",
+            initial_condition=AlfvenWaveIC(
                 k_wave=[0.0, 0.0, 1.0],
                 amplitude=0.1,
                 M=10
@@ -381,8 +385,7 @@ class TestSimulationConfig:
         """Test zero state creation."""
         config = SimulationConfig(
             grid=GridConfig(Nx=32, Ny=32, Nz=16),
-            initial_condition=InitialConditionConfig(
-                type="zero",
+            initial_condition=ZeroIC(
                 M=10
             )
         )

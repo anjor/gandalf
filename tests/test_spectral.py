@@ -115,6 +115,13 @@ class TestDealiasMaskAliasFree:
     |k| <= (2/3)·k_Nyquist kept |n| = N/3 when 3 divides N.
     """
 
+    @pytest.mark.parametrize("N", [1, 2, 5, 7, 24])
+    def test_keep_mask_matches_fftfreq_mode_numbers(self, N):
+        from krmhd.spectral import _dealias_keep_1d
+
+        n = np.rint(np.fft.fftfreq(N) * N)
+        np.testing.assert_array_equal(np.asarray(_dealias_keep_1d(N)), 3 * np.abs(n) < N)
+
     @pytest.mark.parametrize("N", [24, 32, 48])
     @pytest.mark.parametrize("L", [2 * jnp.pi, 1.0])
     def test_retained_set_is_3n_less_than_N(self, N, L):
