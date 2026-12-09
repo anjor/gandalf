@@ -1,39 +1,16 @@
-"""
-Hermite basis functions for kinetic velocity-space representation.
+"""Orthonormal Hermite functions for the v∥ expansion of the ion compressive distribution G±.
 
-This module implements orthonormal Hermite functions (quantum harmonic oscillator
-eigenfunctions) for expanding the ion compressive distribution G± of KRMHD in
-parallel velocity:
+    g(v∥) = Σ_m g_m · ψ_m(v∥/v_th),   ψ_m(v) = N_m · H_m(v) · exp(-v²/2),
+    N_m = 1/√(2^m · m! · √π),         ∫ ψ_m ψ_n dv = δ_mn
 
-    g(v∥) = Σ_m g_m · ψ_m(v∥/v_th)
-
-where ψ_m(v) = N_m · H_m(v) · exp(-v²/2) are orthonormal Hermite functions.
-
-The orthonormality condition is:
-    ∫ ψ_m(v) · ψ_n(v) dv = δ_{mn}
-
-This differs from bare Hermite polynomials H_m(v) which satisfy:
-    ∫ H_m(v) · H_n(v) · exp(-v²) dv = √π · 2^m · m! · δ_{mn}
-
-Key functions:
-- hermite_polynomial: Evaluate physicist's Hermite polynomial H_m(v)
-- hermite_normalization: Compute N_m = 1/√(2^m·m!·√π) for orthonormal basis
-- hermite_basis_function: Evaluate ψ_m(v) = N_m · H_m(v) · exp(-v²/2)
-
-All functions are JIT-compiled for performance and use JAX arrays for
-automatic differentiation compatibility.
-
-Physical context (Thesis §2.2, Eq 2.1):
-The Hermite representation captures Landau damping and phase mixing in
-velocity space, essential for kinetic plasma physics. The orthonormal basis
-ensures proper treatment of the thermal distribution and enables efficient
-moment truncation.
+H_m are the physicist's Hermite polynomials, ∫ H_m H_n exp(-v²) dv =
+√π · 2^m · m! · δ_mn (Thesis §2.2, Eq 2.1).
 
 Normalization: v = v∥/v_th with v_th = √(2T_i/m_i), so the Maxwellian weight is
-exp(-v∥²/v_th²) = exp(-v²). Each ψ_m carries half of it, exp(-v²/2). The
-streaming coefficients √((m+1)/2), √(m/2) in physics.g_rhs follow from
-v·H_m = H_{m+1}/2 + m·H_{m-1} in this normalization. The least-damped
-eigenvalue of the hierarchy then converges to the root of Λ = 1 + ζZ(ζ).
+exp(-v∥²/v_th²) = exp(-v²) and each ψ_m carries half of it. The streaming
+coefficients √((m+1)/2), √(m/2) in physics.g_rhs follow from
+v·H_m = H_{m+1}/2 + m·H_{m-1}. The least-damped eigenvalue of the hierarchy
+then converges to the root of Λ = 1 + ζZ(ζ).
 """
 
 from functools import lru_cache, partial
@@ -46,33 +23,7 @@ from jax import Array
 
 @jax.jit
 def hermite_normalization(m: int) -> Array:
-    """
-    Compute normalization constant for orthonormal Hermite functions.
-
-    Returns 1/√(2^m · m! · √π) for Hermite functions ψ_m = N_m·H_m(v)·exp(-v²/2)
-    (half of the Maxwellian weight exp(-v²), v = v∥/v_th, v_th = √(2T_i/m_i)).
-
-    These are the standard quantum harmonic oscillator wavefunctions and satisfy:
-        ∫ ψ_m(v) · ψ_n(v) dv = δ_{mn}
-
-    where ψ_m(v) = N_m · H_m(v) · exp(-v²/2)
-
-    Uses log-gamma for numerical stability.
-
-    Args:
-        m: Hermite function order (must be non-negative)
-
-    Returns:
-        Normalization constant 1/√(2^m · m! · √π) as a JAX scalar Array
-
-    Example:
-        >>> hermite_normalization(0)
-        Array(0.751125..., dtype=float32)  # 1/π^(1/4)
-        >>> hermite_normalization(1)
-        Array(0.531126..., dtype=float32)  # 1/(√2 · π^(1/4))
-    """
-    # N_m = 1 / √(2^m · m! · √π)
-    # log(N_m) = -0.5 * [m·ln(2) + ln(m!) + 0.5·ln(π)]
+    """N_m = 1/√(2^m · m! · √π), computed through log-gamma for stability."""
     log_norm = -0.5 * (
         m * jnp.log(2.0) +
         jax.scipy.special.gammaln(m + 1) +
@@ -83,42 +34,19 @@ def hermite_normalization(m: int) -> Array:
 
 @partial(jax.jit, static_argnames=['m'])
 def hermite_polynomial(m: int, v: Array) -> Array:
-    """
-    Evaluate Hermite polynomial H_m(v) using recurrence relation.
-
-    Uses the physicist's definition with recurrence:
-        H_0(v) = 1
-        H_1(v) = 2v
-        H_{m+1}(v) = 2v·H_m(v) - 2m·H_{m-1}(v)
-
-    Implementation uses jax.lax.fori_loop for efficient JIT compilation.
-
-    Args:
-        m: Polynomial order (non-negative integer)
-        v: Velocity values (can be scalar or array)
-
-    Returns:
-        H_m(v) evaluated at input velocities (same shape as v)
+    """Physicist's H_m(v) by H_0 = 1, H_1 = 2v, H_{m+1} = 2v·H_m - 2m·H_{m-1}.
 
     Raises:
-        ValueError: If m < 0
-
-    Example:
-        >>> v = jnp.linspace(-2, 2, 5)
-        >>> hermite_polynomial(0, v)  # All ones
-        >>> hermite_polynomial(1, v)  # 2v
-        >>> hermite_polynomial(2, v)  # 4v² - 2
+        ValueError: if m < 0.
     """
     if m < 0:
         raise ValueError(f"Hermite order must be non-negative, got m={m}")
 
-    # Base cases
     if m == 0:
         return jnp.ones_like(v)
     if m == 1:
         return 2.0 * v
 
-    # Recurrence relation: H_{m+1}(v) = 2v·H_m(v) - 2m·H_{m-1}(v)
     def recurrence_step(n, carry):
         H_prev, H_curr = carry
         H_next = 2.0 * v * H_curr - 2.0 * n * H_prev
@@ -127,7 +55,6 @@ def hermite_polynomial(m: int, v: Array) -> Array:
     H_0 = jnp.ones_like(v)
     H_1 = 2.0 * v
 
-    # Apply recurrence from n=1 to n=m-1
     _, H_m = jax.lax.fori_loop(1, m, recurrence_step, (H_0, H_1))
 
     return H_m
@@ -135,127 +62,46 @@ def hermite_polynomial(m: int, v: Array) -> Array:
 
 @partial(jax.jit, static_argnames=['m'])
 def hermite_basis_function(m: int, v: Array, v_th: float = 1.0) -> Array:
-    """
-    Evaluate orthonormal Hermite basis function (Hermite function).
+    """ψ_m(v) = N_m · H_m(v/v_th) · exp(-v²/(2v_th²)) / √v_th, orthonormal in v.
 
-    Computes:
-        ψ_m(v) = N_m · H_m(v/v_th) · exp(-v²/(2v_th²))
-
-    where N_m = 1/√(2^m · m! · √π · v_th) ensures orthonormality:
-        ∫ ψ_m(v) · ψ_n(v) dv = δ_{mn}
-
-    These are the quantum harmonic oscillator eigenfunctions.
-
-    Args:
-        m: Basis function order
-        v: Velocity values
-        v_th: Ion thermal velocity √(2T_i/m_i) (default 1.0)
-
-    Returns:
-        Normalized Hermite function ψ_m(v)
-
-    Example:
-        >>> v = jnp.linspace(-10, 10, 1000)
-        >>> psi_0 = hermite_basis_function(0, v, v_th=1.0)
-        >>> integral = jnp.trapezoid(psi_0**2, v)  # Should be ~1.0
+    v_th is the ion thermal speed √(2T_i/m_i).
     """
     v_normalized = v / v_th
 
-    # Gaussian weight exp(-v²/2)
     gaussian = jnp.exp(-0.5 * v_normalized**2)
 
-    # Hermite polynomial
     H_m = hermite_polynomial(m, v_normalized)
 
-    # Normalization (includes v_th scaling for correct integration)
     norm = hermite_normalization(m) / jnp.sqrt(v_th)
 
     return norm * H_m * gaussian
 
 
-# ============================================================================
-# Hermite Hierarchy Closures (Thesis §2.4)
-# ============================================================================
-
-
 @partial(jax.jit, static_argnames=['M'])
 def closure_zero(g: Array, M: int) -> Array:
+    """Truncation closure g_(M+1) = 0, shape [Nz, Ny, Nx//2+1] (Thesis §2.4).
+
+    The default closure of physics.g_rhs. Valid when collisions damp g_M to
+    negligible levels; check with check_hermite_convergence.
     """
-    Simple truncation closure: gₘ₊₁ = 0.
-
-    This is the simplest closure for the Hermite hierarchy, setting the
-    (M+1)-th moment to zero. Valid when collision damping ensures gₘ is
-    negligible (use check_hermite_convergence to verify).
-
-    This is the default closure of physics.g_rhs for the highest
-    retained moment. With finite collisions ν > 0, high moments are damped,
-    making this closure reasonable for sufficiently large M.
-
-    Args:
-        g: Hermite moment array (shape: [Nz, Ny, Nx//2+1, M+1])
-        M: Maximum moment index (highest retained moment)
-
-    Returns:
-        gₘ₊₁ = 0 with shape [Nz, Ny, Nx//2+1]
-
-    Example:
-        >>> grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        >>> g = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1, 11), dtype=complex)
-        >>> g_M_plus_1 = closure_zero(g, M=10)
-        >>> jnp.all(g_M_plus_1 == 0.0)
-        True
-
-    Reference:
-        Thesis §2.4 - Hermite hierarchy truncation and closure schemes
-    """
-    # Return zeros with correct shape
     return jnp.zeros_like(g[:, :, :, 0])
 
 
 @partial(jax.jit, static_argnames=['M'])
 def closure_symmetric(g: Array, M: int) -> Array:
-    """
-    Symmetric closure: gₘ₊₁ = gₘ₋₁.
+    """Symmetric closure g_(M+1) = g_(M-1), shape [Nz, Ny, Nx//2+1] (Thesis §2.4).
 
-    This closure assumes symmetry in the Hermite hierarchy, setting the
-    (M+1)-th moment equal to the (M-1)-th moment. Generally provides better
-    convergence properties than simple truncation.
-
-    With finite collisions ν > 0 and sufficiently large M, results should be
-    independent of closure choice (use check_hermite_convergence to verify).
-
-    Physical motivation: In the Hermite recurrence relation, each moment couples
-    to its neighbors. The symmetric closure preserves this coupling structure
-    better than truncation.
-
-    Args:
-        g: Hermite moment array (shape: [Nz, Ny, Nx//2+1, M+1])
-            Must contain at least M-1 moments (M ≥ 2)
-        M: Maximum moment index (highest retained moment, must be ≥ 2)
-
-    Returns:
-        gₘ₊₁ = gₘ₋₁ with shape [Nz, Ny, Nx//2+1]
+    With ν > 0 and large enough M the result should not depend on the closure
+    (check with check_hermite_convergence).
 
     Raises:
-        ValueError: If M < 2 (need at least 3 moments for symmetric closure)
-
-    Example:
-        >>> grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        >>> g = jax.random.normal(jax.random.PRNGKey(42),
-        ...                       (grid.Nz, grid.Ny, grid.Nx//2+1, 11), dtype=complex)
-        >>> g_M_plus_1 = closure_symmetric(g, M=10)
-        >>> jnp.allclose(g_M_plus_1, g[:, :, :, 9])
-        True
-
-    Reference:
-        Thesis §2.4 - Symmetric closure for improved convergence
+        ValueError: if M < 2.
     """
     if M < 2:
         raise ValueError(
             f"Symmetric closure requires M ≥ 2 (need gₘ₋₁ for gₘ₊₁ = gₘ₋₁), got M={M}"
         )
 
-    # Return gₘ₋₁ as the closure for gₘ₊₁
     return g[:, :, :, M - 1]
 
 
@@ -264,90 +110,38 @@ def check_hermite_convergence(
     threshold: float = 1e-3,
     account_for_rfft: bool = True
 ) -> dict[str, Any]:
-    """
-    Check convergence of truncated Hermite hierarchy.
+    """Truncation check: is E_M / E_total < threshold for g [Nz, Ny, Nx//2+1, M+1]?
 
-    Verifies that energy in the highest retained moment gₘ is negligible
-    compared to total moment energy. If not converged, increasing M or
-    collision frequency ν is recommended.
-
-    Convergence criterion:
-        E_M / E_total < threshold
-
-    where E_M = |gₘ|² and E_total = Σ|gₙ|² over all moments.
-
-    Note: E_total here is the unweighted per-moment spectrum sum, used only as
-    a truncation metric — it is NOT the conserved free energy when Λ ≠ ∞ or
+    E_m = Σ_k |g_m(k)|², with kx > 0 counted twice for the rfft conjugate pairs
+    when account_for_rfft. E_total = Σ_m E_m is the unweighted moment sum, a
+    truncation metric only. It is NOT the conserved free energy when Λ ≠ ∞ or
     under the symmetric closure (see diagnostics.hermite_free_energy, which
     weights m=0 by w₀ = 1 - 1/Λ and, for closure="symmetric", m=M by
-    p_M = √M/(√M + √(M+1))).
+    p_M = √M/(√M + √(M+1))). If not converged, raise M or ν (Thesis §2.4).
 
-    The energy calculation accounts for rfft format: modes with kx > 0 are
-    counted twice (complex conjugate pairs), while kx = 0 is counted once.
+    Returns a dict with is_converged, energy_fraction (E_M/E_total),
+    max_moment_index (M), energy_highest_moment, energy_total and a
+    human-readable recommendation.
 
-    Args:
-        g: Hermite moment array (shape: [Nz, Ny, Nx//2+1, M+1])
-        threshold: Convergence threshold (default: 1e-3 = 0.1%)
-        account_for_rfft: If True, properly weight rfft modes (default: True)
-
-    Returns:
-        Dictionary with keys:
-            - 'is_converged': bool, True if E_M / E_total < threshold
-            - 'energy_fraction': float, actual E_M / E_total ratio
-            - 'max_moment_index': int, M (highest moment index)
-            - 'energy_highest_moment': float, E_M
-            - 'energy_total': float, E_total = Σ|gₙ|²
-            - 'recommendation': str, human-readable guidance
-
-    Example:
-        >>> grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
-        >>> # Converged case: exponentially decaying moments
-        >>> g = jnp.zeros((grid.Nz, grid.Ny, grid.Nx//2+1, 11), dtype=complex)
-        >>> for m in range(11):
-        ...     g = g.at[:, :, :, m].set(jnp.exp(-m) * (1 + 0j))
-        >>> result = check_hermite_convergence(g)
-        >>> result['is_converged']
-        True
-        >>> # Not converged case: uniform moments
-        >>> g_uniform = jnp.ones_like(g)
-        >>> result_bad = check_hermite_convergence(g_uniform)
-        >>> result_bad['is_converged']
-        False
-
-    Reference:
-        Thesis §2.4 - Convergence requirements for Hermite truncation
+    Raises:
+        ValueError: if M < 1.
     """
-    M = g.shape[3] - 1  # Maximum moment index
+    M = g.shape[3] - 1
 
     if M < 1:
         raise ValueError(f"Need at least 2 moments (M ≥ 1) for convergence check, got M={M}")
 
-    # Compute energy in each moment: |gₙ|² summed over spatial modes
-    # Shape: [M+1]
     if account_for_rfft:
-        # rfft format: kx=0 plane counted once, kx>0 counted twice
-        # g has shape [Nz, Ny, Nx//2+1, M+1]
-
-        # Vectorized calculation: compute |g|² for all moments at once
         g_squared = jnp.abs(g) ** 2
-
-        # Energy from kx=0 plane (counted once): sum over (z, y) for each moment
         energy_kx0 = jnp.sum(g_squared[:, :, 0, :], axis=(0, 1))
-
-        # Energy from kx>0 planes (counted twice): sum over (z, y, kx>0) for each moment
         energy_kx_pos = jnp.sum(g_squared[:, :, 1:, :], axis=(0, 1, 2))
-
-        # Combine with proper weighting
         energy_per_moment = energy_kx0 + 2.0 * energy_kx_pos
     else:
-        # Simple sum without rfft correction (for testing or debug)
         energy_per_moment = jnp.sum(jnp.abs(g)**2, axis=(0, 1, 2))
 
-    # Total energy and highest moment energy
     energy_total = jnp.sum(energy_per_moment)
     energy_highest = energy_per_moment[M]
 
-    # Avoid division by zero
     if energy_total == 0:
         return {
             'is_converged': True,
@@ -358,22 +152,17 @@ def check_hermite_convergence(
             'recommendation': 'All moments are zero - trivially converged.'
         }
 
-    # Compute energy fraction
     energy_fraction = energy_highest / energy_total
 
-    # Check convergence
     is_converged = energy_fraction < threshold
 
-    # Generate recommendation
     if is_converged:
         recommendation = (
             f"✓ Converged: Energy in g_{M} is {100*energy_fraction:.2f}% of total "
             f"(< {100*threshold:.2f}% threshold). Truncation at M={M} is valid."
         )
     else:
-        # Estimate required M for convergence (assuming exponential decay)
-        # E_m ~ exp(-α·m), want E_M / E_total < threshold
-        # Very rough estimate: increase M by ~10-20% typically helps
+        # Rough guess: 20% more moments.
         suggested_M = int(M * 1.2)
         recommendation = (
             f"✗ Not converged: Energy in g_{M} is {100*energy_fraction:.2f}% of total "
