@@ -107,28 +107,20 @@ G_RHS_IN_PLACE_GROUP = 8
 
 
 def _krmhd_state_flatten(state: KRMHDState):
-    """Aux data: M, beta_i, v_th, nu, Lambda, time. Aux data is static, so a new
-    value of any of them retraces a jitted function of the state.
+    """Leaves: z_plus, z_minus, g, grid, time. Aux data, static under jit so a new
+    value retraces: M, beta_i, v_th, nu, Lambda.
     """
-    children = (state.z_plus, state.z_minus, state.g, state.grid)
-    aux_data = (state.M, state.beta_i, state.v_th, state.nu, state.Lambda, state.time)
+    children = (state.z_plus, state.z_minus, state.g, state.grid, state.time)
+    aux_data = (state.M, state.beta_i, state.v_th, state.nu, state.Lambda)
     return children, aux_data
 
 
 def _krmhd_state_unflatten(aux_data, children):
-    M, beta_i, v_th, nu, Lambda, time = aux_data
-    z_plus, z_minus, g, grid = children
-    return KRMHDState(
-        z_plus=z_plus,
-        z_minus=z_minus,
-        g=g,
-        M=M,
-        beta_i=beta_i,
-        v_th=v_th,
-        nu=nu,
-        Lambda=Lambda,
-        time=time,
-        grid=grid,
+    M, beta_i, v_th, nu, Lambda = aux_data
+    z_plus, z_minus, g, grid, time = children
+    return KRMHDState.model_construct(
+        z_plus=z_plus, z_minus=z_minus, g=g, M=M, beta_i=beta_i, v_th=v_th, nu=nu,
+        Lambda=Lambda, time=time, grid=grid,
     )
 
 

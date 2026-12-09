@@ -1588,47 +1588,33 @@ class TestKRMHDStatePytree:
     """Test suite for JAX pytree registration of KRMHDState."""
 
     def test_krmhd_state_tree_flatten_unflatten(self):
-        """Test that KRMHDState can be flattened and unflattened."""
+        """Flattening and unflattening a KRMHDState gives back the same state."""
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=32)
-        state = initialize_alfven_wave(
-            grid=grid,
-            kx=1.0,
-            ky=0.0,
-            kz=2.0,
-            amplitude=0.1,
-            M=5,
-            beta_i=1.0,
-            v_th=1.0,
-            nu=0.01,
-        )
+        state = initialize_alfven_wave(grid=grid, kx=1.0, kz=2.0, amplitude=0.1, M=5, nu=0.01)
+        state.time = 0.75
 
-        # Flatten
-        from krmhd.physics import _krmhd_state_flatten, _krmhd_state_unflatten
-        children, aux_data = _krmhd_state_flatten(state)
+        leaves, treedef = jax.tree_util.tree_flatten(state)
+        rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
 
-        # Check children are arrays or pytrees (4 fields: z_plus, z_minus, g, grid)
-        assert len(children) == 4
-        # First 3 should be arrays
-        assert all(isinstance(c, jax.Array) for c in children[:3])
-        # Last one is grid (also a pytree)
-        assert isinstance(children[3], SpectralGrid3D)
+        for name in ("M", "beta_i", "v_th", "nu", "Lambda", "time"):
+            assert getattr(rebuilt, name) == getattr(state, name)
+        for name in ("z_plus", "z_minus", "g"):
+            assert jnp.array_equal(getattr(rebuilt, name), getattr(state, name))
 
-        # Check aux_data contains static fields
-        M, beta_i, v_th, nu, Lambda, time = aux_data
-        assert M == 5
-        assert beta_i == 1.0
-        assert v_th == 1.0
-        assert nu == 0.01
-        assert time == 0.0
+    def test_jit_over_a_state_traces_once_across_times(self):
+        """time is a leaf: a jitted function of the state does not retrace as time advances."""
+        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+        state = initialize_alfven_wave(grid=grid, M=2, amplitude=0.1)
+        traces = []
 
-        # Unflatten and verify roundtrip
-        state_reconstructed = _krmhd_state_unflatten(aux_data, children)
-        assert state_reconstructed.M == state.M
-        assert state_reconstructed.beta_i == state.beta_i
-        assert state_reconstructed.time == state.time
-        assert jnp.allclose(state_reconstructed.z_plus, state.z_plus)
-        assert jnp.allclose(state_reconstructed.z_minus, state.z_minus)
-        assert jnp.allclose(state_reconstructed.g, state.g)
+        @jax.jit
+        def energy_plus_time(s):
+            traces.append(None)
+            return jnp.sum(jnp.abs(s.z_plus) ** 2) + s.time
+
+        results = [energy_plus_time(state.model_copy(update={"time": t})) for t in (0.0, 0.5, 1.0)]
+        assert len(traces) == 1
+        assert float(results[2] - results[0]) == pytest.approx(1.0)
 
     def test_krmhd_state_tree_map(self):
         """Test that jax.tree_map works on KRMHDState."""
