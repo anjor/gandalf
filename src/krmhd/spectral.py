@@ -282,6 +282,12 @@ def _rfft_paired_planes(Nx: int) -> tuple[int, ...]:
     return (0, Nx // 2) if Nx % 2 == 0 else (0,)
 
 
+def rfft_weights(Nx: int) -> Array:
+    """Weight [Nx//2+1] of each rfft kx plane in a sum over all modes: 1 at kx = 0 and Nyquist, 2 elsewhere."""
+    n = jnp.arange(Nx // 2 + 1)
+    return jnp.where((n == 0) | (n == Nx // 2), 1.0, 2.0)
+
+
 def _rfft_partner(plane: Array) -> Array:
     """Value at (-kz, -ky) for every (kz, ky) of a [Nz, Ny, ...] plane: flip both axes, roll by one."""
     return jnp.roll(jnp.flip(plane, axis=(0, 1)), shift=1, axis=(0, 1))
