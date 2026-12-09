@@ -208,11 +208,8 @@ def _krmhd_rhs_jit(
         fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, eta, Nz, Ny, Nx
     )
     if M == 0:
-        # Pure fluid (Orszag-Tang and the like): g stays zero.
         dg_dt = jnp.zeros_like(fields.g)
     else:
-        # All moments of the Hermite hierarchy (thesis Eqs. 2.7-2.10), with the
-        # gradients of Φ and Ψ the Elsasser evaluation already made.
         dg_dt = g_rhs(
             fields.g, fields.z_plus, fields.z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda,
             Nz, Ny, Nx, closure=closure, grads=grads,
@@ -593,8 +590,6 @@ def _damping_factor(
     idz_max = (Nz-1)//3. For tiny Nz (Nz = 2 in the 2D-style tests) idz_max = 0
     and kz_max = 0, where 0·inf would give NaN even at η_z = 0, so the factor is
     skipped (static branch), as the original guards dampz with Nz > 1.
-
-    Must be called inside a jitted kernel (Nx, Ny, Nz, hyper_r and hyper_rz static).
     """
     k_perp_squared = kx[jnp.newaxis, jnp.newaxis, :] ** 2 + ky[jnp.newaxis, :, jnp.newaxis] ** 2
     k_perp_max_squared = kx[(Nx - 1) // 3] ** 2 + ky[(Ny - 1) // 3] ** 2
@@ -623,12 +618,7 @@ def _post_step_dissipation(
     eta_z: float,
     hyper_rz: int,
 ) -> Tuple[Array, Array, Array]:
-    """_damping_factor on z± and every g_m, and the defensive 2/3 mask on g.
-
-    The z± right-hand side is dealiased, so z± need no mask. Hyper-collisions
-    are not here: the IMEX schemes hold them in L, the Lawson schemes in the
-    back-projection from the slices.
-    """
+    """_damping_factor on z± and every g_m, and the defensive 2/3 mask on g."""
     damping = _damping_factor(dt, kx, ky, kz, eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz)
     return z_plus * damping, z_minus * damping, g * (damping * dealias_mask)
 
@@ -725,7 +715,6 @@ def _lawson_rk4_step(
     back-projection return its k_z planes of g^(n+1). These two all-to-alls are
     the step's only communication.
     """
-    # Steps 1-2: Elsasser Lawson midpoint RK2 (_elsasser_midpoint)
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
@@ -733,13 +722,8 @@ def _lawson_rk4_step(
         fields.z_plus, fields.z_minus, nl_plus, nl_minus, dt, kx, ky, kz, dealias_mask, Nz, Ny, Nx
     )
 
-    # Step 3: resistive and k_z damping (_damping_factor). The factor is the
-    # same for every Hermite moment, so it commutes with P and is applied to
-    # the slices before the back-projection, with the defensive 2/3 mask.
     damping = _damping_factor(dt, kx, ky, kz, eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz)
     uniform_damping = damping * dealias_mask
-
-    # Step 4: Hermite Lawson-RK4 in the slice basis.
 
     if M == 0:
         # Static branch: M is in static_argnames. For M = 0 (pure fluid RMHD)
@@ -761,8 +745,6 @@ def _lawson_rk4_step(
         sqrt_beta = jnp.sqrt(beta_i)
         kz_4d = kz[jnp.newaxis, :, jnp.newaxis, jnp.newaxis]
 
-        # Φ and Ψ gradients at the three Elsasser stage times, shared by all
-        # slices; the Elsasser evaluations above made those at t and t + dt/2.
         grads_new = phi_psi_gradients(z_plus_new, z_minus_new, kx, ky, Nz, Ny, Nx)
 
         def rk4(h: Array, lam_c: Array) -> Array:
@@ -870,8 +852,6 @@ def _lawson_rk4_step(
         if pad:
             g_new = g_new[: M + 1]
 
-    # Step 5: damp the Elsasser fields (after the Hermite stages, which sample
-    # the undamped z^(n+1)).
     z_plus_new = z_plus_new * damping
     z_minus_new = z_minus_new * damping
 
@@ -1013,11 +993,6 @@ def _gandalf_step_imex222_jit(
         carry time=t+γ·dt, so a time-dependent term in `_krmhd_rhs_jit`
         would also be sampled at the correct stage time.
     """
-    # In g's RHS (physics.g_rhs), kz enters only through the linear streaming
-    # term i*kz*(T g), and in the Elsasser RHS only through ±i*kz*z±. With kz
-    # and eta set to zero, _krmhd_rhs_jit returns the nonlinear terms alone:
-    # NL± and N(g). Collisions enter only via the implicit operator L; nu is
-    # zero here so the explicit RHS does not count them twice.
     kz_zero = jnp.zeros_like(kz)
 
     def nonlinear(stage_fields: KRMHDFields) -> KRMHDFields:
@@ -1026,8 +1001,6 @@ def _gandalf_step_imex222_jit(
             _NU_IN_IMPLICIT_OPERATOR, Lambda, M, Nz, Ny, Nx, closure=closure,
         )
 
-    # IMEX tableau stage 2 (c=gamma): N_1 at (g^n, z+/-^n); u^(1)=g^n is
-    # trivial. The same evaluation gives the Elsasser NL^n.
     nl_0 = nonlinear(fields)
     N_1 = nl_0.g
 
@@ -1040,17 +1013,11 @@ def _gandalf_step_imex222_jit(
     rhs_2 = fields.g + (dt * _IMEX_DELTA) * N_1
     g_1 = imex_solve(factor, rhs_1)
 
-    # Elsasser midpoint RK2, as in lawson_rk4.
     _, z_plus_new, z_minus_new = _elsasser_midpoint(
         fields.z_plus, fields.z_minus, nl_0.z_plus, nl_0.z_minus, dt, kx, ky, kz,
         dealias_mask, Nz, Ny, Nx,
     )
 
-    # IMEX tableau stage 3 (c=1): N at (g^(1), z+/-^(γ)), both at t+γ·dt
-    # (Issue #158). z+/-^(γ) is the Lawson forward-Euler predictor over
-    # [0, γ·dt], i.e. the explicit tableau's stage-2 row applied to z+/-.
-    # Sampling z+/- at the midpoint t+dt/2 instead drops the coupled g-z+/-
-    # trajectory to first order.
     z_plus_gamma, z_minus_gamma = _lawson_euler(
         fields.z_plus, fields.z_minus, nl_0.z_plus, nl_0.z_minus, kz, dt * _IMEX_GAMMA
     )
@@ -1078,8 +1045,6 @@ def _gandalf_step_imex222_jit(
         rhs_2 = rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1 + (dt * (1.0 - _IMEX_DELTA)) * N_2
     g_new = imex_solve(factor, rhs_2)
 
-    # Resistive and k_z damping, and the 2/3 mask on g. Hyper-collisions are
-    # already inside L.
     z_plus_new, z_minus_new, g_new = _post_step_dissipation(
         z_plus_new, z_minus_new, g_new, dt, kx, ky, kz, dealias_mask,
         eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz,
@@ -1251,8 +1216,6 @@ def _gandalf_step_imex343_jit(
         theta = kz_3d * (s * dt)
         return jnp.exp(1j * theta), jnp.exp(-1j * theta)
 
-    # The phase offsets cᵢ - cⱼ and 1 - cⱼ that occur after stage 2: c₃,
-    # (1-γ)/2 (= c₃ - γ = 1 - c₃), 1 - γ and 1.
     ep_c3, em_c3 = propagator(c3)
     ep_half, em_half = propagator((1.0 - gam) / 2.0)
     ep_1mg, em_1mg = propagator(1.0 - gam)

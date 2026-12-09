@@ -443,7 +443,7 @@ def enforce_hermitian_state(state: KRMHDState) -> KRMHDState:
 # =============================================================================
 
 # Real-space perpendicular gradients (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ), Φ = (ξ⁺ + ξ⁻)/2 and
-# Ψ = (ξ⁺ - ξ⁻)/2, each [Nz, Ny, Nx]: what the Hermite brackets read.
+# Ψ = (ξ⁺ - ξ⁻)/2, each [Nz, Ny, Nx].
 PhiPsiGradients = tuple[Array, Array, Array, Array]
 
 
@@ -458,7 +458,6 @@ def _real_gradient(
 
 
 def _phi_psi(dz_plus: tuple[Array, Array], dz_minus: tuple[Array, Array]) -> PhiPsiGradients:
-    """∇Φ and ∇Ψ from the real-space gradients of ξ⁺ and ξ⁻."""
     (px, py), (mx, my) = dz_plus, dz_minus
     return (px + mx) / 2.0, (py + my) / 2.0, (px - mx) / 2.0, (py - my) / 2.0
 
@@ -513,7 +512,6 @@ def elsasser_nonlinear(
     lp_x, lp_y = _real_gradient(-k_perp_squared * z_plus, kx, ky, Nz, Ny, Nx)
     lm_x, lm_y = _real_gradient(-k_perp_squared * z_minus, kx, ky, Nz, Ny, Nx)
 
-    # {f, h} = ∂x f·∂y h - ∂y f·∂x h
     b = (zp_x * lm_y - zp_y * lm_x) + (zm_x * lp_y - zm_y * lp_x)
     p = zp_x * zm_y - zp_y * zm_x
 

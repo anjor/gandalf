@@ -90,8 +90,7 @@ COURANT_RTOL = 1e-5
 def _slice_courant_speeds(grads: PhiPsiGradients, slice_speeds: Array) -> Array:
     """v_j = max over space of |∇⊥(Φ + c_j Ψ)| for each slice speed c_j.
 
-    grads are the real-space (∂xΦ, ∂yΦ, ∂xΨ, ∂yΨ) (physics.phi_psi_gradients). One
-    reduction per slice, in sequence, so no [S, Nz, Ny, Nx] temporary.
+    One reduction per slice, in sequence, so no [S, Nz, Ny, Nx] temporary.
     """
     dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
 
@@ -261,7 +260,6 @@ def _gandalf_step_lawson_rk4_multirate_jit(
     conditioned. At Λ = 1 with odd M, T is defective and
     compute_streaming_eigensystem raises a ValueError (Issue #192).
     """
-    # z± exactly as in lawson_rk4: at t + dt/2 (Euler predictor) and at t + dt, undamped
     nl_plus, nl_minus, grads_n = elsasser_nonlinear(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
