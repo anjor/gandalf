@@ -108,12 +108,12 @@ class PhysicsConfig(BaseModel):
 
     @model_validator(mode='after')
     def check_dissipation_overflow(self):
-        """Warn that orders r > 2 or n > 2 may need very small coefficients."""
+        """Warn that orders r > 2 or n > 2 may need tuned coefficients to stay stable."""
         if self.hyper_r > 2 or self.hyper_n > 2:
             import warnings
             warnings.warn(
                 f"Hyper-dissipation orders r={self.hyper_r}, n={self.hyper_n} may "
-                "require very small coefficients to avoid overflow. "
+                "need tuned coefficients to stay stable (Issue #82). "
                 "Recommended: r=2, n=2.",
                 UserWarning
             )

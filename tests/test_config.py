@@ -117,7 +117,7 @@ class TestPhysicsConfig:
             warnings.simplefilter("always")
             config = PhysicsConfig(hyper_r=4, hyper_n=4)
             assert len(w) > 0
-            assert "overflow" in str(w[0].message).lower()
+            assert "stable" in str(w[0].message)
 
     def test_hyper_r_valid_values(self):
         """Test hyper_r accepts valid values: 1, 2, 4, 8."""

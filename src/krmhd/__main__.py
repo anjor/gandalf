@@ -138,7 +138,7 @@ Examples:
   python -m krmhd check --dt 0.01 --eta 0.5 --nu 0.5 --Nx 64 --Ny 64 --Nz 32
 
 Validation Checks:
-  • Overflow safety: η·dt < 50, ν·dt < 50 (warns at 80% threshold)
+  • Rate guard: η·dt < 50, ν·dt < 50 (warns at 80% threshold)
   • CFL condition: dt < CFL_limit × dx (warns at 80% of limit)
   • Forcing stability: Energy injection vs dissipation balance
   • Resolution constraints: Amplitude limits for high-resolution runs
