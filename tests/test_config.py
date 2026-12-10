@@ -102,7 +102,7 @@ class TestPhysicsConfig:
     def test_v_A_rejected_at_load(self, tmp_path):
         path = tmp_path / "old.yaml"
         path.write_text(yaml.safe_dump({"physics": {"v_A": 1.0, "eta": 0.01}}))
-        with pytest.raises(ValueError, match="fixes v_A = 1"):
+        with pytest.raises(ValueError, match="v_A = 1 in code units"):
             SimulationConfig.from_yaml(path)
 
     def test_validation_nonnegative_dissipation(self):

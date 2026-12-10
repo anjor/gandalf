@@ -3,7 +3,7 @@
 Elsasser equations (thesis Eq. 2.12, physics.elsasser_rhs):
     ∂ξ±/∂t = NL± ± ikz·ξ± + η∇²ξ±
 The integrating factor e^(±ikz·t) integrates the linear term exactly (thesis
-§2.4, Eqs. 2.13-2.25). Time is in units of τ_A = L_z/v_A, so v_A = 1. The
+§2.4, Eqs. 2.13-2.25). v_A = 1 in code units, so τ_A = L_z. The
 Hermite moments g (physics.g_rhs) are passive: they sample Φ and Ψ and do not
 feed back on ξ±.
 
@@ -1721,7 +1721,7 @@ def compute_cfl_timestep(
       in λ, so only the extreme real λ_j are evaluated (Issue #157); complex λ
       (Λ < 1) use the triangle bound |∇⊥Φ| + √β_i|λ||∇⊥Ψ|.
     - Streaming sets no limit: the Lawson factor is exact and the IMEX schemes
-      treat it implicitly. The 1 is the Alfvén speed (τ_A = L_z/v_A = 1); with a
+      treat it implicitly. The 1 is the Alfvén speed (v_A = 1 in code units); with a
       strong guide field it usually dominates, so dt ~ Δz.
 
     mode:

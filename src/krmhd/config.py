@@ -40,7 +40,7 @@ class GridConfig(BaseModel):
 
 
 class PhysicsConfig(BaseModel):
-    """Physical parameters for KRMHD. Time is in units of τ_A = L_z/v_A, so v_A = 1.
+    """Physical parameters for KRMHD. v_A = 1 in code units, so τ_A = L_z/v_A = L_z.
 
     Hyper-dissipation overflow needs dt and the grid, so it is checked at run
     time by gandalf_step, and dt against the CFL limit by run_simulation.py.
@@ -78,8 +78,8 @@ class PhysicsConfig(BaseModel):
     def reject_v_A(cls, data):
         if isinstance(data, dict) and 'v_A' in data:
             raise ValueError(
-                "physics.v_A is no longer a parameter: the normalization "
-                "τ_A = L_z/v_A = 1 fixes v_A = 1. Remove it from the config."
+                "physics.v_A is no longer a parameter: v_A = 1 in code units, "
+                "so τ_A = L_z/v_A = L_z. Remove it from the config."
             )
         return data
 

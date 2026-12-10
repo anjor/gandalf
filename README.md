@@ -638,7 +638,7 @@ uv run python scripts/plot_energy_evolution.py --run-simulation
 uv run python scripts/plot_energy_evolution.py
 ```
 
-This creates a plot showing Total, Kinetic, and Magnetic energy vs. time (normalized by Alfvén crossing time τ_A = L/v_A), matching the style of thesis Figure 2.1.
+This creates a plot showing Total, Kinetic, and Magnetic energy vs. time (normalized by the Alfvén crossing time τ_A = L_z, since v_A = 1), matching the style of thesis Figure 2.1.
 
 ### Example 5: Custom Simulation with Forcing
 

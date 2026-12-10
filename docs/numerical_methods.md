@@ -699,16 +699,12 @@ v⊥ ~ |∇φ| ~ k⊥|φ|
 ```python
 from krmhd.timestepping import compute_cfl_timestep
 
-dt_safe = compute_cfl_timestep(state, grid, cfl_safety_factor=0.5)
+dt_safe = compute_cfl_timestep(state, cfl_safety=0.3)
 ```
 
-**Algorithm:**
-1. Compute φ = (z⁺ + z⁻)/2
-2. Estimate max velocity: v_max ~ k_typical · max(|φ|)
-3. Compute dx_min = min(Lx/Nx, Ly/Ny, Lz/Nz)
-4. Return dt = cfl_safety_factor · dx_min / v_max
+**Algorithm:** dt = C·min(Δx, Δy, Δz)/v_max with C = `cfl_safety`, where v_max is the largest of 1 (the Alfvén speed), max|∇⊥z±| and, for M > 0, the largest Hermite slice advection speed. The `compute_cfl_timestep` docstring gives the exact and multirate modes.
 
-**Safety factor:** Typically 0.5 (conservative) to 0.8 (aggressive).
+**Safety factor:** 0.3 by default.
 
 **Note:** GANDALF integrating factor removes linear wave CFL constraint (only nonlinear advection matters).
 
