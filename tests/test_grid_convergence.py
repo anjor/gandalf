@@ -24,7 +24,6 @@ from krmhd import SpectralGrid3D, initialize_alfven_wave
 
 
 def _unit_box_wave(n_z=1, amplitude=0.1):
-    """Alfvén wave at mode numbers (1, 0, n_z) in a unit box, where k = 2π·n."""
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
     return initialize_alfven_wave(grid, M=2, kx=2 * jnp.pi / grid.Lx, kz=2 * jnp.pi * n_z / grid.Lz,
                                   amplitude=amplitude)
@@ -177,11 +176,6 @@ class TestConvergence:
 
     @pytest.mark.slow
     def test_alfven_wave_error_is_round_off_at_every_resolution(self):
-        """One resolved Fourier mode has no truncation error to converge.
-
-        The integrating factor advances its linear propagation exactly and its
-        nonlinear term vanishes, so only float32 round-off is left at every N.
-        """
         results = test_alfven_wave_convergence(
             resolutions=[16, 24, 32],
             t_final=0.5,

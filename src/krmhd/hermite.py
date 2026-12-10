@@ -345,8 +345,6 @@ def _streaming_eigensystem(
     """compute_streaming_eigensystem, cached per default float dtype."""
     T = compute_streaming_matrix(M, Lambda, closure)
 
-    # At Λ = ∞, T[1, 0] = 1/√2 and T[0, 1] = √(1/2) differ by an ulp. A looser
-    # test would call T symmetric at large Λ and be wrong by ~1/Λ (Issue #241).
     if np.allclose(T, T.T, rtol=0.0, atol=np.finfo(T.dtype).eps * np.abs(T).max()):
         eigenvalues, P = np.linalg.eigh(T)
         P_inv = P.T

@@ -88,7 +88,6 @@ class TestOverflowSafety:
 
     @pytest.mark.parametrize("eta, nu", [(60.0, 60.0), (45.0, 45.0), (0.5, 0.5)])
     def test_messages_do_not_claim_overflow(self, eta, nu):
-        """exp(-50) neither overflows nor underflows; 50 is a guard (#239)."""
         result = validate_overflow_safety(eta=eta, dt=1.0, nu=nu, hyper_r=4, hyper_n=3)
         messages = result.errors + result.warnings + result.suggestions
         assert messages
