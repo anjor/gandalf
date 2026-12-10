@@ -1862,6 +1862,25 @@ class TestIMEX222:
         with pytest.raises(ValueError, match="scheme must be"):
             gandalf_step(state, dt=0.01, eta=0.01, scheme="bogus")
 
+    def test_imex222_matches_lawson_over_full_crossing(self):
+        """lawson_rk4 and imex_rk222 give the same z± after one Alfvén crossing, T = L_z."""
+        state0 = self._make_random_state(M=4, nu=0.0, z_amp=0.02, g_amp=0.01)
+        dt = 0.005
+        t_crossing = state0.grid.Lz
+        min_relative_change = 0.3
+        rtol = 1e-5
+        state_l = state0
+        state_i = state0
+        for _ in range(round(t_crossing / dt)):
+            state_l = gandalf_step(state_l, dt=dt, eta=0.0, nu=0.0, scheme="lawson_rk4")
+            state_i = gandalf_step(state_i, dt=dt, eta=0.0, nu=0.0, scheme="imex_rk222")
+        for name in ("z_plus", "z_minus"):
+            ref = getattr(state_l, name)
+            scale = float(jnp.max(jnp.abs(ref)))
+            assert float(jnp.max(jnp.abs(ref - getattr(state0, name)))) > min_relative_change * scale
+            diff = float(jnp.max(jnp.abs(ref - getattr(state_i, name))))
+            assert diff <= rtol * scale, f"{name} divergence over one crossing: {diff}"
+
     def test_imex222_fluid_limit_regression(self):
         """M=2, nu=0, eta=0: IMEX z+/z- trajectory matches Lawson path closely.
 
