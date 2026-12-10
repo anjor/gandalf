@@ -103,8 +103,8 @@ def analytical_alfven_solution(
     Compute analytical Alfvén wave solution at time t.
 
     For a pure Alfvén wave with k = (kx, 0, kz):
-        z± = A exp(i(k·r ∓ ωt))
-    where ω = k∥v_A = kz (v_A = 1)
+        z± = A exp(i(k·r ± ωt))
+    where ω = k∥v_A = kz (v_A = 1), from ∂z±/∂t = ±ikz·z± (physics.elsasser_rhs)
 
     The solution at time t is just the initial condition propagated.
     """
@@ -113,9 +113,9 @@ def analytical_alfven_solution(
 
     omega = 2.0 * jnp.pi * kz_mode / grid.Lz
 
-    # Propagate by phase shift: z±(t) = z±(0) exp(∓iωt)
-    phase_shift_plus = jnp.exp(-1j * omega * t)
-    phase_shift_minus = jnp.exp(1j * omega * t)
+    # Propagate by phase shift: z±(t) = z±(0) exp(±iωt)
+    phase_shift_plus = jnp.exp(1j * omega * t)
+    phase_shift_minus = jnp.exp(-1j * omega * t)
 
     z_plus_t = state0.z_plus * phase_shift_plus
     z_minus_t = state0.z_minus * phase_shift_minus
