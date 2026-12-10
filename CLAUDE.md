@@ -108,8 +108,8 @@ RMHD is an asymptotic expansion in the small parameter ε:
     when it traces a step, so set it before the first step or call `jax.clear_caches()`. In place,
     `imex_rk222` adds its stage-B N_2 into the right-hand side as `g_rhs` makes it (`acc=`), so
     at 256³, M = 64 it peaks at 37.7 GiB on an A100 and fits the default 75% pool of an 80 GB
-    GPU. At 256³, M = 64 `imex_ars343` in place holds 6.5 copies of g in XLA:CPU's memory
-    analysis, 57 GB in complex128; the GPU peak is unmeasured.
+    GPU. On a B200 at 256³, M = 64 in complex128, in place, `imex_rk222` peaks at 33.8 GiB,
+    `imex_ars343` at 50.1 GiB (6.1 copies of g) and `lawson_rk4` at 10.9 GiB.
   - Multi-GPU: `lawson_rk4`, `imex_rk222` and `imex_ars343` take a one-axis
     `jax.sharding.Mesh` (`gandalf_step(mesh=...)`, `StepParams(mesh=...)`; Issue #191). g is
     split along k_z and z± are replicated. `lawson_rk4` makes two all-to-alls of g's size per
