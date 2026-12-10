@@ -1,6 +1,6 @@
 """Parameter checks and suggestions that catch common instabilities before a run.
 
-Overflow safety (η·dt, ν·dt < 50), the CFL condition and forcing stability
+The damping-rate guard (η·dt, ν·dt < 50), the CFL condition and forcing stability
 (Issue #82). See docs/ISSUE82_SUMMARY.md and docs/recommended_parameters.md.
 Grid spacings assume a unit box.
 """
@@ -66,7 +66,7 @@ def validate_overflow_safety(
     With the normalized operators exp(-η·(k⊥²/k⊥²_max)^r·dt) and
     exp(-ν·(m/M)^n·dt) the bound is independent of resolution and hyper-order
     (original GANDALF damping_kernel.cu:50, timestep.cu:111). Warns above 80% of
-    it. Overflow safety does not imply stability for r, n > 2 (Issue #82).
+    it. Passing the guard does not imply stability for r, n > 2 (Issue #82).
     """
     errors = []
     warnings_list = []
@@ -75,16 +75,16 @@ def validate_overflow_safety(
     eta_dt = eta * dt
     if eta_dt >= threshold:
         errors.append(
-            f"Resistivity overflow: η·dt = {eta_dt:.2f} ≥ {threshold} "
-            f"(CRITICAL: will cause exponential overflow)"
+            f"Resistivity rate too high: η·dt = {eta_dt:.2f} ≥ {threshold}. The guard is "
+            f"η·dt < {threshold}, the rate at the top mode, independent of resolution or r"
         )
         suggestions.append(
             f"Reduce η to < {threshold/dt:.4f} or reduce dt to < {threshold/eta:.4f}"
         )
     elif eta_dt > WARNING_THRESHOLD_RATIO * threshold:
         warnings_list.append(
-            f"Resistivity near overflow: η·dt = {eta_dt:.2f} > {WARNING_THRESHOLD_RATIO*threshold:.1f} "
-            f"(close to safety limit)"
+            f"Resistivity rate near the guard: η·dt = {eta_dt:.2f} > "
+            f"{WARNING_THRESHOLD_RATIO*threshold:.1f}"
         )
         suggestions.append(f"Consider reducing η or dt for better safety margin")
 
@@ -92,22 +92,23 @@ def validate_overflow_safety(
         nu_dt = nu * dt
         if nu_dt >= threshold:
             errors.append(
-                f"Collision overflow: ν·dt = {nu_dt:.2f} ≥ {threshold} "
-                f"(CRITICAL: will cause exponential overflow)"
+                f"Collision rate too high: ν·dt = {nu_dt:.2f} ≥ {threshold}. The guard is "
+                f"ν·dt < {threshold}, the rate at the top moment, independent of M or n"
             )
             suggestions.append(
                 f"Reduce ν to < {threshold/dt:.4f} or reduce dt to < {threshold/nu:.4f}"
             )
         elif nu_dt > WARNING_THRESHOLD_RATIO * threshold:
             warnings_list.append(
-                f"Collision near overflow: ν·dt = {nu_dt:.2f} > {WARNING_THRESHOLD_RATIO*threshold:.1f}"
+                f"Collision rate near the guard: ν·dt = {nu_dt:.2f} > "
+                f"{WARNING_THRESHOLD_RATIO*threshold:.1f}"
             )
             suggestions.append(f"Consider reducing ν or dt for better safety margin")
 
     if hyper_r > 2 or hyper_n > 2:
         suggestions.append(
             f"Using high hyper-orders (r={hyper_r}, n={hyper_n}): "
-            f"Overflow safety is guaranteed, but numerical stability may require "
+            f"the rate guard does not ensure numerical stability, which may need "
             f"additional tuning (see Issue #82)"
         )
 
@@ -295,7 +296,7 @@ def validate_parameters(
     hyper_n: int = 1,
     n_force_max: int = 2
 ) -> ValidationResult:
-    """Combine the overflow and CFL checks, and the forcing check if force_amplitude > 0."""
+    """Combine the damping-rate and CFL checks, and the forcing check if force_amplitude > 0."""
     all_warnings = []
     all_errors = []
     all_suggestions = []

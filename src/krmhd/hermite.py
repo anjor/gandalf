@@ -345,7 +345,7 @@ def _streaming_eigensystem(
     """compute_streaming_eigensystem, cached per default float dtype."""
     T = compute_streaming_matrix(M, Lambda, closure)
 
-    if np.allclose(T, T.T, atol=1e-14):
+    if np.allclose(T, T.T, rtol=0.0, atol=np.finfo(T.dtype).eps * np.abs(T).max()):
         eigenvalues, P = np.linalg.eigh(T)
         P_inv = P.T
     else:

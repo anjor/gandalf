@@ -326,7 +326,9 @@ def gaussian_white_noise_fourier(
     ε_inj ∝ amplitude²·N_modes/dt² (see module docstring). The shell includes the
     n_z = 0 plane and high-|n_z| modes with small k⊥; for the low-|n_z|
     perpendicular band use gaussian_white_noise_fourier_perp_lowkz.
-    Returns (noise [Nz, Ny, Nx//2+1] complex64, new_key).
+    The normals are float32 at every precision, so a key gives the same band in
+    float32 and x64 runs; under x64 it is complex128.
+    Returns (noise [Nz, Ny, Nx//2+1], new_key).
     """
     _check_shell_band(n_min, n_max)
     if amplitude <= 0:
@@ -365,8 +367,8 @@ def _shell_noise(
     key, subkey1, subkey2 = jax.random.split(key, 3)
 
     shape = (grid.Nz, grid.Ny, grid.Nx // 2 + 1)
-    real_part = jax.random.normal(subkey1, shape, dtype=jnp.float32)
-    imag_part = jax.random.normal(subkey2, shape, dtype=jnp.float32)
+    real_part = jax.random.normal(subkey1, shape, dtype=jnp.float32).astype(float)
+    imag_part = jax.random.normal(subkey2, shape, dtype=jnp.float32).astype(float)
 
     noise_field = _gaussian_white_noise_fourier_jit(
         grid.kx,
@@ -381,7 +383,7 @@ def _shell_noise(
         grid.Nx,
     )
 
-    return noise_field.astype(jnp.complex64), key
+    return noise_field, key
 
 
 @dataclass(frozen=True)

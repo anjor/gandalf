@@ -376,6 +376,18 @@ class TestStreamingMatrix:
                 assert np.allclose(T_reconstructed, T, atol=1e-6), \
                     f"Eigensystem reconstruction failed for M={M}, Lambda={Lambda}"
 
+    @pytest.mark.parametrize("Lambda", [1e6, 1e12, float("inf")])
+    def test_eigensystem_reconstructs_T_to_round_off_at_large_lambda(self, Lambda):
+        import numpy as np
+        from jax.experimental import enable_x64
+        from krmhd.hermite import compute_streaming_matrix, compute_streaming_eigensystem
+
+        T = compute_streaming_matrix(10, Lambda)
+        with enable_x64():
+            _, eigenvalues, P, P_inv = (np.asarray(a) for a in compute_streaming_eigensystem(10, Lambda))
+
+        np.testing.assert_allclose(P @ np.diag(eigenvalues) @ P_inv, T, rtol=0, atol=1e-14)
+
     def test_eigenvalues_real_for_symmetric_case(self):
         """Eigenvalues should be real when T is symmetric (Lambda -> inf)."""
         import numpy as np

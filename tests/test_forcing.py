@@ -288,6 +288,28 @@ class TestGaussianWhiteNoise:
         # Tighter tolerance: ±10% (was ±20%)
         assert jnp.abs(ratio - 10.0) < 1.0, f"Amplitude scaling failed: ratio={ratio:.2f}, expected=10.0"
 
+    def test_shell_band_keeps_its_float32_draw_under_x64(self):
+        from jax.experimental import enable_x64
+        from krmhd.forcing import WhiteNoiseBand
+
+        with enable_x64():
+            grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
+            amplitude, dt, key = 0.1, 0.01, jax.random.PRNGKey(7)
+            noise, _ = WhiteNoiseBand(amplitude, n_min=1, n_max=3).draw(grid, dt, key)
+
+            _, k_re, k_im = jax.random.split(key, 3)
+            shape = noise.shape
+            re, im = (jax.random.normal(k, shape, jnp.float32).astype(jnp.float64) for k in (k_re, k_im))
+            draw = re + 1j * im
+            k_mag = jnp.sqrt(grid.kx[None, None, :]**2 + grid.ky[None, :, None]**2 + grid.kz[:, None, None]**2)
+            in_band = (k_mag >= 1.0) & (k_mag <= 3.0)
+            interior = in_band.at[..., 0].set(False).at[..., -1].set(False)
+            expected = (amplitude / np.sqrt(dt)) * draw
+
+            assert noise.dtype == jnp.complex128
+            assert int(interior.sum()) > 0
+            np.testing.assert_allclose(noise[interior], expected[interior], rtol=1e-14)
+
     def test_timestep_scaling(self):
         """White noise scaling: amplitude/√dt → energy injection independent of dt.
 
