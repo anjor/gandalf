@@ -9,7 +9,7 @@ and phase mixing. The slow-mode observables (δn_e, δB∥) are derived from the
 evolved as fields.
 """
 
-__version__ = "0.10.0"
+__version__ = "0.10.1"
 __author__ = "anjor"
 __email__ = "anjor@umd.edu"
 
