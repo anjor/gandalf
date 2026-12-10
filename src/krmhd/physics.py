@@ -361,7 +361,7 @@ def g_rhs(
     z_minus: Array,
     kx: Array,
     ky: Array,
-    kz: Array,
+    kz: Array | None,
     dealias_mask: Array,
     beta_i: float,
     Lambda: float,
@@ -388,8 +388,10 @@ def g_rhs(
     field-line part of ∇∥. Collisions are not included; the timestepper applies
     them.
 
-    g is moment-major [M+1, Nz, Ny, Nx//2+1]. grads, if given, is
-    phi_psi_gradients(z_plus, z_minus, ...), as elsasser_nonlinear returns it.
+    g is moment-major [M+1, Nz, Ny, Nx//2+1]. kz = None leaves out the
+    streaming term -√βᵢ·∂z(T g)ₘ, so g is not read after its brackets.
+    grads, if given, is phi_psi_gradients(z_plus, z_minus, ...), as
+    elsasser_nonlinear returns it.
     streaming_rows, if given, is (T[m, m+1], T[m, m-1]) for each row of g, for
     a g that holds a window of a larger hierarchy (the IMEX mesh path): rows
     whose neighbours lie outside g come out wrong and are the caller's to drop.
@@ -434,7 +436,8 @@ def g_rhs(
 
     kx_3d = kx[jnp.newaxis, jnp.newaxis, :]
     ky_3d = ky[jnp.newaxis, :, jnp.newaxis]
-    kz_3d = kz[:, jnp.newaxis, jnp.newaxis]
+    kz_3d = None if kz is None else kz[:, jnp.newaxis, jnp.newaxis]
+    wavenumbers = (kx, ky) if kz is None else (kx, ky, kz)
     if grads is None:
         grads = phi_psi_gradients(z_plus, z_minus, kx, ky, Nz, Ny, Nx)
     dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = grads
@@ -455,8 +458,10 @@ def g_rhs(
             bracket = dphi_dx * dy_m - dphi_dy * dx_m + sqrt_beta * (
                 dpsi_dx * T_dy - dpsi_dy * T_dx
             )
-            T_g = t_up[m] * g_up + t_dn[m] * g_dn
-            rhs_m = -(jnp.fft.rfftn(bracket) + sqrt_beta * (1j * kz_3d) * T_g) * dealias_mask
+            rhs_m = jnp.fft.rfftn(bracket)
+            if kz is not None:
+                rhs_m = rhs_m + sqrt_beta * (1j * kz_3d) * (t_up[m] * g_up + t_dn[m] * g_dn)
+            rhs_m = -rhs_m * dealias_mask
             return rhs_m.at[0, 0, 0].set(0.0), ((dx_m, dy_m), (dx_up, dy_up))
 
         def group(j0: Array | int, size: int, carry: tuple) -> tuple:
@@ -483,7 +488,7 @@ def g_rhs(
             return outs, grads
 
         zero = vary_like(jnp.zeros_like(dphi_dx), g)  # gradient of g₋₁
-        dtype = jnp.result_type(g, z_plus, z_minus, kx, ky, kz)  # as the batched path
+        dtype = jnp.result_type(g, z_plus, z_minus, *wavenumbers)  # as the batched path
         if acc is None:
             start = (scratch_like(g, dtype),)
         else:  # the dtype of acc + scale·∂g/∂t, as below
@@ -506,9 +511,10 @@ def g_rhs(
         - dphi_dy * dg_dx
         + sqrt_beta * (dpsi_dx * apply_T(dg_dy) - dpsi_dy * apply_T(dg_dx))
     )
-    streaming = sqrt_beta * (1j * kz_3d) * apply_T(g)
-
-    rhs = -(jnp.fft.rfftn(brackets, axes=(-3, -2, -1)) + streaming) * dealias_mask
+    rhs = jnp.fft.rfftn(brackets, axes=(-3, -2, -1))
+    if kz is not None:
+        rhs = rhs + sqrt_beta * (1j * kz_3d) * apply_T(g)
+    rhs = -rhs * dealias_mask
     rhs = rhs.at[:, 0, 0, 0].set(0.0)
     if acc is None:
         return rhs
