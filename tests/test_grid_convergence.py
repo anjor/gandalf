@@ -23,13 +23,19 @@ from grid_convergence_tests import (
 from krmhd import SpectralGrid3D, initialize_alfven_wave
 
 
+def _unit_box_wave(n_z=1, amplitude=0.1):
+    """Alfvén wave at mode numbers (1, 0, n_z) in a unit box, where k = 2π·n."""
+    grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
+    return initialize_alfven_wave(grid, M=2, kx=2 * jnp.pi / grid.Lx, kz=2 * jnp.pi * n_z / grid.Lz,
+                                  amplitude=amplitude)
+
+
 class TestL2ErrorComputation:
     """Test L2 error and norm calculations."""
 
     def test_l2_error_identity(self):
         """L2 error of identical states should be zero."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
-        state = initialize_alfven_wave(grid, M=2, amplitude=0.1)
+        state = _unit_box_wave()
 
         error = compute_l2_error(state, state)
 
@@ -38,9 +44,8 @@ class TestL2ErrorComputation:
 
     def test_l2_error_symmetry(self):
         """L2 error should be symmetric: error(a, b) == error(b, a)."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
-        state1 = initialize_alfven_wave(grid, M=2, kz=1, amplitude=0.1)
-        state2 = initialize_alfven_wave(grid, M=2, kz=2, amplitude=0.15)
+        state1 = _unit_box_wave(n_z=1, amplitude=0.1)
+        state2 = _unit_box_wave(n_z=2, amplitude=0.15)
 
         error_12 = compute_l2_error(state1, state2)
         error_21 = compute_l2_error(state2, state1)
@@ -48,10 +53,18 @@ class TestL2ErrorComputation:
         assert abs(error_12 - error_21) < 1e-14, \
             f"L2 error should be symmetric: {error_12} != {error_21}"
 
+    def test_l2_error_of_waves_on_different_kz_adds_in_quadrature(self):
+        state1 = _unit_box_wave(n_z=1, amplitude=0.1)
+        state2 = _unit_box_wave(n_z=2, amplitude=0.15)
+
+        error = compute_l2_error(state1, state2)
+
+        expected = (compute_l2_norm(state1)**2 + compute_l2_norm(state2)**2) ** 0.5
+        assert error == pytest.approx(expected, rel=1e-6)
+
     def test_l2_norm_positive(self):
         """L2 norm should be positive for non-zero states."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
-        state = initialize_alfven_wave(grid, M=2, amplitude=0.1)
+        state = _unit_box_wave()
 
         norm = compute_l2_norm(state)
 
@@ -59,9 +72,8 @@ class TestL2ErrorComputation:
 
     def test_l2_norm_scaling(self):
         """L2 norm should scale linearly with amplitude."""
-        grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=1.0, Ly=1.0, Lz=1.0)
-        state1 = initialize_alfven_wave(grid, M=2, amplitude=0.1)
-        state2 = initialize_alfven_wave(grid, M=2, amplitude=0.2)
+        state1 = _unit_box_wave(amplitude=0.1)
+        state2 = _unit_box_wave(amplitude=0.2)
 
         norm1 = compute_l2_norm(state1)
         norm2 = compute_l2_norm(state2)
