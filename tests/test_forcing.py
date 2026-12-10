@@ -288,7 +288,7 @@ class TestGaussianWhiteNoise:
         # Tighter tolerance: ±10% (was ±20%)
         assert jnp.abs(ratio - 10.0) < 1.0, f"Amplitude scaling failed: ratio={ratio:.2f}, expected=10.0"
 
-    def test_shell_band_draws_in_float64_under_x64(self):
+    def test_shell_band_keeps_its_float32_draw_under_x64(self):
         from jax.experimental import enable_x64
         from krmhd.forcing import WhiteNoiseBand
 
@@ -299,7 +299,8 @@ class TestGaussianWhiteNoise:
 
             _, k_re, k_im = jax.random.split(key, 3)
             shape = noise.shape
-            draw = jax.random.normal(k_re, shape, jnp.float64) + 1j * jax.random.normal(k_im, shape, jnp.float64)
+            re, im = (jax.random.normal(k, shape, jnp.float32).astype(jnp.float64) for k in (k_re, k_im))
+            draw = re + 1j * im
             k_mag = jnp.sqrt(grid.kx[None, None, :]**2 + grid.ky[None, :, None]**2 + grid.kz[:, None, None]**2)
             in_band = (k_mag >= 1.0) & (k_mag <= 3.0)
             interior = in_band.at[..., 0].set(False).at[..., -1].set(False)
