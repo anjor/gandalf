@@ -118,7 +118,7 @@ while state.time < t_final:
         print(f"  t = {state.time:6.2f} ({t_alfven:.3f} τ_A), E = {E:.6e}, E_mag/E_kin = {mag_frac:.3f}, steps = {step_count}")
         next_save_time += save_interval
 
-    dt = compute_cfl_timestep(state, cfl_safety)
+    dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
     dt = min(dt, t_final - state.time)
 
     # Debug: print if timestep becomes very small

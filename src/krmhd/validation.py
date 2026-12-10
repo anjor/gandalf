@@ -118,6 +118,7 @@ def validate_overflow_safety(
 def validate_cfl_condition(
     dt: float,
     dx: float,
+    *,
     cfl_limit: float = DEFAULT_CFL_LIMIT
 ) -> ValidationResult:
     """Check CFL = dt/dx <= cfl_limit (v_A = 1); warn above 80% of it.
@@ -288,6 +289,7 @@ def validate_parameters(
     Nx: int,
     Ny: int,
     Nz: int,
+    *,
     force_amplitude: Optional[float] = None,
     hyper_r: int = 1,
     hyper_n: int = 1,
@@ -337,5 +339,5 @@ def validate_config_dict(config: Dict) -> ValidationResult:
 
     return validate_parameters(
         dt, eta, nu, Nx, Ny, Nz,
-        force_amplitude, hyper_r, hyper_n, n_force_max
+        force_amplitude=force_amplitude, hyper_r=hyper_r, hyper_n=hyper_n, n_force_max=n_force_max
     )

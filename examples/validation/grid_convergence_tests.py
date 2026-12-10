@@ -96,6 +96,7 @@ def analytical_alfven_solution(
     t: float,
     kz_mode: int,
     amplitude: float,
+    *,
     M: int = 2,
 ) -> KRMHDState:
     """
@@ -164,6 +165,7 @@ def test_alfven_wave_convergence(
     t_final: float = 2.0,
     kz_mode: int = 1,
     amplitude: float = 0.1,
+    *,
     M: int = 2,
 ) -> Dict[str, np.ndarray]:
     """

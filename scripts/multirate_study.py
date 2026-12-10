@@ -35,6 +35,7 @@ Commands (each writes into --out; run from the repository root):
 """
 
 import argparse
+import dataclasses
 import json
 import math
 import time
@@ -184,8 +185,8 @@ def policy(state: KRMHDState, scheme: str, rule: str, ideal: bool = False, cfl: 
     if rule == "courant":
         return params(scheme, ideal, substep_cfl), CflDt(cfl, every=EVERY)
     if scheme == SR:
-        return params(SR, ideal), FixedDt(P1_SAFETY * compute_cfl_timestep(state, 1.0, mode="exact"))
-    H = P1_SAFETY * compute_cfl_timestep(state, 1.0, mode="multirate")
+        return params(SR, ideal), FixedDt(P1_SAFETY * compute_cfl_timestep(state, cfl_safety=1.0, mode="exact"))
+    H = P1_SAFETY * compute_cfl_timestep(state, cfl_safety=1.0, mode="multirate")
     C = tuple(float(x) for x in exact_substep_cfl(state, P1_SAFETY))
     return params(MR, ideal, C), FixedDt(H)
 
@@ -316,9 +317,9 @@ def cmd_radii(a) -> None:
         rad = slice_advection_radius(state.z_plus, state.z_minus, jnp.asarray(c), grid.kx, grid.ky,
                                      grid.dealias_mask, grid.Nz, grid.Ny, grid.Nx)
         rho = np.asarray(rad.rho)
-        H = compute_cfl_timestep(state, CFL, mode="multirate")
-        dt_sr = compute_cfl_timestep(state, CFL)
-        dt_exact = compute_cfl_timestep(state, CFL, mode="exact")
+        H = compute_cfl_timestep(state, cfl_safety=CFL, mode="multirate")
+        dt_sr = compute_cfl_timestep(state, cfl_safety=CFL)
+        dt_exact = compute_cfl_timestep(state, cfl_safety=CFL, mode="exact")
         n = substeps(state, H)
         grad_phi = float(np.hypot(dphi_dx, dphi_dy).max())
         grad_psi = float(np.hypot(dpsi_dx, dpsi_dy).max())
@@ -417,8 +418,8 @@ def rel_errors(s: KRMHDState, ref: KRMHDState) -> Dict[str, float]:
 def cmd_accuracy(a) -> None:
     out = Path(a.out)
     state = load(out / a.state)
-    H = compute_cfl_timestep(state, CFL, mode="multirate")
-    dt_sr = compute_cfl_timestep(state, CFL)
+    H = compute_cfl_timestep(state, cfl_safety=CFL, mode="multirate")
+    dt_sr = compute_cfl_timestep(state, cfl_safety=CFL)
     n_macro = a.steps
     T = n_macro * H
     result = dict(state=a.state, H=H, dt_sr=dt_sr, T=T, counts=substeps(state, H).tolist())
@@ -474,7 +475,7 @@ def cmd_cost(a) -> None:
         zp, zm, g = host(state0)
         step, dt = policies[scheme]
         if elsasser:  # the z± part of a lawson_rk4 step: the same step at M = 0
-            g, step, f = g[..., :1], step._replace(nu=0.0), Forcing(alfven=fx.alfven)
+            g, step, f = g[..., :1], dataclasses.replace(step, nu=0.0), Forcing(alfven=fx.alfven)
             dt = FixedDt(dt_sr)
         else:
             f = fx
@@ -501,7 +502,7 @@ def cmd_cost(a) -> None:
         if isinstance(dt, FixedDt):
             return dt.dt
         mode = "multirate" if scheme == MR else "courant"
-        return compute_cfl_timestep(state0, dt.cfl_safety, mode=mode)
+        return compute_cfl_timestep(state0, cfl_safety=dt.cfl_safety, mode=mode)
 
     dt_sr, H = first_dt(SR), first_dt(MR)
     n_sr = max(10, round(a.window / dt_sr))

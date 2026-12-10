@@ -185,6 +185,7 @@ class TurbulenceDiagnostics:
 def compute_turbulence_diagnostics(
     state: KRMHDState,
     dt: float,
+    *,
     k_threshold: float = 0.9,  # Fraction of k_max for high-k energy
 ) -> TurbulenceDiagnostics:
     """Fill a TurbulenceDiagnostics for state. Not jitted: it returns Python floats.

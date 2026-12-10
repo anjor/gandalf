@@ -28,7 +28,7 @@ split axis.
 """
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, NamedTuple, Optional, Protocol, Tuple, Union
 
 import jax
@@ -52,7 +52,8 @@ from krmhd.timestepping import (
 )
 
 
-class StepParams(NamedTuple):
+@dataclass(frozen=True, kw_only=True)
+class StepParams:
     """gandalf_step's keyword arguments, fixed for a run (see gandalf_step).
 
     substep_cfl may also be one Courant number per slice
@@ -127,7 +128,7 @@ class CflDt:
         step: StepParams,
     ) -> Array:
         return cfl_timestep_estimate(
-            z_plus, z_minus, grid, M, beta_i, Lambda, self.cfl_safety, step.closure,
+            z_plus, z_minus, grid, M, beta_i, Lambda, cfl_safety=self.cfl_safety, closure=step.closure,
             hermite=step.scheme != "lawson_rk4_multirate",
         )
 
@@ -360,7 +361,7 @@ class DeviceLoop:
 
         self._plan = _Plan(
             # substep_cfl reaches the kernel as data (_scheme_constants)
-            step=step._replace(substep_cfl=0.0),
+            step=replace(step, substep_cfl=0.0),
             dt=config.dt,
             forcing=forcing,
             update=None if config.accounting is None else config.accounting.update,

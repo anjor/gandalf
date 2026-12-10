@@ -326,7 +326,7 @@ class TestCFLCalculator:
 
         cfl_safety = 0.3
 
-        dt = compute_cfl_timestep(state, cfl_safety)
+        dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
 
         dx = grid.Lx / grid.Nx
         dy = grid.Ly / grid.Ny
@@ -341,12 +341,12 @@ class TestCFLCalculator:
         # Coarse grid
         grid_coarse = SpectralGrid3D.create(Nx=32, Ny=32, Nz=16)
         state_coarse = initialize_alfven_wave(grid_coarse, M=20, kz=1, amplitude=0.01)
-        dt_coarse = compute_cfl_timestep(state_coarse, cfl_safety)
+        dt_coarse = compute_cfl_timestep(state_coarse, cfl_safety=cfl_safety)
 
         # Fine grid (2x resolution)
         grid_fine = SpectralGrid3D.create(Nx=64, Ny=64, Nz=32)
         state_fine = initialize_alfven_wave(grid_fine, M=20, kz=1, amplitude=0.01)
-        dt_fine = compute_cfl_timestep(state_fine, cfl_safety)
+        dt_fine = compute_cfl_timestep(state_fine, cfl_safety=cfl_safety)
 
         # dt should scale linearly with spacing (halve when doubling resolution)
         # Allow some tolerance due to different velocity amplitudes
@@ -399,7 +399,7 @@ class TestCFLCalculator:
         phi = (state.z_plus + state.z_minus) / 2.0
         assert jnp.allclose(phi, 0.0, atol=1e-4)
 
-        dt = compute_cfl_timestep(state, cfl_safety)
+        dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
 
         dx = grid.Lx / grid.Nx
         dy = grid.Ly / grid.Ny
@@ -437,8 +437,8 @@ class TestCFLCalculator:
         state_kinetic = _imbalanced_state(grid, M=4, beta_i=beta_i, amplitude=50.0)
         state_fluid = _imbalanced_state(grid, M=0, beta_i=beta_i, amplitude=50.0)
 
-        dt_kinetic = compute_cfl_timestep(state_kinetic, cfl_safety)
-        dt_fluid = compute_cfl_timestep(state_fluid, cfl_safety)
+        dt_kinetic = compute_cfl_timestep(state_kinetic, cfl_safety=cfl_safety)
+        dt_fluid = compute_cfl_timestep(state_fluid, cfl_safety=cfl_safety)
 
         dx = grid.Lx / grid.Nx
         dy = grid.Ly / grid.Ny
@@ -487,7 +487,7 @@ class TestCFLCalculator:
             "Lambda": Lambda,
         })
 
-        dt = compute_cfl_timestep(state, cfl_safety, closure=closure)
+        dt = compute_cfl_timestep(state, cfl_safety=cfl_safety, closure=closure)
 
         phi = (state.z_plus + state.z_minus) / 2.0
         psi = (state.z_plus - state.z_minus) / 2.0

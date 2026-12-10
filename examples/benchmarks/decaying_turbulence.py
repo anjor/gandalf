@@ -131,7 +131,7 @@ def main():
 
         # Time step
         if step < n_steps:
-            dt = compute_cfl_timestep(state, cfl_safety)
+            dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
             state = gandalf_step(state, dt, eta, scheme="imex_rk222")
 
     print(f"✓ Completed {n_steps} timesteps")

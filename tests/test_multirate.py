@@ -11,6 +11,7 @@ mode and the argument checks. docs/multirate_slices_study.md has the
 turbulence study.
 """
 
+import dataclasses
 import math
 
 import jax
@@ -313,7 +314,7 @@ def test_device_loop_matches_gandalf_step(dt_policy):
             )
             assert _counts(ref, dt, 0.2).max() >= 2
             dts.append(dt)
-            ref = gandalf_step(ref, dt, **params._asdict())
+            ref = gandalf_step(ref, dt, **dataclasses.asdict(params))
         policy = FixedDt(1e-2) if dt_policy == "fixed" else CflDt(0.3)
         loop = DeviceLoop(state, RunConfig(step=params, dt=policy))
         loop.advance(3)
@@ -328,7 +329,7 @@ def test_cfl_multirate_mode_leaves_out_the_hermite_term():
         state = _turbulent_state(grid, 8, amplitude=0.5)
         dt = compute_cfl_timestep(state, mode="multirate")
         expected = cfl_timestep_estimate(
-            state.z_plus, state.z_minus, grid, 8, 1.0, LAMBDA, 0.3, hermite=False
+            state.z_plus, state.z_minus, grid, 8, 1.0, LAMBDA, cfl_safety=0.3, hermite=False
         )
         assert dt == pytest.approx(float(expected), rel=1e-12)
         assert dt > 2 * compute_cfl_timestep(state)

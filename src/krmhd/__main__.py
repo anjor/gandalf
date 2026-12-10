@@ -81,7 +81,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         params['eta'],
         params['nu'],
         Nx, Ny, Nz,
-        params.get('force_amplitude'),
+        force_amplitude=params.get('force_amplitude'),
         hyper_r=1,
         hyper_n=1,
         n_force_max=params.get('n_force_max', 2)
@@ -105,10 +105,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         args.Nx,
         args.Ny,
         args.Nz,
-        args.force_amplitude,
-        args.hyper_r,
-        args.hyper_n,
-        args.n_force_max
+        force_amplitude=args.force_amplitude,
+        hyper_r=args.hyper_r,
+        hyper_n=args.hyper_n,
+        n_force_max=args.n_force_max
     )
 
     result.print_report()

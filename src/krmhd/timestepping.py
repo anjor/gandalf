@@ -206,6 +206,7 @@ def _krmhd_rhs_jit(
 def krmhd_rhs(
     state: KRMHDState,
     eta: float,
+    *,
     closure: HermiteClosure = "zero",
 ) -> KRMHDState:
     """Time derivatives of z± and g at state, as a KRMHDState with time 0.
@@ -1554,6 +1555,7 @@ def gandalf_step(
     state: KRMHDState,
     dt: float,
     eta: float,
+    *,
     nu: float | None = None,
     hyper_r: int = 1,
     hyper_n: int = 1,
@@ -1701,6 +1703,7 @@ CFLMode = Literal["courant", "exact", "multirate"]
 
 def compute_cfl_timestep(
     state: KRMHDState,
+    *,
     cfl_safety: float = 0.3,
     closure: HermiteClosure = "zero",
     mode: CFLMode = "courant",
@@ -1777,7 +1780,7 @@ def compute_cfl_timestep(
 
     dt_cfl = cfl_timestep_estimate(
         state.z_plus, state.z_minus, state.grid, state.M, state.beta_i, state.Lambda,
-        cfl_safety, closure, hermite=dt_slices is None and mode != "multirate",
+        cfl_safety=cfl_safety, closure=closure, hermite=dt_slices is None and mode != "multirate",
     )
     if dt_slices is not None:
         dt_cfl = jnp.minimum(dt_cfl, cfl_safety * dt_slices)
@@ -1791,6 +1794,7 @@ def cfl_timestep_estimate(
     M: int,
     beta_i: float,
     Lambda: float,
+    *,
     cfl_safety: float = 0.3,
     closure: HermiteClosure = "zero",
     hermite: bool = True,

@@ -69,7 +69,7 @@ def run_orszag_tang_simulation(save_file: str = "orszag_tang_history.pkl"):
             print(f"    t = {state.time:.3f}")
             next_save_time += save_interval
 
-        dt = compute_cfl_timestep(state, cfl_safety)
+        dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
         dt = min(dt, t_final - state.time, next_save_time - state.time)
         state = gandalf_step(state, dt, eta)
 

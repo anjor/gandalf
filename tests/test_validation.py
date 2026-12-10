@@ -353,7 +353,7 @@ class TestSuggestParameters:
         result = validate_parameters(
             params["dt"], params["eta"], params["nu"],
             64, 64, 32,
-            params["force_amplitude"],
+            force_amplitude=params["force_amplitude"],
             hyper_r=1, hyper_n=1
         )
 

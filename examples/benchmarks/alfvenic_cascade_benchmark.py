@@ -92,6 +92,7 @@ def create_checkpoint_metadata(
     hyper_r: int,
     hyper_n: int,
     force_amplitude: float,
+    *,
     dt: float,
     n_force_min: int,
     n_force_max: int,

@@ -214,7 +214,7 @@ def diagnostics(fields: KRMHDFields, grid: SpectralGrid3D, c: Consts, cfg: Cfg, 
         fy = real(1j * grid.ky[None, :, None] * f)
         return jnp.sqrt(fx**2 + fy**2).max()
 
-    dt_cfl = cfl_timestep_estimate(zp, zm, grid, cfg.M, cfg.beta_i, cfg.Lambda, 0.3, "zero")
+    dt_cfl = cfl_timestep_estimate(zp, zm, grid, cfg.M, cfg.beta_i, cfg.Lambda, cfl_safety=0.3, closure="zero")
     E_nperp = jnp.zeros(bins[0]).at[c.n_perp.ravel()].add(e.ravel())
     E_nz = jnp.zeros(bins[1]).at[c.n_z.ravel()].add(e.ravel())
     W_m = jnp.sum(c.wg * jnp.abs(fields.g) ** 2, axis=(1, 2, 3))
