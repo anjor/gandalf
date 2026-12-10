@@ -143,7 +143,7 @@ Designs rejected:
 - A plain all-to-all, then collective-permutes for the two neighbour moments. That moves about the same data in two more collectives per evaluation. The halo costs 2/n more data in the first all-to-all: 22% at D = 4, M = 32, and 3% at D = 8, M = 512.
 - Sending T g next to g instead of a halo. That is twice the data, and 4 inverse FFTs per moment instead of 2.
 
-**In place.** On a mesh the IMEX steps run all at once. When a device's share of g needs the in-place path (`hermite.advance_in_place`), `gandalf_step` and `DeviceLoop` raise `ValueError`. Letting the solve and `g_rhs` run in place on a mesh lowered the compiled peak only from 9.1 to 8.5 shares at 64³, M = 31 on two devices, because the regrouping needs its own g-sized buffers. A share that is large enough to trip the rule needs more devices, or `lawson_rk4`, which runs each share in place. The moments a device regroups are about 2/n larger than its share. When they alone pass the threshold, `g_rhs` runs them in place, and the step still matches one device.
+**In place.** On a mesh the IMEX steps run all at once. When a device's share of g needs the in-place path (`hermite.advance_in_place`), `gandalf_step` and `DeviceLoop` raise `ValueError`. A share that is large enough to trip the rule needs more devices, or `lawson_rk4`, which runs each share in place. The moments a device regroups are about 2/n larger than its share. When they alone pass the threshold, `g_rhs` runs them in place, and the step still matches one device.
 
 ### Memory
 
@@ -157,7 +157,7 @@ Compiled peak per device from `memory_analysis()` (argument + output + temporari
 | `imex_ars343` | 128³, M = 63 | 10578 (10.2) | 6531 (6.3) | 5948 (11.4) | 3120 (12.0) |
 
 - Against one device all at once, two devices cut the peak per device by 1.7 to 1.9 times and four by 3.1 to 3.6 times. The regrouping adds 0.3 to 2.9 shares: the padded, haloed send buffer, the regrouped moments, and N on both layouts.
-- `imex_ars343` on four devices peaks at 12.0 to 13.2 shares, close to the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS` that the one-device rule assumes. With few moments per device the replicated z± work dominates: at M = 3 on four devices `imex_rk222` peaks at 29.9 shares and `imex_ars343` at 31.8. The mesh guard therefore models the peak as a shares of g, padded to the ⌈(M+1)/D⌉ moments a device regroups, plus b whole z-sized fields: 8 shares + 32 fields for `imex_rk222`, 13 + 28 for `imex_ars343` (`timestepping._IMEX_MESH_PEAK`). The model is 5 to 43% above 144 compiled peaks over four grids, M = 1 to 63, and 2, 4 and 8 devices.
+- `imex_ars343` on four devices peaks at 12.0 to 13.2 shares, close to the 14 of `hermite.ALL_AT_ONCE_G_BUFFERS` that the one-device rule assumes. With few moments per device the replicated z± work dominates: at M = 3 on four devices `imex_rk222` peaks at 29.9 shares and `imex_ars343` at 31.8. The mesh guard therefore models the peak as a shares of g, padded to the ⌈(M+1)/D⌉ moments a device regroups, plus b whole z-sized fields: 8 shares + 32 fields for `imex_rk222`, 13 + 28 for `imex_ars343` (`timestepping._IMEX_MESH_PEAK`). The model is 21 to 43% above 144 compiled peaks over four grids, M = 1 to 63, and 2, 4 and 8 devices.
 
 ### CPU validation and speed
 

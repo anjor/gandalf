@@ -937,7 +937,7 @@ def _hermite_advection(
 
 # Compiled peak per device of the IMEX mesh step as (a, b): a shares of g, padded
 # to the ⌈(M+1)/D⌉ moments a device regroups, plus b whole [Nz, Ny, Nx//2+1] fields,
-# the replicated z± work. 5 to 43% above 144 compiled peaks (four grids,
+# the replicated z± work. 21 to 43% above 144 compiled peaks (four grids,
 # M = 1 to 63, 2, 4 and 8 devices).
 _IMEX_MESH_PEAK = {"imex_rk222": (8, 32), "imex_ars343": (13, 28)}
 
