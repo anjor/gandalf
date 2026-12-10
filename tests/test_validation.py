@@ -69,25 +69,30 @@ class TestOverflowSafety:
         assert result.valid
         assert len(result.errors) == 0
 
-    def test_resistivity_overflow(self):
-        """Resistivity overflow should be caught."""
+    def test_resistivity_rate_too_high(self):
         result = validate_overflow_safety(eta=60.0, dt=1.0, nu=0.5)
         assert not result.valid
         assert len(result.errors) >= 1
-        assert any("Resistivity overflow" in err for err in result.errors)
+        assert any("Resistivity rate too high" in err for err in result.errors)
 
-    def test_collision_overflow(self):
-        """Collision overflow should be caught."""
+    def test_collision_rate_too_high(self):
         result = validate_overflow_safety(eta=0.5, dt=1.0, nu=60.0)
         assert not result.valid
         assert len(result.errors) >= 1
-        assert any("Collision overflow" in err for err in result.errors)
+        assert any("Collision rate too high" in err for err in result.errors)
 
-    def test_both_overflow(self):
-        """Both resistivity and collision overflow."""
+    def test_both_rates_too_high(self):
         result = validate_overflow_safety(eta=60.0, dt=1.0, nu=60.0)
         assert not result.valid
         assert len(result.errors) >= 2
+
+    @pytest.mark.parametrize("eta, nu", [(60.0, 60.0), (45.0, 45.0), (0.5, 0.5)])
+    def test_messages_do_not_claim_overflow(self, eta, nu):
+        """exp(-50) neither overflows nor underflows; 50 is a guard (#239)."""
+        result = validate_overflow_safety(eta=eta, dt=1.0, nu=nu, hyper_r=4, hyper_n=3)
+        messages = result.errors + result.warnings + result.suggestions
+        assert messages
+        assert not any("overflow" in m.lower() for m in messages)
 
     def test_near_threshold_warning(self):
         """Near threshold should produce warning."""
@@ -109,7 +114,6 @@ class TestOverflowSafety:
         """Should handle nu=None gracefully."""
         result = validate_overflow_safety(eta=0.5, dt=0.01, nu=None)
         assert result.valid
-        # Should not check collision overflow
 
     def test_custom_threshold(self):
         """Custom threshold should be respected."""
@@ -244,14 +248,13 @@ class TestValidateParameters:
         )
         assert result.valid
 
-    def test_overflow_caught(self):
-        """Overflow should be caught."""
+    def test_rate_guard_caught(self):
         result = validate_parameters(
             dt=1.0, eta=60.0, nu=0.02,
             Nx=64, Ny=64, Nz=32
         )
         assert not result.valid
-        assert any("overflow" in err.lower() for err in result.errors)
+        assert any("Resistivity rate too high" in err for err in result.errors)
 
     def test_cfl_violation_caught(self):
         """CFL violation should be caught."""
