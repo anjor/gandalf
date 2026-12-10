@@ -63,9 +63,9 @@ def _assert_close(ref: KRMHDState, out: KRMHDState, rtol: float = RTOL) -> None:
         assert np.abs(a - b).max() <= rtol * scale, (name, np.abs(a - b).max() / scale)
 
 
-PARAMS = StepParams(eta=0.5, v_A=1.0, nu=0.5, hyper_r=2, hyper_n=2)
-# Strong enough that a state at rest outgrows v_A within a few steps, so the
-# CFL dt changes during the spin-up test.
+PARAMS = StepParams(eta=0.5, nu=0.5, hyper_r=2, hyper_n=2)
+# Strong enough that a state at rest outgrows the Alfvén speed within a few
+# steps, so the CFL dt changes during the spin-up test.
 FORCING = Forcing(
     alfven=WhiteNoiseBand(amplitude=5.0, n_min=1, n_max=2),
     hermite=WhiteNoiseBand(amplitude=0.5, n_min=1, n_max=2, band="perp_lowkz"),
@@ -89,12 +89,12 @@ def _python_loop(state, params, n_steps, dt=None, key=None, cfl_safety=0.3):
     for _ in range(n_steps):
         mode = "multirate" if params.scheme == "lawson_rk4_multirate" else "courant"
         step_dt = dt if dt is not None else compute_cfl_timestep(
-            state, params.v_A, cfl_safety, params.closure, mode=mode
+            state, cfl_safety=cfl_safety, closure=params.closure, mode=mode
         )
         dts.append(step_dt)
         if key is not None:
             state, key = _force_python(state, step_dt, key)
-        state = gandalf_step(state, step_dt, **params._asdict())
+        state = gandalf_step(state, step_dt, **dataclasses.asdict(params))
     return state, key, np.asarray(dts)
 
 
@@ -111,7 +111,7 @@ def _record_dt(n_steps: int) -> Accounting:
     "scheme", ["lawson_rk4", "imex_rk222", "imex_ars343", "lawson_rk4_multirate"]
 )
 def test_fixed_dt_matches_gandalf_step(scheme):
-    params = PARAMS._replace(scheme=scheme)
+    params = dataclasses.replace(PARAMS, scheme=scheme)
     ref, _, _ = _python_loop(_state(), params, 5, dt=1e-3)
 
     loop = DeviceLoop(_state(), RunConfig(step=params, dt=FixedDt(1e-3)))
@@ -152,7 +152,7 @@ def test_adaptive_dt_matches_python_loop_float64(scheme, forced):
     """
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16, Lx=1.0, Ly=1.0, Lz=1.0)
-        params = PARAMS._replace(scheme=scheme)
+        params = dataclasses.replace(PARAMS, scheme=scheme)
         key = jax.random.PRNGKey(7) if forced else None
         start = (lambda: _zero_state(grid, jnp.complex128)) if forced else (lambda: _state(grid))
         ref, _, ref_dts = _python_loop(start(), params, 4, key=key)
@@ -174,9 +174,10 @@ def test_mixed_precision_state_runs_in_the_promoted_dtype():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=16, Lx=1.0, Ly=1.0, Lz=1.0)
         state = _state(grid)
         state = state.model_copy(update=dict(g=state.g.astype(jnp.complex64)))
-        ref = gandalf_step(state, 1e-3, **PARAMS._replace(scheme="lawson_rk4")._asdict())
+        params = dataclasses.replace(PARAMS, scheme="lawson_rk4")
+        ref = gandalf_step(state, 1e-3, **dataclasses.asdict(params))
 
-        loop = DeviceLoop(state, RunConfig(step=PARAMS._replace(scheme="lawson_rk4"), dt=FixedDt(1e-3)))
+        loop = DeviceLoop(state, RunConfig(step=params, dt=FixedDt(1e-3)))
         loop.advance(2)
 
         assert loop.state.g.dtype == ref.g.dtype == jnp.complex128
@@ -197,7 +198,7 @@ def test_complex64_state_with_float64_accounting(scheme):
             return acc + jnp.sum(jnp.abs(after.g.astype(jnp.complex128)) ** 2)
 
         accounting = Accounting(init=jnp.zeros((), jnp.float64), update=free_energy)
-        config = RunConfig(step=PARAMS._replace(scheme=scheme), dt=CflDt(0.3), forcing=FORCING,
+        config = RunConfig(step=dataclasses.replace(PARAMS, scheme=scheme), dt=CflDt(0.3), forcing=FORCING,
                            accounting=accounting)
         key = jax.random.PRNGKey(7)
         ref = DeviceLoop(state, config, key=key)
@@ -269,7 +270,7 @@ def test_accounting_sees_step_inputs():
         state, key = _force_python(state, 1e-3, key)
         ref_injected += float(jnp.sum(jnp.abs(state.z_plus) ** 2 - jnp.abs(before.z_plus) ** 2))
         ref_g0 += float(jnp.sum(jnp.abs(state.g[..., 0]) ** 2))
-        state = gandalf_step(state, 1e-3, **PARAMS._asdict())
+        state = gandalf_step(state, 1e-3, **dataclasses.asdict(PARAMS))
 
     np.testing.assert_allclose(float(injected), ref_injected, rtol=1e-4)
     np.testing.assert_allclose(float(g0_forced), ref_g0, rtol=1e-5)
@@ -301,7 +302,7 @@ def test_rejects_forcing_without_key_and_bad_moments():
     with pytest.raises(ValueError, match="moment"):
         DeviceLoop(_state(), RunConfig(step=PARAMS, dt=FixedDt(1e-3), forcing=bad), key=jax.random.PRNGKey(0))
     with pytest.raises(ValueError, match="hyper_r"):
-        DeviceLoop(_state(), RunConfig(step=PARAMS._replace(hyper_r=3), dt=FixedDt(1e-3)))
+        DeviceLoop(_state(), RunConfig(step=dataclasses.replace(PARAMS, hyper_r=3), dt=FixedDt(1e-3)))
     with pytest.raises(ValueError, match="perp_lowkz"):
         WhiteNoiseBand(0.1, 1, 2, max_nz=1)
     with pytest.raises(ValueError, match="dt_ref"):

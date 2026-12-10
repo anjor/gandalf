@@ -14,7 +14,6 @@ grid:
   Lz: 6.283185307179586
 
 physics:
-  v_A: 1.0
   eta: 5.0              # Hyper-dissipation coefficient (increased for 256³ forced turbulence)
                         # Issue #82: Balance energy injection/dissipation for stability
                         # See CLAUDE.md for parameter selection guidelines

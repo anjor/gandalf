@@ -178,9 +178,9 @@ def run_one(args) -> int:
         grid = SpectralGrid3D.create(Nx=n, Ny=n, Nz=n, Lx=1.0, Ly=1.0, Lz=1.0)
         mesh = mesh_of(D)
         state = initial_state(grid, M, mesh, dtype)
-        dt = 0.5 * float(compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3))
+        dt = 0.5 * float(compute_cfl_timestep(state, cfl_safety=0.3))
         config = RunConfig(
-            step=StepParams(eta=ETA, v_A=1.0, nu=NU, hyper_r=HYPER_R, hyper_n=HYPER_N,
+            step=StepParams(eta=ETA, nu=NU, hyper_r=HYPER_R, hyper_n=HYPER_N,
                             scheme="lawson_rk4", mesh=mesh),
             dt=FixedDt(dt), forcing=FORCING,
         )

@@ -556,7 +556,7 @@ class TestSelectableClosure:
 
         M, Lambda, dt = 6, 2.236, 0.05
         state = _linear_g_state(M, Lambda)
-        new = gandalf_step(state, dt, eta=0.0, v_A=1.0, nu=0.0,
+        new = gandalf_step(state, dt, eta=0.0, nu=0.0,
                            scheme="lawson_rk4", closure=closure)
 
         T = compute_streaming_matrix(M, Lambda, closure=closure)
@@ -587,7 +587,7 @@ class TestSelectableClosure:
         for n_steps in (4, 8):
             s = state
             for _ in range(n_steps):
-                s = gandalf_step(s, t_end / n_steps, eta=0.0, v_A=1.0, nu=0.0,
+                s = gandalf_step(s, t_end / n_steps, eta=0.0, nu=0.0,
                                  scheme="imex_rk222", closure="symmetric")
             errs.append(np.max(np.abs(np.asarray(s.g) - exact)))
         assert errs[1] < errs[0]
@@ -599,8 +599,8 @@ class TestSelectableClosure:
 
         state = _linear_g_state(M=6, Lambda=1.5)
         for scheme in ("imex_rk222", "lawson_rk4"):
-            a = gandalf_step(state, 0.05, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme)
-            b = gandalf_step(state, 0.05, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme,
+            a = gandalf_step(state, 0.05, eta=0.0, nu=0.0, scheme=scheme)
+            b = gandalf_step(state, 0.05, eta=0.0, nu=0.0, scheme=scheme,
                              closure="zero")
             assert jnp.array_equal(a.g, b.g)
 
@@ -609,14 +609,14 @@ class TestSelectableClosure:
 
         state = _linear_g_state(M=6)
         with pytest.raises(ValueError, match="closure"):
-            gandalf_step(state, 0.05, eta=0.0, v_A=1.0, closure="bogus")
+            gandalf_step(state, 0.05, eta=0.0, closure="bogus")
 
     def test_symmetric_closure_requires_M_ge_2(self):
         from krmhd.timestepping import gandalf_step
 
         state = _linear_g_state(M=1)
         with pytest.raises(ValueError, match="M"):
-            gandalf_step(state, 0.05, eta=0.0, v_A=1.0, nu=0.0, closure="symmetric")
+            gandalf_step(state, 0.05, eta=0.0, nu=0.0, closure="symmetric")
 
     def test_physics_config_closure_field(self):
         from krmhd.config import PhysicsConfig

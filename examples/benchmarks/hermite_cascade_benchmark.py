@@ -269,7 +269,6 @@ def main():
     M = args.hermite_moments
 
     # Physics parameters
-    v_A = 1.0  # Alfvén velocity
     beta_i = 1.0  # Ion plasma beta
     v_th = 1.0  # Thermal velocity
 
@@ -292,7 +291,7 @@ def main():
         forced_moments = (0, 1)  # Force both density and momentum
 
     # Time integration
-    tau_A = Lz / v_A
+    tau_A = Lz
     total_time = args.total_time * tau_A
     averaging_start = args.averaging_start * tau_A
     cfl_safety = 0.3
@@ -316,7 +315,7 @@ def main():
     print(f"\nGrid: {Nx} × {Ny} × {Nz}")
     print(f"Hermite moments: M={M}")
     print(f"Domain: [{Lx:.1f}, {Ly:.1f}, {Lz:.1f}]")
-    print(f"Physics: v_A={v_A}, v_th={v_th}, β_i={beta_i}, Λ={args.lambda_param:.1f}")
+    print(f"Physics: v_th={v_th}, β_i={beta_i}, Λ={args.lambda_param:.1f}")
     print(f"Dissipation: η={eta:.1e}, ν={nu:.1e}")
     print(f"Hyper-dissipation: r={hyper_r}, n={hyper_n}")
     if args.single_k_mode:
@@ -421,7 +420,7 @@ def main():
     # Compute Timestep
     # ==========================================================================
 
-    dt = compute_cfl_timestep(state=state, v_A=v_A, cfl_safety=cfl_safety)
+    dt = compute_cfl_timestep(state=state, cfl_safety=cfl_safety)
 
     print(f"\n  Using dt = {dt:.4f} (CFL-limited)")
     print(f"  Total runtime: {total_time:.1f} time units = {int(total_time/dt)} timesteps")
@@ -568,7 +567,6 @@ def main():
             dt=dt,
             eta=eta,
             nu=nu,
-            v_A=v_A,
             hyper_r=hyper_r,
             hyper_n=hyper_n,
             scheme="imex_rk222",

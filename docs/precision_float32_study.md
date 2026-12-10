@@ -152,7 +152,7 @@ def update(acc, before, after, increment, dt):
 
 
 accounting = Accounting(init=jnp.zeros((), jnp.float64), update=update)
-config = RunConfig(step=StepParams(eta=200.0, v_A=1.0, scheme="lawson_rk4"), dt=FixedDt(3e-3), accounting=accounting)
+config = RunConfig(step=StepParams(eta=200.0, scheme="lawson_rk4"), dt=FixedDt(3e-3), accounting=accounting)
 loop = DeviceLoop(state32, config)
 ```
 

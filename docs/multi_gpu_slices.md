@@ -13,9 +13,9 @@ from krmhd import gandalf_step
 from krmhd.runloop import DeviceLoop, RunConfig, StepParams
 
 mesh = Mesh(jax.devices(), ("slices",))  # one axis, any name
-state = gandalf_step(state, dt, eta, v_A, scheme="lawson_rk4", mesh=mesh)
+state = gandalf_step(state, dt, eta, scheme="lawson_rk4", mesh=mesh)
 
-config = RunConfig(step=StepParams(eta=eta, v_A=1.0, scheme="lawson_rk4", mesh=mesh), dt=...)
+config = RunConfig(step=StepParams(eta=eta, scheme="lawson_rk4", mesh=mesh), dt=...)
 loop = DeviceLoop(state, config, key=key)
 ```
 
@@ -220,7 +220,7 @@ mesh = Mesh(np.array(jax.devices()), ("slices",)) if jax.device_count() > 1 else
 if mesh is not None:
     split = NamedSharding(mesh, PartitionSpec("slices"))
     state = state.model_copy(update={"g": jax.device_put(state.g, split)})
-state = gandalf_step(state, dt, eta, v_A, scheme="lawson_rk4", mesh=mesh)
+state = gandalf_step(state, dt, eta, scheme="lawson_rk4", mesh=mesh)
 ```
 
 - The same driver then runs unchanged on one GPU or several. Nz must be divisible by the device count.

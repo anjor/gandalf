@@ -62,7 +62,6 @@ def main():
     Lx = Ly = Lz = 1.0  # Unit box (standard convention, see Issue #78)
 
     # Physics parameters
-    v_A = 1.0          # Alfvén velocity
     eta = 0.01         # Resistivity
     beta_i = 1.0       # Ion plasma beta
     nu = 0.01          # Collision frequency
@@ -80,7 +79,7 @@ def main():
 
     print(f"\nGrid: {Nx} × {Ny} × {Nz}")
     print(f"Domain: [{Lx:.1f}, {Ly:.1f}, {Lz:.1f}]")
-    print(f"Physics: v_A={v_A}, η={eta}, β_i={beta_i}, ν={nu}")
+    print(f"Physics: η={eta}, β_i={beta_i}, ν={nu}")
     print(f"Initial spectrum: k^(-{alpha:.2f}), k ∈ [{k_min}, {k_max}]")
     print(f"Evolution: {n_steps} steps with CFL={cfl_safety}")
 
@@ -132,8 +131,8 @@ def main():
 
         # Time step
         if step < n_steps:
-            dt = compute_cfl_timestep(state, v_A, cfl_safety)
-            state = gandalf_step(state, dt, eta, v_A, scheme="imex_rk222")
+            dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
+            state = gandalf_step(state, dt, eta, scheme="imex_rk222")
 
     print(f"✓ Completed {n_steps} timesteps")
     print(f"  Final time: t = {state.time:.3f}")

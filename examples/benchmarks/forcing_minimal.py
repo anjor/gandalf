@@ -33,7 +33,6 @@ def main():
     # Physics parameters
     dt = 0.01
     eta = 0.01
-    v_A = 1.0
 
     print(f"Initial energy: {compute_energy(state)['total']:.4e}")
 
@@ -54,7 +53,7 @@ def main():
         eps_inj = compute_energy_injection_rate(state_before, state, dt)
 
         # Evolve dynamics (cascade + dissipation)
-        state = gandalf_step(state, dt=dt, eta=eta, v_A=v_A, scheme="imex_rk222")
+        state = gandalf_step(state, dt=dt, eta=eta, scheme="imex_rk222")
 
         # Print progress
         E = compute_energy(state)['total']

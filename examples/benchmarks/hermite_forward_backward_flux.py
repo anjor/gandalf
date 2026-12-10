@@ -182,8 +182,7 @@ def main():
     )
 
     # Compute timestep
-    v_A = 1.0
-    dt = compute_cfl_timestep(state=state, v_A=v_A, cfl_safety=0.3)
+    dt = compute_cfl_timestep(state=state, cfl_safety=0.3)
 
     print(f"\n  Timestep: dt = {dt:.4f}")
     print(f"  Total time: {args.steps * dt:.4f} τ_A")
@@ -217,7 +216,6 @@ def main():
             dt=dt,
             eta=0.5,
             nu=args.nu,
-            v_A=v_A,
             hyper_r=2,
             hyper_n=args.hyper_n,
             scheme="imex_rk222",

@@ -74,7 +74,7 @@ This means **changing Lz affects both spatial resolution in z AND the time norma
 | **Integer k** (code default) | 2π | 2π | n | 2π | Clean wavenumber indexing |
 | **Mixed** | 2π | 1.0 | n | 1.0 | Turbulence studies (integer k⊥, unit time) |
 
-*(Assumes v_A = 1 for simplicity. For general v_A, use τ_A = Lz/v_A. Example: Lz = 2π with v_A = 2 gives τ_A = 2π/2 = π.)*
+*(The normalization fixes v_A = 1, so τ_A = Lz in code time units. v_A is not a parameter.)*
 
 **Practical implications:**
 
@@ -446,9 +446,9 @@ If you see >10% error over one period, there's likely a bug, not discretization 
 ### Integrating Factor Application
 
 ```python
-def apply_integrating_factor(field, grid, dt, v_A=1.0):
-    """Multiply by exp(i·kz·dt) for z⁺ or exp(-i·kz·dt) for z⁻."""
-    phase = 1j * grid.kz * (v_A * dt)
+def apply_integrating_factor(field, grid, dt):
+    """Multiply by exp(i·kz·dt) for z⁺ or exp(-i·kz·dt) for z⁻ (v_A = 1)."""
+    phase = 1j * grid.kz * dt
     return field * jnp.exp(phase)
 ```
 
@@ -699,16 +699,12 @@ v⊥ ~ |∇φ| ~ k⊥|φ|
 ```python
 from krmhd.timestepping import compute_cfl_timestep
 
-dt_safe = compute_cfl_timestep(state, grid, cfl_safety_factor=0.5)
+dt_safe = compute_cfl_timestep(state, cfl_safety=0.3)
 ```
 
-**Algorithm:**
-1. Compute φ = (z⁺ + z⁻)/2
-2. Estimate max velocity: v_max ~ k_typical · max(|φ|)
-3. Compute dx_min = min(Lx/Nx, Ly/Ny, Lz/Nz)
-4. Return dt = cfl_safety_factor · dx_min / v_max
+**Algorithm:** dt = C·min(Δx, Δy, Δz)/v_max with C = `cfl_safety`, where v_max is the largest of 1 (the Alfvén speed), max|∇⊥z±| and, for M > 0, the largest Hermite slice advection speed. The `compute_cfl_timestep` docstring gives the exact and multirate modes.
 
-**Safety factor:** Typically 0.5 (conservative) to 0.8 (aggressive).
+**Safety factor:** 0.3 by default.
 
 **Note:** GANDALF integrating factor removes linear wave CFL constraint (only nonlinear advection matters).
 

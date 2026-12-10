@@ -125,7 +125,7 @@ def step_maps(state0: KRMHDState, scheme: str, dt: float, eta: float, nu: float,
             if kx == 0:
                 g[(-idx[0]) % NZ, (-idx[1]) % N, 0, m] = np.conj(val)
             out = gandalf_step(
-                state0.model_copy(update=dict(g=jnp.asarray(g))), dt, eta=eta, v_A=1.0,
+                state0.model_copy(update=dict(g=jnp.asarray(g))), dt, eta=eta,
                 nu=nu, hyper_r=hyper_r, hyper_n=hyper_n, scheme=scheme,
             )
             column = np.asarray(out.g)[IDX_ALL]  # [pair, coord]
@@ -142,7 +142,7 @@ def step_radius(*args) -> float:
 def cmd_table(a) -> None:
     state0 = frozen_shear_state(a.amplitude)
     rho = radius(state0)
-    y_courant = compute_cfl_timestep(state0, v_A=1.0, cfl_safety=0.3) * rho / RK4_IMAGINARY_AXIS_LIMIT
+    y_courant = compute_cfl_timestep(state0, cfl_safety=0.3) * rho / RK4_IMAGINARY_AXIS_LIMIT
     print(f"ρ = {rho:.4f}. compute_cfl_timestep(cfl_safety=0.3) gives y = {y_courant:.3f} "
           f"(courant) and 0.3 (exact).")
     ys = (round(y_courant, 2), 0.3, 0.5, 0.95, 1.05)

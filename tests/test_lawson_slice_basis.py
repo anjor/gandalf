@@ -278,7 +278,7 @@ def test_gandalf_step_lawson_matches_reference_float32(M, Lambda, closure, nu, h
     grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8)
     state = _random_state(grid, M, Lambda, nu, seed=10 + M)
     kw = dict(STEP, nu=nu, hyper_n=hyper_n, eta_z=eta_z, closure=closure)
-    new = gandalf_step(state, v_A=1.0, scheme="lawson_rk4", **kw)
+    new = gandalf_step(state, scheme="lawson_rk4", **kw)
     ref = _reference_lawson_rk4(state, **kw)
     assert new.g.dtype == state.g.dtype
     assert _rel_diff(new.z_plus, ref.z_plus) < 1e-5
@@ -368,7 +368,7 @@ LAWSON_SCHEMES = ("lawson_rk4", "lawson_rk4_multirate")
 def test_lawson_refuses_hermite_chunk_below_one(scheme, hermite_chunk):
     state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 4, math.sqrt(5.0), 0.0)
     with pytest.raises(ValueError, match="hermite_chunk must be >= 1"):
-        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme, hermite_chunk=hermite_chunk)
+        gandalf_step(state, dt=1e-3, eta=1.0, scheme=scheme, hermite_chunk=hermite_chunk)
 
 
 @pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
@@ -376,7 +376,7 @@ def test_lawson_refuses_complex_eigenvalues(scheme):
     state = _random_state(SpectralGrid3D.create(Nx=8, Ny=8, Nz=8), 16, 0.5, 0.0, seed=8)
     message = r"complex eigenvalues at Lambda=0\.5.* only for 0 < Lambda < 1"
     with pytest.raises(ValueError, match=message):
-        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme)
+        gandalf_step(state, dt=1e-3, eta=1.0, scheme=scheme)
 
 
 @pytest.mark.parametrize("scheme", LAWSON_SCHEMES)
@@ -388,13 +388,13 @@ def test_lawson_refuses_defective_streaming_matrix(scheme, M, closure):
     grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
     state = _random_state(grid, M, 1.0, 0.0, seed=M)
     with pytest.raises(ValueError, match="imex_rk222"):
-        gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme, closure=closure)
+        gandalf_step(state, dt=1e-3, eta=1.0, scheme=scheme, closure=closure)
     if scheme == "lawson_rk4":
         mesh = jax.sharding.Mesh(jax.devices()[:1], ("slices",))
         with pytest.raises(ValueError, match="imex_rk222"):
-            gandalf_step(state, dt=1e-3, eta=1.0, v_A=1.0, scheme=scheme, closure=closure,
+            gandalf_step(state, dt=1e-3, eta=1.0, scheme=scheme, closure=closure,
                          mesh=mesh)
-    step = StepParams(eta=1.0, v_A=1.0, scheme=scheme, closure=closure)
+    step = StepParams(eta=1.0, scheme=scheme, closure=closure)
     with pytest.raises(ValueError, match="imex_rk222"):
         DeviceLoop(state, RunConfig(step=step, dt=FixedDt(1e-3)))
 
@@ -410,7 +410,7 @@ def test_lawson_streaming_near_lambda_one_matches_expm(scheme, M, Lambda):
         zero = jnp.zeros_like(state.z_plus)
         state = state.model_copy(update=dict(z_plus=zero, z_minus=zero))
         dt = 0.01
-        new = gandalf_step(state, dt=dt, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme)
+        new = gandalf_step(state, dt=dt, eta=0.0, nu=0.0, scheme=scheme)
         T = compute_streaming_matrix(M, Lambda, "zero")
         U = np.stack([expm(-1j * math.sqrt(state.beta_i) * k * T * dt)
                       for k in np.asarray(grid.kz)])

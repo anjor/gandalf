@@ -92,7 +92,7 @@ def create_checkpoint_metadata(
     hyper_r: int,
     hyper_n: int,
     force_amplitude: float,
-    v_A: float,
+    *,
     dt: float,
     n_force_min: int,
     n_force_max: int,
@@ -109,7 +109,6 @@ def create_checkpoint_metadata(
         hyper_r: Hyper-dissipation order
         hyper_n: Hyper-collision order
         force_amplitude: Forcing amplitude
-        v_A: Alfvén velocity
         dt: Timestep
         n_force_min: Minimum forcing mode number
         n_force_max: Maximum forcing mode number
@@ -126,7 +125,6 @@ def create_checkpoint_metadata(
         'hyper_r': int(hyper_r),
         'hyper_n': int(hyper_n),
         'force_amplitude': float(force_amplitude),
-        'v_A': float(v_A),
         'dt': float(dt),
         'n_force_min': int(n_force_min),
         'n_force_max': int(n_force_max),
@@ -373,7 +371,7 @@ def main():
 
         # Print original parameters from checkpoint
         print(f"\n  Original parameters from checkpoint:")
-        for key in ['eta', 'nu', 'hyper_r', 'hyper_n', 'force_amplitude', 'v_A', 'n_force_min', 'n_force_max']:
+        for key in ['eta', 'nu', 'hyper_r', 'hyper_n', 'force_amplitude', 'n_force_min', 'n_force_max']:
             if key in resumed_metadata:
                 print(f"    {key}: {resumed_metadata[key]}")
 
@@ -431,7 +429,6 @@ def main():
     Lx = Ly = Lz = 1.0    # Unit box (thesis convention)
 
     # Physics parameters
-    v_A = 1.0             # Alfvén velocity
     beta_i = 1.0          # Ion plasma beta
 
     # Forcing parameters (inject energy at large scales)
@@ -478,14 +475,9 @@ def main():
             overridden_params['hyper_n'] = (resumed_metadata['hyper_n'], args.hyper_n)
         hyper_n = args.hyper_n
 
-    # Add nu and v_A override support (these don't have command-line args in current implementation,
-    # but can be added if needed for advanced use cases)
-    # For now, we allow loading from checkpoint metadata
     if resumed_metadata:
         if 'nu' in resumed_metadata:
             nu = float(resumed_metadata['nu'])
-        if 'v_A' in resumed_metadata:
-            v_A = float(resumed_metadata['v_A'])
         if 'n_force_min' in resumed_metadata:
             n_force_min = int(resumed_metadata['n_force_min'])
         if 'n_force_max' in resumed_metadata:
@@ -507,7 +499,7 @@ def main():
     k_max = 15.0
 
     # Time integration
-    tau_A = Lz / v_A  # Alfvén crossing time (= 1.0 for unit box)
+    tau_A = Lz
     total_time = args.total_time * tau_A  # Total simulation time
     averaging_start = args.averaging_start * tau_A  # When to start averaging
     cfl_safety = 0.3
@@ -553,7 +545,7 @@ def main():
 
     print(f"\nGrid: {Nx} × {Ny} × {Nz}")
     print(f"Domain: [{Lx:.1f}, {Ly:.1f}, {Lz:.1f}]")
-    print(f"Physics: v_A={v_A}, η={eta:.1e} (ν=0: collisionless)")
+    print(f"Physics: η={eta:.1e} (ν=0: collisionless)")
     print(f"Hyper-dissipation: r={hyper_r}, n={hyper_n}")
 
     if args.use_specific_modes:
@@ -629,7 +621,6 @@ def main():
 
     dt = compute_cfl_timestep(
         state=state,
-        v_A=v_A,
         cfl_safety=cfl_safety
     )
 
@@ -709,7 +700,7 @@ def main():
         # Compute diagnostics if either saving them OR need them for checkpoint-on-issues
         compute_diagnostics = (args.save_diagnostics or args.checkpoint_on_issues) and step % args.diagnostic_interval == 0
         if compute_diagnostics:
-            diag = compute_turbulence_diagnostics(state, dt=dt, v_A=v_A)
+            diag = compute_turbulence_diagnostics(state, dt=dt)
 
             # Save diagnostics if requested
             if args.save_diagnostics:
@@ -737,7 +728,6 @@ def main():
                         hyper_r=hyper_r,
                         hyper_n=hyper_n,
                         force_amplitude=force_amplitude,
-                        v_A=v_A,
                         dt=dt,
                         n_force_min=n_force_min,
                         n_force_max=n_force_max,
@@ -762,7 +752,6 @@ def main():
                 hyper_r=hyper_r,
                 hyper_n=hyper_n,
                 force_amplitude=force_amplitude,
-                v_A=v_A,
                 dt=dt,
                 n_force_min=n_force_min,
                 n_force_max=n_force_max,
@@ -785,7 +774,6 @@ def main():
                 hyper_r=hyper_r,
                 hyper_n=hyper_n,
                 force_amplitude=force_amplitude,
-                v_A=v_A,
                 dt=dt,
                 n_force_min=n_force_min,
                 n_force_max=n_force_max,
@@ -924,7 +912,6 @@ def main():
             dt=dt,
             eta=eta,
             nu=nu,
-            v_A=v_A,
             hyper_r=hyper_r,
             hyper_n=hyper_n,
             scheme="imex_rk222",
@@ -946,7 +933,6 @@ def main():
             hyper_r=hyper_r,
             hyper_n=hyper_n,
             force_amplitude=force_amplitude,
-            v_A=v_A,
             dt=dt,
             n_force_min=n_force_min,
             n_force_max=n_force_max,
@@ -1271,7 +1257,6 @@ def main():
             # Metadata
             f.attrs['resolution'] = args.resolution
             f.attrs['domain_size'] = (Lx, Ly, Lz)
-            f.attrs['v_A'] = float(v_A)
             f.attrs['eta'] = float(eta)
             f.attrs['nu'] = float(nu)
             f.attrs['hyper_r'] = int(hyper_r)

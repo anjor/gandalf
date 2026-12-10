@@ -185,7 +185,7 @@ class TurbulenceDiagnostics:
 def compute_turbulence_diagnostics(
     state: KRMHDState,
     dt: float,
-    v_A: float = 1.0,
+    *,
     k_threshold: float = 0.9,  # Fraction of k_max for high-k energy
 ) -> TurbulenceDiagnostics:
     """Fill a TurbulenceDiagnostics for state. Not jitted: it returns Python floats.
@@ -195,7 +195,7 @@ def compute_turbulence_diagnostics(
     sees pile-up before the dealiasing edge.
 
     Critical balance uses τ_nl = 1/(k⊥ v_k), v_k = √(|z⁺|² + |z⁻|²)/2, and
-    τ_A = 1/(|kz| v_A), over 0.1 ≤ k⊥/k_Ny ≤ 0.3 (k_Ny = πNx/Lx) and
+    τ_A = 1/|kz|, over 0.1 ≤ k⊥/k_Ny ≤ 0.3 (k_Ny = πNx/Lx) and
     |kz| > 0.05 k_Ny. Goldreich & Sridhar (1995) predict a ratio of
     order 1 in developed turbulence. A median above 1e10 or NaN (too few modes, or
     near-zero k∥ or v) warns and is set to 0.0.
@@ -278,7 +278,7 @@ def compute_turbulence_diagnostics(
     tau_nl = 1.0 / (k_perp * v_perp_k + 1e-30)
 
     k_parallel = jnp.abs(kz_3d)
-    tau_A_k = 1.0 / (k_parallel * v_A + 1e-30)
+    tau_A_k = 1.0 / (k_parallel + 1e-30)
 
     cb_ratio = tau_nl / tau_A_k
 

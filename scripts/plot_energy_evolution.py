@@ -12,7 +12,7 @@ Usage:
 Options:
     --run-simulation : Run the Orszag-Tang simulation first before plotting
     --output FILE    : Output filename (default: orszag_tang_energy.png)
-    --normalize-time : Normalize time by Alfvén time τ_A = L/v_A
+    --normalize-time : Normalize time by Alfvén time τ_A = Lz/v_A
 
 Note:
     This script must be run with 'uv run' to ensure the krmhd package is
@@ -42,7 +42,6 @@ def run_orszag_tang_simulation(save_file: str = "orszag_tang_history.pkl"):
     # Grid and parameters (matching examples/orszag_tang.py)
     Nx, Ny, Nz = 64, 64, 2
     Lx = Ly = Lz = 1.0  # Unit box (standard convention, see Issue #78)
-    v_A = 1.0
     eta = 0.001
     cfl_safety = 0.3
     t_final = 1.0
@@ -70,9 +69,9 @@ def run_orszag_tang_simulation(save_file: str = "orszag_tang_history.pkl"):
             print(f"    t = {state.time:.3f}")
             next_save_time += save_interval
 
-        dt = compute_cfl_timestep(state, v_A, cfl_safety)
+        dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
         dt = min(dt, t_final - state.time, next_save_time - state.time)
-        state = gandalf_step(state, dt, eta, v_A)
+        state = gandalf_step(state, dt, eta)
 
     history.append(state)
     print(f"  ✓ Completed: t = {state.time:.3f}")
@@ -83,8 +82,7 @@ def run_orszag_tang_simulation(save_file: str = "orszag_tang_history.pkl"):
         'E_total': np.array(history.E_total),
         'E_magnetic': np.array(history.E_magnetic),
         'E_kinetic': np.array(history.E_kinetic),
-        'v_A': v_A,
-        'Lx': Lx,
+        'Lz': Lz,
     }
 
     with open(save_file, 'wb') as f:
@@ -105,7 +103,7 @@ def plot_energy_evolution(
     Args:
         history_file: Path to pickled energy history data
         output_file: Output filename for plot
-        normalize_time: If True, normalize time by Alfvén time τ_A = L/v_A
+        normalize_time: If True, normalize time by Alfvén time τ_A = Lz/v_A
     """
     print(f"\nLoading energy history from {history_file}...")
 
@@ -119,8 +117,8 @@ def plot_energy_evolution(
     E_kinetic = data['E_kinetic']
 
     # Normalize time if requested
-    if normalize_time and 'v_A' in data and 'Lx' in data:
-        tau_A = data['Lx'] / data['v_A']  # Alfvén crossing time
+    if normalize_time and 'Lz' in data:
+        tau_A = data['Lz']
         times = times / tau_A
         time_label = r'$t/\tau_A$'
     else:

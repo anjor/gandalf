@@ -40,13 +40,12 @@ class GridConfig(BaseModel):
 
 
 class PhysicsConfig(BaseModel):
-    """Physical parameters for KRMHD.
+    """Physical parameters for KRMHD. v_A = 1 in code units, so τ_A = L_z/v_A = L_z.
 
     Hyper-dissipation overflow needs dt and the grid, so it is checked at run
     time by gandalf_step, and dt against the CFL limit by run_simulation.py.
     """
 
-    v_A: float = Field(1.0, gt=0, description="Alfvén velocity")
     eta: float = Field(0.01, ge=0, description="Resistivity coefficient")
     nu: float = Field(0.01, ge=0, description="Collision frequency")
     beta_i: float = Field(1.0, gt=0, description="Ion plasma beta")
@@ -73,6 +72,16 @@ class PhysicsConfig(BaseModel):
     closure: Literal["zero", "symmetric"] = Field(
         "zero", description="Hermite closure: 'zero' (g_(M+1)=0) or 'symmetric' (g_(M+1)=g_(M-1))"
     )
+
+    @model_validator(mode='before')
+    @classmethod
+    def reject_v_A(cls, data):
+        if isinstance(data, dict) and 'v_A' in data:
+            raise ValueError(
+                "physics.v_A is no longer a parameter: v_A = 1 in code units, "
+                "so τ_A = L_z/v_A = L_z. Remove it from the config."
+            )
+        return data
 
     @field_validator('Lambda')
     @classmethod
@@ -459,7 +468,6 @@ class SimulationConfig(BaseModel):
             f"  Domain: [{self.grid.Lx:.2f}, {self.grid.Ly:.2f}, {self.grid.Lz:.2f}]",
             "",
             "Physics Parameters:",
-            f"  Alfvén velocity: v_A = {self.physics.v_A}",
             f"  Resistivity: η = {self.physics.eta}",
             f"  Collision frequency: ν = {self.physics.nu}",
             f"  Ion plasma beta: β_i = {self.physics.beta_i}",
@@ -528,7 +536,7 @@ def decaying_turbulence_config(**kwargs) -> SimulationConfig:
         name="decaying_turbulence",
         description="Decaying turbulence with k^(-5/3) initial spectrum",
         grid=GridConfig(Nx=64, Ny=64, Nz=32),
-        physics=PhysicsConfig(v_A=1.0, eta=0.01, nu=0.01, beta_i=1.0),
+        physics=PhysicsConfig(eta=0.01, nu=0.01, beta_i=1.0),
         initial_condition=RandomSpectrumIC(
             amplitude=1.0,
             alpha=1.667,
@@ -560,7 +568,7 @@ def driven_turbulence_config(**kwargs) -> SimulationConfig:
         name="driven_turbulence",
         description="Driven turbulence with Gaussian white noise forcing",
         grid=GridConfig(Nx=64, Ny=64, Nz=32),
-        physics=PhysicsConfig(v_A=1.0, eta=0.02, nu=0.02, beta_i=1.0),
+        physics=PhysicsConfig(eta=0.02, nu=0.02, beta_i=1.0),
         initial_condition=RandomSpectrumIC(
             amplitude=0.1,
             alpha=1.667,
@@ -597,7 +605,7 @@ def orszag_tang_config(**kwargs) -> SimulationConfig:
         name="orszag_tang",
         description="Orszag-Tang vortex benchmark",
         grid=GridConfig(Nx=128, Ny=128, Nz=32),
-        physics=PhysicsConfig(v_A=1.0, eta=0.001, nu=0.001, beta_i=1.0),
+        physics=PhysicsConfig(eta=0.001, nu=0.001, beta_i=1.0),
         initial_condition=OrszagTangIC(M=20),
         forcing=ForcingConfig(enabled=False),
         time_integration=TimeIntegrationConfig(

@@ -558,7 +558,7 @@ def test_checkpoint_restart_simulation(state, tmpdir):
     # Run simulation for a few steps
     state_original = state
     for i in range(5):
-        state_original = gandalf_step(state_original, dt=0.01, eta=0.01, nu=0.01, v_A=1.0)
+        state_original = gandalf_step(state_original, dt=0.01, eta=0.01, nu=0.01)
 
     # Save checkpoint
     save_checkpoint(state_original, str(checkpoint_file))
@@ -569,7 +569,7 @@ def test_checkpoint_restart_simulation(state, tmpdir):
     # Continue from loaded state
     state_continued = state_loaded
     for i in range(5):
-        state_continued = gandalf_step(state_continued, dt=0.01, eta=0.01, nu=0.01, v_A=1.0)
+        state_continued = gandalf_step(state_continued, dt=0.01, eta=0.01, nu=0.01)
 
     # The continued simulation should produce different results than the loaded state
     # (but we can't verify exact values without re-running from scratch)
@@ -588,7 +588,7 @@ def test_multiple_checkpoints(state, tmpdir):
     for t in times:
         # Evolve to target time
         while state.time < t:
-            state = gandalf_step(state, dt=0.01, eta=0.01, nu=0.01, v_A=1.0)
+            state = gandalf_step(state, dt=0.01, eta=0.01, nu=0.01)
 
         # Save checkpoint
         filename = tmpdir / f"checkpoint_t{t:.1f}.h5"
@@ -779,7 +779,7 @@ def test_turbulence_diagnostics_roundtrip(grid, tmpdir):
     for i in range(10):
         state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=i)
         state = state.model_copy(update={"time": i * 0.5})  # Different times
-        diag = compute_turbulence_diagnostics(state, dt=0.01, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=0.01)
         diagnostics_list.append(diag)
 
     filename = tmpdir / "test_turbulence_diagnostics.h5"
@@ -886,7 +886,7 @@ def test_turbulence_diagnostics_compression(grid, tmpdir):
     for i in range(100):
         state = initialize_random_spectrum(grid, M=10, alpha=5/3, amplitude=0.1, seed=i)
         state = state.model_copy(update={"time": i * 0.1})
-        diag = compute_turbulence_diagnostics(state, dt=0.01, v_A=1.0)
+        diag = compute_turbulence_diagnostics(state, dt=0.01)
         diagnostics_list.append(diag)
 
     filename = tmpdir / "test_turbulence_compressed.h5"
@@ -930,13 +930,12 @@ def test_checkpoint_resume_with_parameter_override(grid, tmpdir):
     eta_initial = 0.1
     force_amplitude_initial = 0.05
     dt = 0.01
-    v_A = 1.0
 
     # Run a few steps with initial parameters
     key = jax.random.PRNGKey(42)
     for _ in range(5):
         state, key = force_alfven_modes(state, amplitude=force_amplitude_initial, n_min=1, n_max=2, dt=dt, key=key)
-        state = gandalf_step(state, dt=dt, eta=eta_initial, nu=0.0, v_A=v_A, hyper_r=2, hyper_n=2)
+        state = gandalf_step(state, dt=dt, eta=eta_initial, nu=0.0, hyper_r=2, hyper_n=2)
 
     # Save checkpoint with metadata
     checkpoint_file = tmpdir / "resume_test_checkpoint.h5"
@@ -945,7 +944,6 @@ def test_checkpoint_resume_with_parameter_override(grid, tmpdir):
         'eta': eta_initial,
         'force_amplitude': force_amplitude_initial,
         'dt': dt,
-        'v_A': v_A,
         'description': 'Test checkpoint for resume'
     }
     save_checkpoint(state, str(checkpoint_file), metadata=checkpoint_metadata)
@@ -972,7 +970,7 @@ def test_checkpoint_resume_with_parameter_override(grid, tmpdir):
             loaded_state, amplitude=force_amplitude_modified, n_min=1, n_max=2, dt=dt, key=key
         )
         loaded_state = gandalf_step(
-            loaded_state, dt=dt, eta=eta_modified, nu=0.0, v_A=v_A, hyper_r=2, hyper_n=2
+            loaded_state, dt=dt, eta=eta_modified, nu=0.0, hyper_r=2, hyper_n=2
         )
 
     # Verify that simulation continued (time advanced)
@@ -1017,7 +1015,7 @@ def test_checkpoint_parameter_override_workflow(grid, tmpdir):
     eta_v1 = 1.0
 
     while state.time < target_time_1:
-        state = gandalf_step(state, dt=dt, eta=eta_v1, nu=0.0, v_A=1.0, hyper_r=2, hyper_n=2)
+        state = gandalf_step(state, dt=dt, eta=eta_v1, nu=0.0, hyper_r=2, hyper_n=2)
 
     # Save checkpoint at t=50
     checkpoint_file = tmpdir / "workflow_checkpoint_t50.h5"
@@ -1035,7 +1033,7 @@ def test_checkpoint_parameter_override_workflow(grid, tmpdir):
     # Continue to t=100 with new parameters
     target_time_2 = 1.0
     while loaded_state.time < target_time_2:
-        loaded_state = gandalf_step(loaded_state, dt=dt, eta=eta_v2, nu=0.0, v_A=1.0, hyper_r=2, hyper_n=2)
+        loaded_state = gandalf_step(loaded_state, dt=dt, eta=eta_v2, nu=0.0, hyper_r=2, hyper_n=2)
 
     # Verify final state
     assert loaded_state.time >= target_time_2

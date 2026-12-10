@@ -56,8 +56,8 @@ class TestKzDampingNoOp:
         )
         dt = 0.01
 
-        s_default = gandalf_step(state, dt, eta=0.01, v_A=1.0)
-        s_explicit = gandalf_step(state, dt, eta=0.01, v_A=1.0, eta_z=0.0, hyper_rz=1)
+        s_default = gandalf_step(state, dt, eta=0.01)
+        s_explicit = gandalf_step(state, dt, eta=0.01, eta_z=0.0, hyper_rz=1)
 
         # Only the dynamically evolved fields are compared; B_parallel is
         # frozen pass-through state and is being removed entirely in
@@ -77,7 +77,7 @@ class TestKzDampingNoOp:
 
         current = state
         for _ in range(3):
-            current = gandalf_step(current, dt=0.001, eta=0.0, v_A=1.0, nu=0.0)
+            current = gandalf_step(current, dt=0.001, eta=0.0, nu=0.0)
 
         assert jnp.all(jnp.isfinite(current.z_plus))
         assert jnp.all(jnp.isfinite(current.z_minus))
@@ -108,7 +108,6 @@ class TestKzDampingDecayRate:
                 current,
                 dt,
                 eta=0.0,
-                v_A=1.0,
                 nu=0.0,
                 eta_z=eta_z,
                 hyper_rz=hyper_rz,
@@ -136,7 +135,7 @@ class TestKzDampingDecayRate:
         current = state
         for _ in range(20):
             current = gandalf_step(
-                current, 0.01, eta=0.0, v_A=1.0, nu=0.0, eta_z=1.0, hyper_rz=2
+                current, 0.01, eta=0.0, nu=0.0, eta_z=1.0, hyper_rz=2
             )
 
         amp0 = float(jnp.linalg.norm(state.z_plus))
@@ -178,12 +177,11 @@ class TestKzDampingHermiteMoments:
         s_ref = state
         s_damped = state
         for _ in range(n_steps):
-            s_ref = gandalf_step(s_ref, dt, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme)
+            s_ref = gandalf_step(s_ref, dt, eta=0.0, nu=0.0, scheme=scheme)
             s_damped = gandalf_step(
                 s_damped,
                 dt,
                 eta=0.0,
-                v_A=1.0,
                 nu=0.0,
                 eta_z=eta_z,
                 hyper_rz=hyper_rz,
@@ -227,19 +225,19 @@ class TestKzDampingValidation:
     def test_invalid_hyper_rz_raises(self):
         state = self._small_state()
         with pytest.raises(ValueError, match="hyper_rz"):
-            gandalf_step(state, 0.01, eta=0.0, v_A=1.0, nu=0.0, eta_z=0.1, hyper_rz=3)
+            gandalf_step(state, 0.01, eta=0.0, nu=0.0, eta_z=0.1, hyper_rz=3)
 
     def test_eta_z_overflow_raises(self):
         state = self._small_state()
         # eta_z * dt = 50 >= MAX_DAMPING_RATE_THRESHOLD
         with pytest.raises(ValueError, match="rate too high"):
-            gandalf_step(state, 0.01, eta=0.0, v_A=1.0, nu=0.0, eta_z=5000.0)
+            gandalf_step(state, 0.01, eta=0.0, nu=0.0, eta_z=5000.0)
 
     def test_eta_z_moderate_rate_warns(self):
         state = self._small_state()
         # eta_z * dt = 25 in [20, 50): RuntimeWarning, same thresholds as eta
         with pytest.warns(RuntimeWarning, match="eta_z"):
-            gandalf_step(state, 0.01, eta=0.0, v_A=1.0, nu=0.0, eta_z=2500.0)
+            gandalf_step(state, 0.01, eta=0.0, nu=0.0, eta_z=2500.0)
 
     def test_eta_z_with_tiny_nz_raises(self):
         """eta_z > 0 requires (Nz-1)//3 >= 1: normalized kz damping is undefined
@@ -248,4 +246,4 @@ class TestKzDampingValidation:
         grid = SpectralGrid3D.create(Nx=32, Ny=32, Nz=2, Lx=1.0, Ly=1.0, Lz=1.0)
         state = initialize_orszag_tang(grid, M=0)
         with pytest.raises(ValueError, match="Nz"):
-            gandalf_step(state, 0.001, eta=0.0, v_A=1.0, nu=0.0, eta_z=0.1)
+            gandalf_step(state, 0.001, eta=0.0, nu=0.0, eta_z=0.1)

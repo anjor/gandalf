@@ -65,7 +65,6 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     print(f"  dt:              {params['dt']:.4f}")
     print(f"  eta:             {params['eta']:.3f}")
     print(f"  nu:              {params['nu']:.3f}")
-    print(f"  v_A:             {params['v_A']:.1f}")
     print(f"  beta_i:          {params['beta_i']:.1f}")
     if sim_type == "forced":
         print(f"  force_amplitude: {params['force_amplitude']:.2f}")
@@ -82,8 +81,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
         params['eta'],
         params['nu'],
         Nx, Ny, Nz,
-        params['v_A'],
-        params.get('force_amplitude'),
+        force_amplitude=params.get('force_amplitude'),
         hyper_r=1,
         hyper_n=1,
         n_force_max=params.get('n_force_max', 2)
@@ -107,11 +105,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         args.Nx,
         args.Ny,
         args.Nz,
-        args.v_A,
-        args.force_amplitude,
-        args.hyper_r,
-        args.hyper_n,
-        args.n_force_max
+        force_amplitude=args.force_amplitude,
+        hyper_r=args.hyper_r,
+        hyper_n=args.hyper_n,
+        n_force_max=args.n_force_max
     )
 
     result.print_report()
@@ -142,7 +139,7 @@ Examples:
 
 Validation Checks:
   • Overflow safety: η·dt < 50, ν·dt < 50 (warns at 80% threshold)
-  • CFL condition: dt < CFL_limit × dx / v_A (warns at 80% of limit)
+  • CFL condition: dt < CFL_limit × dx (warns at 80% of limit)
   • Forcing stability: Energy injection vs dissipation balance
   • Resolution constraints: Amplitude limits for high-resolution runs
     - 128³: amplitude < 0.4
@@ -205,7 +202,6 @@ For more information, see:
     parser_check.add_argument("--Nx", type=int, required=True, help="Grid resolution X")
     parser_check.add_argument("--Ny", type=int, required=True, help="Grid resolution Y")
     parser_check.add_argument("--Nz", type=int, required=True, help="Grid resolution Z")
-    parser_check.add_argument("--v_A", type=float, default=1.0, help="Alfvén velocity")
     parser_check.add_argument("--force_amplitude", type=float, help="Forcing amplitude")
     parser_check.add_argument("--hyper_r", type=int, default=1, help="Hyper-dissipation order")
     parser_check.add_argument("--hyper_n", type=int, default=1, help="Hyper-collision order")

@@ -93,7 +93,7 @@ DT_REF = 2e-3  # amplitude reference of the spin-up forcing (WhiteNoiseBand.dt_r
 BAND = dict(n_min=1, n_max=2, band="perp_lowkz", max_nz=1, include_nz0=False)
 CHUNK = 50  # steps per advance(): the per-step records of a chunk come back together
 TWIN_EVERY = 10  # f32: one float64 step of the same input every TWIN_EVERY steps
-STEP = StepParams(eta=ETA, v_A=1.0, nu=NU, hyper_r=HYPER_R, hyper_n=HYPER_N, scheme="lawson_rk4")
+STEP = StepParams(eta=ETA, nu=NU, hyper_r=HYPER_R, hyper_n=HYPER_N, scheme="lawson_rk4")
 VARIANTS = {  # name: (state dtype, forcing seed, start from the float32-rounded state)
     "f64": (jnp.complex128, 0, False),
     "f32": (jnp.complex64, 0, False),
@@ -311,7 +311,7 @@ def spinup(out: Path, t_end: float) -> None:
             raise RuntimeError(f"non-finite energy at t = {st.time}")
         history.append((st.time, E, Wt, float(loop.dt)))
         if st.time > t_end - 1.0:
-            limits.append(compute_cfl_timestep(st, 1.0, cfl_safety=1.0, mode="exact"))
+            limits.append(compute_cfl_timestep(st, cfl_safety=1.0, mode="exact"))
         if len(history) % 20 == 0:
             print(f"t = {st.time:6.3f}  E_A = {E:.4f}  W = {Wt:.4f}  dt = {float(loop.dt):.2e}  "
                   f"wall {time.time() - wall0:.0f} s", flush=True)

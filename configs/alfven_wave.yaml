@@ -1,6 +1,6 @@
 # KRMHD Alfvén Wave Configuration
 # Linear Alfvén wave propagation test
-# Validates dispersion relation: ω = k_∥ v_A
+# Validates dispersion relation: ω = k_∥ v_A (v_A = 1 by normalization)
 
 name: alfven_wave
 description: Linear Alfvén wave dispersion test
@@ -14,7 +14,6 @@ grid:
   Lz: 6.283185307179586
 
 physics:
-  v_A: 1.0
   eta: 0.0     # No dissipation for linear test
   nu: 0.0
   beta_i: 1.0

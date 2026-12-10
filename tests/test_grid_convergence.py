@@ -80,7 +80,6 @@ class TestAnalyticalSolution:
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
         kz_mode = 1
         amplitude = 0.1
-        v_A = 1.0
         M = 2
 
         # Get initial condition
@@ -88,7 +87,7 @@ class TestAnalyticalSolution:
 
         # Get analytical solution at t=0
         state_analytical = analytical_alfven_solution(grid, t=0.0, kz_mode=kz_mode,
-                                                     amplitude=amplitude, v_A=v_A, M=M)
+                                                     amplitude=amplitude, M=M)
 
         # Should be identical (or very close due to phase factor exp(0) = 1)
         error = compute_l2_error(state0, state_analytical)
@@ -102,14 +101,13 @@ class TestAnalyticalSolution:
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=4, Lx=2*jnp.pi, Ly=2*jnp.pi, Lz=2*jnp.pi)
         kz_mode = 1
         amplitude = 0.1
-        v_A = 1.0
         M = 2
 
         # Get analytical solutions at different times
         state_t0 = analytical_alfven_solution(grid, t=0.0, kz_mode=kz_mode,
-                                             amplitude=amplitude, v_A=v_A, M=M)
+                                             amplitude=amplitude, M=M)
         state_t1 = analytical_alfven_solution(grid, t=1.0, kz_mode=kz_mode,
-                                             amplitude=amplitude, v_A=v_A, M=M)
+                                             amplitude=amplitude, M=M)
 
         norm_t0 = compute_l2_norm(state_t0)
         norm_t1 = compute_l2_norm(state_t1)

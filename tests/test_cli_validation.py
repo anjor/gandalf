@@ -38,7 +38,6 @@ class TestCLIValidate:
             "Nx": 64,
             "Ny": 64,
             "Nz": 32,
-            "v_A": 1.0,
             "force_amplitude": 0.3,
         }
 

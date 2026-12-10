@@ -11,6 +11,7 @@ mode and the argument checks. docs/multirate_slices_study.md has the
 turbulence study.
 """
 
+import dataclasses
 import math
 
 import jax
@@ -132,9 +133,9 @@ def test_one_substep_per_slice_is_lawson_rk4(M, closure, nu, hyper_n, eta_z, chu
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
         state = _turbulent_state(grid, M, amplitude=0.5, nu=nu)
-        dt = compute_cfl_timestep(state, v_A=1.0, cfl_safety=0.3, closure=closure)
+        dt = compute_cfl_timestep(state, cfl_safety=0.3, closure=closure)
         assert np.all(_counts(state, dt, 0.3, closure) == 1)
-        kw = dict(eta=0.7, v_A=1.0, hyper_r=2, hyper_n=hyper_n, eta_z=eta_z, closure=closure)
+        kw = dict(eta=0.7, hyper_r=2, hyper_n=hyper_n, eta_z=eta_z, closure=closure)
         ref = gandalf_step(state, dt, scheme="lawson_rk4", **kw)
         out = gandalf_step(state, dt, scheme="lawson_rk4_multirate", substep_cfl=0.3,
                            hermite_chunk=chunk, **kw)
@@ -149,7 +150,7 @@ def test_substep_counts_follow_the_courant_rule():
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=2.0)
         state = _turbulent_state(grid, 12, amplitude=0.5, beta_i=2.0)
-        dt = compute_cfl_timestep(state, v_A=1.0, mode="multirate")
+        dt = compute_cfl_timestep(state, mode="multirate")
         lam, _, _ = _eigensystem(12, LAMBDA)
         dphi_dx, dphi_dy, dpsi_dx, dpsi_dy = (
             np.asarray(a) for a in phi_psi_gradients(
@@ -164,7 +165,7 @@ def test_substep_counts_follow_the_courant_rule():
         np.testing.assert_array_equal(counts, expected)
         assert counts.max() >= 3 and counts.min() == 1
         # The fastest slice substeps down to lawson_rk4's own Courant dt
-        dt_courant = compute_cfl_timestep(state, v_A=1.0)
+        dt_courant = compute_cfl_timestep(state)
         assert dt / counts.max() <= dt_courant * (1 + 1e-9)
 
 
@@ -175,19 +176,19 @@ def test_frozen_flow_substeps_are_lawson_steps(chunk):
     slices take the fastest slice's substeps."""
     with enable_x64():
         state = _shear_state()
-        dt = 4.0 * compute_cfl_timestep(state, v_A=1.0)
+        dt = 4.0 * compute_cfl_timestep(state)
         counts = _counts(state, dt, 0.3)
         assert len(set(counts)) >= 3
         if chunk == state.M + 1:
             counts = np.full_like(counts, counts.max())
-        out = gandalf_step(state, dt, eta=0.0, v_A=1.0, nu=0.0, scheme="lawson_rk4_multirate",
+        out = gandalf_step(state, dt, eta=0.0, nu=0.0, scheme="lawson_rk4_multirate",
                            substep_cfl=0.3, hermite_chunk=chunk)
         assert float(jnp.max(jnp.abs(out.z_plus - state.z_plus))) == 0.0
         h_out = _slices(out)
         for n in sorted(set(counts)):
             ref = state
             for _ in range(n):
-                ref = gandalf_step(ref, dt / n, eta=0.0, v_A=1.0, nu=0.0, scheme="lawson_rk4")
+                ref = gandalf_step(ref, dt / n, eta=0.0, nu=0.0, scheme="lawson_rk4")
             h_ref = _slices(ref)
             for j in np.flatnonzero(counts == n):
                 err = np.linalg.norm(h_out[j] - h_ref[j]) / np.linalg.norm(h_ref[j])
@@ -227,7 +228,7 @@ def test_frozen_flow_stability_per_slice():
             # Few enough steps that round-off in the projections does not carry the
             # growing slices into the stable ones.
             for _ in range(12):
-                state = gandalf_step(state, dt, eta=0.0, v_A=1.0, nu=0.0,
+                state = gandalf_step(state, dt, eta=0.0, nu=0.0,
                                      scheme="lawson_rk4_multirate", substep_cfl=substep_cfl)
             ratio = _slice_norms(state) / n0
             stable = y <= 0.95 * RK4_IMAGINARY_AXIS_LIMIT * (1 + 1e-4)
@@ -250,15 +251,15 @@ def test_convergence_order():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
         turbulent = _turbulent_state(grid, 12, amplitude=0.5)
         for state, order, dt0 in (
-            (frozen, 4, 4.0 * compute_cfl_timestep(frozen, v_A=1.0)),
-            (turbulent, 2, compute_cfl_timestep(turbulent, v_A=1.0, mode="multirate")),
+            (frozen, 4, 4.0 * compute_cfl_timestep(frozen)),
+            (turbulent, 2, compute_cfl_timestep(turbulent, mode="multirate")),
         ):
             T = 2 * dt0
 
             def run(scheme, dt, substep_cfl=0.3):
                 s = state
                 for _ in range(round(T / dt)):
-                    s = gandalf_step(s, dt, eta=0.0, v_A=1.0, nu=0.0, scheme=scheme,
+                    s = gandalf_step(s, dt, eta=0.0, nu=0.0, scheme=scheme,
                                      substep_cfl=substep_cfl)
                 return s
 
@@ -288,10 +289,10 @@ def test_ideal_step_conserves_free_energy():
         def W(g):
             return float(jnp.sum(p * jnp.sum(w * jnp.abs(g) ** 2, axis=(0, 1, 2))))
 
-        dt = 4.0 * compute_cfl_timestep(state, v_A=1.0)
+        dt = 4.0 * compute_cfl_timestep(state)
         errs = []
         for k in range(2):
-            out = gandalf_step(state, dt / 2**k, eta=0.0, v_A=1.0, nu=0.0,
+            out = gandalf_step(state, dt / 2**k, eta=0.0, nu=0.0,
                                scheme="lawson_rk4_multirate", substep_cfl=0.3 / 2**k)
             errs.append(abs(W(out.g) - W(state.g)) / W(state.g))
         assert errs[0] < 1e-5, errs
@@ -304,16 +305,16 @@ def test_device_loop_matches_gandalf_step(dt_policy):
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
         state = _turbulent_state(grid, 6, amplitude=0.5, nu=0.5)
-        params = StepParams(eta=0.5, v_A=1.0, hyper_r=2, hyper_n=4,
+        params = StepParams(eta=0.5, hyper_r=2, hyper_n=4,
                             scheme="lawson_rk4_multirate", substep_cfl=0.2)
         ref, dts = state, []
         for _ in range(3):
             dt = 1e-2 if dt_policy == "fixed" else compute_cfl_timestep(
-                ref, v_A=1.0, cfl_safety=0.3, mode="multirate"
+                ref, cfl_safety=0.3, mode="multirate"
             )
             assert _counts(ref, dt, 0.2).max() >= 2
             dts.append(dt)
-            ref = gandalf_step(ref, dt, **params._asdict())
+            ref = gandalf_step(ref, dt, **dataclasses.asdict(params))
         policy = FixedDt(1e-2) if dt_policy == "fixed" else CflDt(0.3)
         loop = DeviceLoop(state, RunConfig(step=params, dt=policy))
         loop.advance(3)
@@ -326,15 +327,15 @@ def test_cfl_multirate_mode_leaves_out_the_hermite_term():
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
         state = _turbulent_state(grid, 8, amplitude=0.5)
-        dt = compute_cfl_timestep(state, v_A=1.0, mode="multirate")
+        dt = compute_cfl_timestep(state, mode="multirate")
         expected = cfl_timestep_estimate(
-            state.z_plus, state.z_minus, grid, 8, 1.0, LAMBDA, 1.0, 0.3, hermite=False
+            state.z_plus, state.z_minus, grid, 8, 1.0, LAMBDA, cfl_safety=0.3, hermite=False
         )
         assert dt == pytest.approx(float(expected), rel=1e-12)
-        assert dt > 2 * compute_cfl_timestep(state, v_A=1.0)
+        assert dt > 2 * compute_cfl_timestep(state)
         fluid = state.model_copy(update=dict(M=0, g=state.g[..., :1]))
-        assert compute_cfl_timestep(fluid, v_A=1.0, mode="multirate") == pytest.approx(
-            compute_cfl_timestep(fluid, v_A=1.0), rel=1e-12
+        assert compute_cfl_timestep(fluid, mode="multirate") == pytest.approx(
+            compute_cfl_timestep(fluid), rel=1e-12
         )
 
 
@@ -342,23 +343,23 @@ def test_cfl_multirate_mode_refuses_a_defective_streaming_matrix():
     grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
     odd = _turbulent_state(grid, 5, amplitude=0.5, Lambda=1.0)
     with pytest.raises(ValueError):
-        gandalf_step(odd, 1e-3, eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate")
+        gandalf_step(odd, 1e-3, eta=0.0, scheme="lawson_rk4_multirate")
     with pytest.raises(ValueError):
-        compute_cfl_timestep(odd, v_A=1.0, mode="multirate")
+        compute_cfl_timestep(odd, mode="multirate")
     for mode in ("courant", "exact"):
-        assert compute_cfl_timestep(odd, v_A=1.0, mode=mode) > 0
+        assert compute_cfl_timestep(odd, mode=mode) > 0
     even = _turbulent_state(grid, 4, amplitude=0.5, Lambda=1.0)
-    assert compute_cfl_timestep(even, v_A=1.0, mode="multirate") > 0
+    assert compute_cfl_timestep(even, mode="multirate") > 0
 
 
 def test_rejects_bad_arguments():
     grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
     state = _turbulent_state(grid, 4, amplitude=0.5)
     with pytest.raises(ValueError, match="substep_cfl"):
-        gandalf_step(state, 1e-3, eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate", substep_cfl=0.0)
+        gandalf_step(state, 1e-3, eta=0.0, scheme="lawson_rk4_multirate", substep_cfl=0.0)
     with pytest.raises(ValueError, match="substep_cfl"):
         DeviceLoop(state, RunConfig(
-            step=StepParams(eta=0.0, v_A=1.0, scheme="lawson_rk4_multirate", substep_cfl=-1.0),
+            step=StepParams(eta=0.0, scheme="lawson_rk4_multirate", substep_cfl=-1.0),
             dt=FixedDt(1e-3),
         ))
 
@@ -374,9 +375,9 @@ def test_dtypes_follow_lawson_rk4(z_dtype):
             z_plus=state.z_plus.astype(z_dtype), z_minus=state.z_minus.astype(z_dtype),
             g=state.g.astype(jnp.complex64),
         ))
-        dt = compute_cfl_timestep(state, v_A=1.0, mode="multirate")
+        dt = compute_cfl_timestep(state, mode="multirate")
         assert _counts(state, dt, 0.3).max() >= 2
-        kw = dict(eta=0.4, v_A=1.0, hyper_r=2, hyper_n=3, eta_z=0.3)
+        kw = dict(eta=0.4, hyper_r=2, hyper_n=3, eta_z=0.3)
         ref = gandalf_step(state, dt, scheme="lawson_rk4", **kw)
         out = gandalf_step(state, dt, scheme="lawson_rk4_multirate", **kw)
         for name in ("z_plus", "z_minus", "g"):
@@ -398,7 +399,7 @@ def test_exact_substep_cfl_puts_every_slice_at_its_own_rk4_limit():
             state.z_plus, state.z_minus, jnp.asarray(lam), grid.kx, grid.ky,
             grid.dealias_mask, grid.Nz, grid.Ny, grid.Nx, tol=1e-3,
         ).rho)
-        dt = compute_cfl_timestep(state, v_A=1.0, mode="multirate")
+        dt = compute_cfl_timestep(state, mode="multirate")
         counts = _counts(state, dt, C[order])
         expected = np.maximum(np.ceil(dt * rho / (0.8 * RK4_IMAGINARY_AXIS_LIMIT)), 1)
         assert np.abs(counts - expected).max() <= 1
@@ -413,15 +414,15 @@ def test_per_slice_courant_numbers():
     with enable_x64():
         grid = SpectralGrid3D.create(Nx=16, Ny=16, Nz=8, Lx=1.0, Ly=1.0, Lz=1.0)
         state = _turbulent_state(grid, 6, amplitude=0.5, nu=0.5)
-        dt = compute_cfl_timestep(state, v_A=1.0, mode="multirate")
-        kw = dict(eta=0.5, v_A=1.0, hyper_r=2, hyper_n=4, scheme="lawson_rk4_multirate")
+        dt = compute_cfl_timestep(state, mode="multirate")
+        kw = dict(eta=0.5, hyper_r=2, hyper_n=4, scheme="lawson_rk4_multirate")
         scalar = gandalf_step(state, dt, substep_cfl=0.2, **kw)
         array = gandalf_step(state, dt, substep_cfl=np.full(7, 0.2), **kw)
         assert _rel(array.g, scalar.g) < 1e-15
         C = tuple(float(c) for c in np.linspace(0.15, 0.4, 7))
         ref = gandalf_step(state, dt, substep_cfl=C, **kw)
         assert _rel(ref.g, scalar.g) > 1e-8
-        params = StepParams(eta=0.5, v_A=1.0, hyper_r=2, hyper_n=4,
+        params = StepParams(eta=0.5, hyper_r=2, hyper_n=4,
                             scheme="lawson_rk4_multirate", substep_cfl=C)
         loop = DeviceLoop(state, RunConfig(step=params, dt=FixedDt(dt)))
         loop.advance(1)

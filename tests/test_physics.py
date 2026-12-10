@@ -382,7 +382,7 @@ class TestKRMHDState:
             grid = SpectralGrid3D.create(Nx=8, Ny=8, Nz=8)
             state = initialize_random_spectrum(grid, M=0, nu=0.0, k_max=2.0)
             assert state.g.dtype == state.z_plus.dtype == jnp.complex128
-            stepped = gandalf_step(state, dt=1e-3, eta=0.0, v_A=1.0)
+            stepped = gandalf_step(state, dt=1e-3, eta=0.0)
             assert stepped.g.dtype == jnp.complex128
 
     def test_initialize_hermite_moments_vmap(self):
@@ -1789,7 +1789,6 @@ class TestKRMHDStatePytree:
             dt=dt,
             eta=0.01,
             nu=0.01,
-            v_A=1.0,
             hyper_r=1,
             hyper_n=1,
         )

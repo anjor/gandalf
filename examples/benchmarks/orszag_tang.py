@@ -63,22 +63,19 @@ Lx = Ly = 1.0            # Match thesis box size (Eqs. 2.31-2.32)
 Lz = 1.0                 # Match thesis normalization
 
 # Physics parameters
-v_A = 1.0           # Alfvén velocity
 eta = 0.0           # NO resistivity (test inviscid with higher resolution)
 nu = 0.0            # NO collisions (M=0, not used)
 cfl_safety = 0.3    # CFL safety factor
 
 # Time evolution
-# Time normalization: τ_A = Lz/v_A (thesis Section 2.3)
-# With Lz = 1.0, v_A = 1.0: τ_A = 1.0 time units
 # Thesis Figure 2.1 shows full oscillation over ~2 Alfvén times
-tau_A = Lz / v_A  # = 1.0 time units (matches thesis)
+tau_A = Lz
 t_final = 4.0 * tau_A  # Four Alfvén times to see full oscillation
 save_interval = 0.05 * tau_A  # Save every 0.05 τ_A
 
 print(f"\nGrid: {Nx} × {Ny} (2D)")
 print(f"Domain: {Lx:.2f} × {Ly:.2f}")
-print(f"Physics: v_A={v_A}, η={eta}")
+print(f"Physics: η={eta}")
 print(f"Time normalization: τ_A = {tau_A:.4f} time units")
 print(f"Evolution: t ∈ [0, {t_final:.2f}] = [0, {t_final/tau_A:.1f}] τ_A")
 
@@ -121,14 +118,14 @@ while state.time < t_final:
         print(f"  t = {state.time:6.2f} ({t_alfven:.3f} τ_A), E = {E:.6e}, E_mag/E_kin = {mag_frac:.3f}, steps = {step_count}")
         next_save_time += save_interval
 
-    dt = compute_cfl_timestep(state, v_A, cfl_safety)
+    dt = compute_cfl_timestep(state, cfl_safety=cfl_safety)
     dt = min(dt, t_final - state.time)
 
     # Debug: print if timestep becomes very small
     if dt < 1e-4:
         print(f"  WARNING: Small timestep dt = {dt:.2e} at t = {state.time:.3f}")
 
-    state = gandalf_step(state, dt, eta, v_A, scheme="imex_rk222")
+    state = gandalf_step(state, dt, eta, scheme="imex_rk222")
     step_count += 1
 
     # Safety: abort if too many steps
