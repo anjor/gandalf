@@ -943,13 +943,7 @@ _IMEX_MESH_PEAK = {"imex_rk222": (8, 32), "imex_ars343": (13, 28)}
 
 
 def _imex_mesh_all_at_once(scheme: str, g: Array, z: Array, mesh: Mesh | None) -> None:
-    """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path.
-
-    On a mesh the IMEX schemes run all at once. Their in-place path would save
-    little there: the regrouping of g by moments needs its own g-sized buffers.
-    At 64³, M = 31 on two CPU devices imex_rk222's compiled peak per device was
-    8.5 shares of g with the solve and g_rhs in place against 9.1 all at once.
-    """
+    """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path."""
     if mesh is None:
         return
     shares, fields = _IMEX_MESH_PEAK[scheme]
@@ -1039,8 +1033,6 @@ def _gandalf_step_imex222_jit(
     stage-B right-hand side before N_2. N_2 leaves out the streaming term, so
     g^(1) is dead once its gradients are taken. Fused into the last sum
     instead, L·g^(1) kept g^(1) and N_1 live beside N_2's real-space fields.
-    All at once on a B200 at 256³, M = 32 in float32, the step holds 5.3
-    copies of g instead of 7.2.
 
     mesh (static): one-axis Mesh to split g over along k_z, z± replicated, in
     and out, as lawson_rk4 does (validate_mesh). The implicit solves and the
