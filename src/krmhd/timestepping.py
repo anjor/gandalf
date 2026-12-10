@@ -879,7 +879,6 @@ def _hermite_advection(
     z_minus: Array,
     kx: Array,
     ky: Array,
-    kz: Array | None,
     dealias_mask: Array,
     beta_i: float,
     Lambda: float,
@@ -896,10 +895,6 @@ def _hermite_advection(
     """N(g) = -{Φ, g} - √β_i·{Ψ, T g}: the Hermite term the IMEX schemes treat explicitly.
 
     Given acc (and scale), acc + scale·N, as g_rhs makes it.
-
-    kz goes to g_rhs: zeros, for a streaming term that adds nothing, or None,
-    which leaves it out. None saves work, but XLA:GPU then compiles imex_ars343,
-    and stage A of imex_rk222, with one more g-sized buffer (B200, 256³, M = 32).
 
     On a mesh of D devices, g is this device's k_z planes, but a bracket needs
     every k_z plane of a moment. One all-to-all gives device d all k_z planes of
@@ -919,7 +914,7 @@ def _hermite_advection(
         return total(jnp.zeros(g.shape, jnp.result_type(g, z_plus, z_minus, kx, ky)))
     if mesh is None:
         return g_rhs(
-            g, z_plus, z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda,
+            g, z_plus, z_minus, kx, ky, None, dealias_mask, beta_i, Lambda,
             Nz, Ny, Nx, closure=closure, grads=grads, acc=acc, scale=scale,
         )
     axis, D = mesh.axis_names[0], mesh.size
@@ -934,7 +929,7 @@ def _hermite_advection(
         for t in streaming_coefficients(M, Lambda, closure, jnp.finfo(g.dtype).dtype)
     )
     N = g_rhs(
-        moments, z_plus, z_minus, kx, ky, kz, dealias_mask, beta_i, Lambda,
+        moments, z_plus, z_minus, kx, ky, None, dealias_mask, beta_i, Lambda,
         Nz, Ny, Nx, closure=closure, grads=grads, streaming_rows=rows,
     )[1:-1]
     return total(jax.lax.all_to_all(N, axis, 1, 0, tiled=True)[: M + 1])
@@ -942,19 +937,13 @@ def _hermite_advection(
 
 # Compiled peak per device of the IMEX mesh step as (a, b): a shares of g, padded
 # to the ⌈(M+1)/D⌉ moments a device regroups, plus b whole [Nz, Ny, Nx//2+1] fields,
-# the replicated z± work. 2 to 24% above 138 compiled peaks (four grids,
+# the replicated z± work. 21 to 43% above 144 compiled peaks (four grids,
 # M = 1 to 63, 2, 4 and 8 devices).
 _IMEX_MESH_PEAK = {"imex_rk222": (8, 32), "imex_ars343": (13, 28)}
 
 
 def _imex_mesh_all_at_once(scheme: str, g: Array, z: Array, mesh: Mesh | None) -> None:
-    """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path.
-
-    On a mesh the IMEX schemes run all at once. Their in-place path would save
-    little there: the regrouping of g by moments needs its own g-sized buffers.
-    At 64³, M = 31 on two CPU devices imex_rk222's compiled peak per device was
-    8.5 shares of g with the solve and g_rhs in place against 9.1 all at once.
-    """
+    """Raise ValueError at trace time if g, this device's share on a mesh, needs the in-place path."""
     if mesh is None:
         return
     shares, fields = _IMEX_MESH_PEAK[scheme]
@@ -1044,8 +1033,6 @@ def _gandalf_step_imex222_jit(
     stage-B right-hand side before N_2. N_2 leaves out the streaming term, so
     g^(1) is dead once its gradients are taken. Fused into the last sum
     instead, L·g^(1) kept g^(1) and N_1 live beside N_2's real-space fields.
-    All at once on a B200 at 256³, M = 32 in float32, the step holds 4.3
-    copies of g instead of 7.2.
 
     mesh (static): one-axis Mesh to split g over along k_z, z± replicated, in
     and out, as lawson_rk4 does (validate_mesh). The implicit solves and the
@@ -1087,8 +1074,8 @@ def _imex222_step(
         fields.z_plus, fields.z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
     )
     N_1 = _hermite_advection(
-        fields.g, fields.z_plus, fields.z_minus, kx, ky, jnp.zeros_like(kz), dealias_mask,
-        beta_i, Lambda, M, Nz, Ny, Nx, closure, grads_n, mesh,
+        fields.g, fields.z_plus, fields.z_minus, kx, ky, dealias_mask, beta_i, Lambda, M,
+        Nz, Ny, Nx, closure, grads_n, mesh,
     )
 
     kz_g = _own_planes(kz, mesh)
@@ -1113,7 +1100,7 @@ def _imex222_step(
 
     rhs_2, g_1 = jax.lax.optimization_barrier((rhs_2 + (dt * (1.0 - _IMEX_GAMMA)) * L_g1, g_1))
     rhs_2 = _hermite_advection(
-        g_1, z_plus_gamma, z_minus_gamma, kx, ky, None, dealias_mask, beta_i, Lambda, M,
+        g_1, z_plus_gamma, z_minus_gamma, kx, ky, dealias_mask, beta_i, Lambda, M,
         Nz, Ny, Nx, closure, mesh=mesh, acc=rhs_2, scale=dt * (1.0 - _IMEX_DELTA),
     )
     damping = _damping_factor(dt, kx, ky, kz, eta, Nz, Ny, Nx, hyper_r, eta_z, hyper_rz)
@@ -1309,8 +1296,8 @@ def _imex343_step(
             z_plus, z_minus, kx, ky, dealias_mask, Nz, Ny, Nx
         )
         return nl_plus, nl_minus, _hermite_advection(
-            g, z_plus, z_minus, kx, ky, jnp.zeros_like(kz), dealias_mask, beta_i, Lambda, M,
-            Nz, Ny, Nx, closure, grads, mesh, acc, scale,
+            g, z_plus, z_minus, kx, ky, dealias_mask, beta_i, Lambda, M, Nz, Ny, Nx,
+            closure, grads, mesh, acc, scale,
         )
 
     def propagator(s: float) -> Tuple[Array, Array]:
