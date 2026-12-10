@@ -176,21 +176,19 @@ class TestConvergence:
         assert results['reference_N'] == 32
 
     @pytest.mark.slow
-    def test_convergence_error_decreases(self):
-        """Higher resolution should have lower error (for smooth problems)."""
-        # Use very short time and simple wave to ensure smoothness
+    def test_alfven_wave_error_is_round_off_at_every_resolution(self):
+        """One resolved Fourier mode has no truncation error to converge.
+
+        The integrating factor advances its linear propagation exactly and its
+        nonlinear term vanishes, so only float32 round-off is left at every N.
+        """
         results = test_alfven_wave_convergence(
             resolutions=[16, 24, 32],
-            t_final=0.1,  # Very short time
+            t_final=0.5,
             M=2,
         )
 
-        errors = results['rel_errors']
-
-        # Errors should generally decrease (though may not be monotonic for Alfvén)
-        # At minimum, highest resolution should have lower error than lowest
-        assert errors[-1] <= errors[0], \
-            f"Higher resolution should have lower error: {errors[-1]} > {errors[0]}"
+        assert max(results['rel_errors']) < 1e-5, results['rel_errors']
 
     @pytest.mark.slow
     def test_orszag_tang_error_decreases(self):
